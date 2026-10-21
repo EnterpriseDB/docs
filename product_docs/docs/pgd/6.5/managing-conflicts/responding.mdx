@@ -17,7 +17,7 @@ The report in [Reporting on logged conflicts](/pgd/current/managing-conflicts/mo
 
 ## Resuming replication that has stopped
 
-A subscription has the status `down`, and the Postgres log of the node that applies the changes shows a conflict that ended in an error. Resume replication by finding that conflict and removing its cause. Most conflicts don't stop replication, because PGD resolves them automatically and carries on. Replication stops when a conflict ends in an error, because the node that applies the change then can't apply that transaction and stops replicating from the sending node. A conflict ends in an error when its resolver is `error`. A constraint violation on the merged row also stops replication. See [Recovering from a constraint violation](#recovering-from-a-constraint-violation).
+A subscription has the status `down`, and the Postgres log of the node that applies the changes shows an error. Resume replication by finding the cause and removing it. Most conflicts don't stop replication, because PGD resolves them automatically and carries on. Replication stops when the node that applies a change can't apply that transaction, and the node then stops replicating from the sending node. Common causes are a DDL command that refers to a role missing on that node, a constraint violation on a merged row, and a conflict whose resolver is `error`.
 
 ### Finding the stopped subscription
 
@@ -66,67 +66,20 @@ PGD restarts the apply processes and repeats the error every few seconds, so the
 
 A constraint violation appears as a plain Postgres error, such as `violates check constraint`, without the `CONFLICT:` prefix. The `CONTEXT` line still names the table and the transaction. See [Recovering from a constraint violation](#recovering-from-a-constraint-violation).
 
+A DDL command that refers to a role missing on the node also appears as a plain Postgres error, such as `role "fred" does not exist`, and the `CONTEXT` line shows the queued SQL statement. This happens when a role is created where PGD doesn't replicate it, for example by management software that connects to a database PGD doesn't manage, and a replicated command then uses the role. See [Recovering from a missing role](/pgd/current/advanced-functionality/ddl/ddl-role-manipulation/#recovering-from-a-missing-role).
+
 If the log doesn't show the cause, or you need to review and skip a failed transaction, see [Handling replication apply errors](/pgd/current/recovering-from-failures/apply-error-policy/).
 
 ### Recovering from a resolver set to error
 
-Resume replication by choosing the outcome of the conflict that stopped it, and then restoring the `error` resolver. The `error` resolver stops a node whenever it meets that conflict type, so that you decide the outcome instead of PGD picking a winner. The node stops at the transaction that caused the conflict and doesn't receive changes from the sending node until you decide.
+Resume replication by deciding the outcome of the conflict that stopped it. The `error` resolver stops a node whenever it meets that conflict type, so that you decide the outcome instead of PGD resolving the conflict automatically. It's a setting you choose deliberately, and the node doesn't receive changes from the sending node until you decide.
 
-1. Review the conflict. The `CONTEXT` line in the log names the table and the transaction. Compare the conflicting rows on the stopped node and on the sending node, and decide which row to keep.
+Review the conflict by comparing the conflicting rows on the stopped node and on the sending node. The `CONTEXT` line in the log names the table and the transaction. Then choose one of these outcomes.
 
-1. Compare the resolver for the conflict type on every node. Use the conflict type from the log message:
+-   Discard the transaction on the stopped node. See [Skipping the transaction that stopped replication](#skipping-the-transaction-that-stopped-replication).
+-   Pair the conflict type with a resolver that picks a winner. PGD retries the stuck transaction with the new resolver and carries on. See [Configuring resolvers](/pgd/current/managing-conflicts/preparing-your-cluster/#configuring-resolvers) for the steps.
 
-   ```sql
-   SELECT n->>'node_name'         AS node_name,
-          t->>'conflict_type'     AS conflict_type,
-          t->>'conflict_resolver' AS conflict_resolver
-     FROM jsonb_array_elements(bdr.run_on_all_nodes($$
-              SELECT conflict_type, conflict_resolver
-                FROM bdr.node_conflict_resolvers
-               WHERE conflict_type = 'multiple_unique_conflicts'
-          $$)::jsonb) AS n,
-          jsonb_array_elements(n->'response'->'command_tuples') AS t
-    ORDER BY node_name;
-   __OUTPUT__
-    node_name |       conflict_type       | conflict_resolver 
-   -----------+---------------------------+-------------------
-    node-1    | multiple_unique_conflicts | error
-    node-2    | multiple_unique_conflicts | error
-    node-3    | multiple_unique_conflicts | error
-   (3 rows)
-   ```
-
-   With the same resolver on every node, each node stops when it meets the conflict. Resolver settings aren't replicated, so a node can end up set to `error` while the others use a resolver that picks a winner, for example when someone sets it on one node only. In that case, the other nodes already resolved the conflict, and the stopped node holds different data. Set the resolver on the stopped node to match the others with the command in the next step, and skip the last two steps.
-
-1. On the stopped node, temporarily set the resolver to one that gives the outcome you chose. Use `skip` to discard the incoming change and keep the row on this node, or `update_if_newer` or `update` to apply the incoming change:
-
-   ```sql
-   SELECT bdr.alter_node_set_conflict_resolver(
-       node_name         => 'node-2',
-       conflict_type     => 'multiple_unique_conflicts',
-       conflict_resolver => 'skip'
-   );
-   ```
-
-   PGD retries the stuck transaction with the new resolver, applies it, and carries on with the changes that follow. If the conflict stopped more than one node, choose the same row to keep on every node. Otherwise the nodes end up with different data.
-
-1. Rerun the query in [Finding the stopped subscription](#finding-the-stopped-subscription) to confirm that the status is `replicating`, and compare the data on the nodes.
-
-1. Set the resolver back to `error` on the node, so that every node uses the same resolver again and the next conflict of this type stops replication:
-
-   ```sql
-   SELECT bdr.alter_node_set_conflict_resolver(
-       node_name         => 'node-2',
-       conflict_type     => 'multiple_unique_conflicts',
-       conflict_resolver => 'error'
-   );
-   ```
-
-   Conflicts of this type resolve without stopping until you set the resolver back.
-
-Check the effect of the resolver before you set it. For a [`multiple_unique_conflicts`](/pgd/current/conflict-management/types-of-conflict/#insertinsert-conflicts-on-multiple-constraints) conflict, a resolver that applies the incoming row, such as `update_if_newer`, deletes the existing rows on the stopped node that conflict with it. If you need those rows, copy them out first.
-
-To keep the resolver at `error` and discard the transaction instead, see [Skipping the transaction that stopped replication](#skipping-the-transaction-that-stopped-replication).
+Use the same resolver on every node, because nodes that resolve the same conflict differently end up with different data. For a [`multiple_unique_conflicts`](/pgd/current/conflict-management/types-of-conflict/#insertinsert-conflicts-on-multiple-constraints) conflict, a resolver that applies the incoming row, such as `update_if_newer`, deletes the existing rows on the stopped node that conflict with it. If you need those rows, copy them out first.
 
 ### Recovering from a constraint violation
 
