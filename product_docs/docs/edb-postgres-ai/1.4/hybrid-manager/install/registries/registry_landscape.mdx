@@ -1,0 +1,134 @@
+---
+title: Container registries, tools, and ingestion patterns
+navTitle: Registry landscape
+description: Orientation on how container registries, client tooling, and ingestion processes vary across the industry, before you reach HM-specific registry material.
+deepToC: true
+---
+
+## What this covers
+
+This page orients you in the container ecosystem generally, before you reach anything Hybrid Manager (HM)-specific. It answers three questions:
+
+1.  **Registries don't agree on naming.** Azure ACR, AWS ECR, Harbor, Nexus, Artifactory, Cloudsmith, and others each have a different notion of what sits between the hostname and the image name, and a different name for it. You might hear "registry path" and map it onto whatever your registry calls that thing, which is often not the same thing.
+2.  **Client tools have different capabilities.** Whether you use Docker or only have `curl` determines which artifact types you can move at all, and that's worth knowing before you plan a mirroring process.
+3.  **Organizations have different ingestion processes.** A formal, catalog-based pipeline, a straightforward internal registry sync, and a directly connected environment are three genuinely different situations. Which one describes yours shapes every step that follows.
+
+This page is deliberately generic — it isn't a restatement of HM's own registry layout or tooling. For that, see [Container registry and artifact reference](/edb-postgres-ai/current/hybrid-manager/install/registries/registry_artifact_reference/), [Syncing images to a local private registry](/edb-postgres-ai/current/hybrid-manager/install/configuration/sync_images/), [Configuring image discovery](/edb-postgres-ai/current/hybrid-manager/install/configuration/image_discovery/), and [Installing the HM operator on air-gapped OpenShift](/edb-postgres-ai/current/hybrid-manager/install/configuration/openshift_operator_airgapped/).
+
+* * *
+
+## Registry providers: naming and path models
+
+The OCI distribution specification defines one concept for everything between the hostname and the tag: `<name>`, a string of lowercase path components separated by `/`. The spec's own text calls this the "namespace of the repository," but it's a single opaque string, not a set of formally separated tiers. Every term you'll see below — project, organization, namespace, repository key — is a product-level interpretation of that one string. That's why the terms don't map cleanly onto each other: they're not different names for the same thing, they're different ways of slicing one string, with different rules about which slices are mandatory and what they're allowed to mean. That's also why a customer who "knows how registries work" can still get a path wrong on a registry they haven't used before.
+
+### Table A — Structure and naming
+
+| Product | Host form | Path shape after host | Term for the scope above the repository | Nested paths | Repository pre-creation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **OCI spec baseline** | any | `<name>` | *none defined* | Yes — `/`-separated components | Not specified |
+| **Azure ACR** | `<name>.azurecr.io` | `<repository>`, which may itself contain `/` | *No formal concept.* Path acts as a pseudo-namespace | Yes, arbitrary depth | No |
+| **AWS ECR** | `<acct>.dkr.ecr.<region>.amazonaws.com` | `<repository>` | *No formal concept;* `/` in repo names is convention only | Yes, within the repository name | Yes — push to a non-existent repository fails |
+| **AWS ECR Public** | `public.ecr.aws` | `<alias>/<repository>` | **Registry alias** | Yes | Yes |
+| **Google Artifact Registry** | `<region>-docker.pkg.dev` | `<project>/<repository>/<image>` | **Project**, then **repository** — both formal | Yes, below the repository | Yes — repository must exist |
+| **Harbor** | `<host>` | `<project>/<repository>` | **Project** — mandatory first segment | Yes, below the project | Project must exist; repositories auto-create |
+| **Quay / Red Hat Quay** | `quay.io` or `<host>` | `<organization>/<repository>` | **Organization** (or user) | Self-hosted Quay: yes, as a named feature since Quay 3.6 (behind a config flag). Quay.io (the hosted service): no — nested pushes are rejected by default | Configurable |
+| **Cloudsmith** | `docker.cloudsmith.io` | `<namespace>/<repository>/<image>` | **Namespace** (the org/account), then **repository** | Yes | Repository must exist |
+| **Sonatype Nexus** | `<host>:<port>` (port connector), a dedicated subdomain (subdomain connector, Pro-only), or a shared path (path-based routing — Sonatype's preferred method, and the only option on Nexus Cloud) | `<repository>/<image>` | **Repository**; also **repository group**, which aggregates several | Yes | Hosted repositories must exist |
+| **JFrog Artifactory** | subdomain, port, or repository-path method | `<repository-key>/<image>` | **Repository key**; **virtual repository** aggregates | Yes | Yes |
+| **GitHub GHCR** | `ghcr.io` | `<owner>/<image>` | **Owner** — user or organization | Yes | No — created on push |
+| **Docker Hub** | `docker.io` | `<namespace>/<repository>` | **Namespace** — user or organization. Official images live in `library/` | No — exactly two levels | No |
+| **OpenShift internal registry** | `image-registry.openshift-image-registry.svc:5000` | `<project>/<imagestream>` | **Project** — and it's forced to be the Kubernetes namespace | No — exactly one segment | ImageStream auto-creates on push |
+
+!!! Note Verification status
+Every row above was checked against current vendor documentation as of November 2026, with Nexus, Artifactory, Quay's nesting behavior, and ECR Public's alias semantics specifically re-verified. Vendor products change this kind of detail over time, so if you find a stale cell, it's worth a sanity check against that vendor's current docs before you rely on it.
+!!!
+
+### Table B — Authentication field mapping
+
+Every one of these products presents a `docker login` field labelled "username," and they disagree about what belongs in it. Four or more of them put something that isn't a user in that field at all — Azure's app ID, AWS's literal string `AWS`, Google's `_json_key`, and Cloudsmith's namespace. This isn't an EDB or Cloudsmith oddity: it's an industry-wide pattern, and framing it that way tends to land better with a customer who's been confused by it.
+
+| Product | `docker login` username takes | Password takes | Native term for a machine identity |
+| :--- | :--- | :--- | :--- |
+| **Azure ACR** | A service principal's app ID, the registry name (admin account), the all-zero GUID `00000000-0000-0000-0000-000000000000` (AAD refresh-token exchange flow), or a scope-map token's own name (repository-scoped token) | Client secret, admin password, Entra access token, or the token's generated password | Service principal; repository-scoped token |
+| **AWS ECR** | Literally the string `AWS` | Output of `aws ecr get-login-password` — a short-lived token, typically valid 12h | IAM role / instance profile, or EKS managed identity |
+| **Google Artifact Registry** | `_json_key`, `_json_key_base64`, or `oauth2accesstoken` | A service account key (JSON or base64-encoded), or an access token | Service account |
+| **Harbor** | Robot account name: `robot$<name>` for a system-level robot, or `robot$<project>+<name>` for a project-level robot — the more common case in practice | Robot secret (shown once at creation; Harbor doesn't store it) | Robot account |
+| **Quay** | Robot account name, in the form `<organization>+<robot>` | Robot token | Robot account |
+| **Cloudsmith** | The namespace, or a real username | API key or entitlement token | Entitlement token |
+| **Sonatype Nexus** | Nexus username | Password or token | Nexus service account |
+| **JFrog Artifactory** | Username, or a token name | Password, API key, or identity token | Access / identity token |
+| **GitHub GHCR** | GitHub username | A classic PAT with `read:packages` (pull) or `write:packages` (pull and push) | PAT, or `GITHUB_TOKEN` inside Actions |
+| **Docker Hub** | Docker ID | A personal access token — required once SSO is enforced (Docker discontinued password CLI login under SSO enforcement on 16-Sep-2024) or once two-factor authentication is enabled; a plain password still works otherwise | Access token, or an organization service account |
+| **OpenShift internal registry** | Any non-empty string, conventionally `unused` or the service account's name | A service account token; `oc registry login` handles this for you | Service account |
+
+### Table C — Reverse lookup
+
+For when you know one product's vocabulary and need to find the equivalent concept:
+
+| Concept | Also called |
+| :--- | :--- |
+| The scope above a repository | namespace (Cloudsmith, Docker Hub), project (Harbor, Google Artifact Registry, OpenShift), organization (Quay, GHCR), owner (GHCR), repository key (Artifactory), registry alias (ECR Public), repository (EDB's own registry), *nothing formal* (ACR, ECR) |
+| The named collection of tags | repository (most products), package (GHCR), image stream (OpenShift), *image* (colloquially, and imprecisely) |
+| A non-human credential | service principal (Azure), IAM role / managed identity (AWS), service account (Google Cloud, OpenShift), robot account (Harbor, Quay), access or identity token (Artifactory), entitlement token (Cloudsmith), personal access token (GitHub, Docker Hub) |
+| The immutable artifact identity | digest, SHA, SHA-256, `sha256:…`, content digest, manifest digest |
+| Redirecting a reference to a mirror | `ImageDigestMirrorSet` / `ImageTagMirrorSet` — formerly `ImageContentSourcePolicy` (OpenShift, deprecated since 4.13); registry mirror (containerd, Docker); proxy or remote repository (Nexus, Artifactory) |
+
+* * *
+
+## Client tooling: what each tool can actually move
+
+A customer who says "we use Docker" or "we only have `curl`" has just told you which artifact classes they can move at all — and it's usually worth establishing this before planning a mirroring process, not after.
+
+### Table D — Tool capability matrix
+
+| Tool | Requires a daemon | Preserves digests on copy | Selects a single platform from a multi-arch index | Handles non-image OCI artifacts | Handles Helm charts | File-based intermediate (archive out, archive in) | Typically pre-approved in locked-down environments |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`docker`** | Yes (`dockerd`) | No by default — pull/push re-serializes the manifest, which can change the digest even without a content change | No — `docker pull` resolves to the local platform; there's no clean single-platform-from-index copy | No — and with Docker Content Trust (DCT) enabled, it refuses them outright | Only via `helm push`-style registry login, not via `docker pull`/`push` directly | No | Usually yes |
+| **`podman`** | No — daemonless by design | No by default, for the same reason as `docker` | Partial, via `--arch`/`--os` flags on pull | No | No | No | Usually yes |
+| **`skopeo`** | No | Yes, with `copy --preserve-digests` — combine with `--all` (or `--multi-arch all`) to keep the whole index intact; the default `--multi-arch system` copies only the local platform | Yes, via `--multi-arch` or the source reference | Yes | Yes | Yes (`copy` to/from a local `dir:` or `oci:` layout) | Often requires a security exception |
+| **`crane`** | No | Yes — operates on manifests directly, including digest-preserving copies | Yes | Yes | Yes | Yes (`export`/`append`, OCI layout support) | Often requires a security exception |
+| **`oras`** | No | Yes | Limited — built for artifact push/pull rather than index selection | Yes — this is its primary purpose (SBOMs, WebAssembly modules, generic files, and charts) | Yes, though the Helm CLI itself (`helm pull oci://` / `helm push`) is the more idiomatic tool for charts specifically | Yes (`oras backup`/`oras restore`) | Often requires a security exception |
+| **`helm`** | No | N/A (chart-specific) | N/A | No (charts and chart-adjacent content only) | Yes — native | No | Usually yes |
+| **`curl`** | No | N/A — no registry protocol awareness; can fetch exposed blobs/manifests directly if you handle the API calls yourself | N/A | No, without scripting the registry API yourself | No | Yes, trivially | Usually yes |
+| **`oc-mirror` / `opm`** | No | Yes, for OLM catalog content | N/A (catalog-level tool, not single-image) | N/A — scoped to OLM catalogs and their referenced images | No | Yes (catalog archives) | Varies — OpenShift-specific tooling, not always pre-approved outside Red Hat shops |
+
+Two points worth making unmissable:
+
+-   **`docker pull` + `docker push` is not a faithful copy.** The daemon re-serializes manifests on the way through. That's survivable for a single-platform image; it isn't for an OCI artifact or a multi-architecture index, where a changed digest means HM's manifests — which pin to the index digest, not a per-platform one — no longer resolve.
+-   **The tools that do this correctly are often the ones a regulated customer doesn't have approved.** Many locked-down environments permit `docker`, `podman`, and `curl`, and require a security exception for `skopeo`, `crane`, or `oras`. That constraint shapes the whole engagement, and it's better surfaced in week one than week six. If the honest answer is "you need a tool you may not be approved for," say so plainly.
+
+* * *
+
+## Ingestion process archetypes
+
+Same artifacts, same registries — but *how* images get into a customer's environment varies by organization, and the three patterns below are genuinely different engagements, not variations on one theme.
+
+### Table E — Archetypes
+
+| Archetype | Character |
+| :--- | :--- |
+| **Governed, catalog-based ingestion** | Images and operators move through a managed ingestion system with a defined submission format — commonly a pull request into an internal catalog repo. Mandatory vulnerability scanning with hard rejection thresholds is typical. Lead times from submission to availability are long, so a mid-stream change to the image list is an expensive, multi-week event. Operators are usually consumed through OLM/a file-based catalog rather than installed directly. |
+| **Internal registry mirroring** | A private registry and a sync step — most commonly `edbctl image sync-to-local-registry`, or an equivalent script built around one of the tools above. Generally available tooling, so the main risks are path layout (see Table A) and digest preservation (see Table D) rather than governance. A corrected image list is a same-day fix, not a multi-week one. |
+| **Directly connected** | No mirroring at all. The cluster pulls straight from the vendor's registry. The main requirement is egress allowlisting for the vendor's registry host(s) — see [Network access and registry allowlisting](/edb-postgres-ai/current/hybrid-manager/install/registries/registry_artifact_reference/#network-access-and-registry-allowlisting) — and there's little else to plan around. |
+
+The dimensions that actually differ between these three, and that are worth asking about directly in a scoping conversation:
+
+-   Where images enter the environment, and what the submission format is
+-   Whether **operators** arrive via OLM/a catalog or a direct install — a genuinely separate path from images, and the one most often missed in planning
+-   How non-image artifacts are handled: Helm charts, OCI artifacts, and CLI binaries. Most ingestion pipelines are built around container images and have **no route at all** for a CLI binary — worth stating plainly rather than discovering it mid-engagement
+-   Whether vulnerability scanning gates ingestion, and what happens when it finds something
+-   Typical lead time from a submitted image list to available images
+-   What a mid-stream change to that list costs
+
+The archetype determines what "just mirror the images" actually means, and the three answers aren't close to each other. In a governed pipeline, sending a corrected list is a multi-week event; in a directly connected environment, it's nothing. It's worth confirming which archetype you're in before a conversation assumes one and the customer is actually in another.
+
+* * *
+
+## Where to go next
+
+Once you know your registry's naming model, which tools you can use, and which ingestion archetype describes your organization, the HM-specific material builds on that foundation:
+
+-   [Container registry and artifact reference](/edb-postgres-ai/current/hybrid-manager/install/registries/registry_artifact_reference/) — what HM ships, where it lives, and the registry layout HM itself requires
+-   [Syncing images to a local private registry](/edb-postgres-ai/current/hybrid-manager/install/configuration/sync_images/) — the supported mirroring workflow
+-   [Configuring image discovery](/edb-postgres-ai/current/hybrid-manager/install/configuration/image_discovery/) — pointing HM's image discovery at your registry
+-   [Installing the HM operator on air-gapped OpenShift](/edb-postgres-ai/current/hybrid-manager/install/configuration/openshift_operator_airgapped/) — the OLM/catalog path for OpenShift specifically
