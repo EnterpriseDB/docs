@@ -15,7 +15,7 @@ See [List of conflict types](/pgd/current/reference/tables-views-functions/confl
 
 ## Row conflicts
 
-The most common conflicts are row conflicts, where two operations affect a row with the same key in ways they can't on a single node. PGD detects most of these and, by default, resolves them with the `update_if_newer` resolver.
+The most common conflicts are row conflicts, where two operations affect a row with the same key in ways they can't on a single node. PGD detects most of these and, by default, resolves them with the [`update_if_newer`](/pgd/current/conflict-management/conflict-resolution/#choosing-a-resolver) resolver. The resolver keeps one change and discards the other, so each resolved conflict loses the data of the discarded row. To avoid the loss, see [How to avoid conflicts](/pgd/current/conflict-management/#how-to-avoid-conflicts).
 
 ### INSERT/INSERT conflicts
 
@@ -27,11 +27,7 @@ To prevent this type of conflict for keys that a sequence generates, use [global
 
 An incoming `INSERT` can conflict with more than one existing row. For example, the new row has the same primary key as one existing row and the same value in another unique column as a different existing row. PGD treats this scenario as a `multiple_unique_conflicts` conflict. The same conflict type applies when the new row violates `EXCLUDE` constraints against more than one existing row.
 
-By default, PGD resolves this conflict with the `update_if_newer` resolver. If PGD applies the incoming row, it deletes some of the existing rows, trying to preserve the row with the matching primary key. The `skip` resolver skips the incoming row instead, and the `error` resolver makes the apply process exit with an error.
-
-!!! Warning
-Applying the incoming row always deletes some of the existing rows that conflict with it, so data is lost.
-!!!
+By default, PGD resolves this conflict with the [`update_if_newer`](/pgd/current/conflict-management/conflict-resolution/#choosing-a-resolver) resolver. If PGD applies the incoming row, it deletes some of the existing rows, trying to preserve the row with the matching primary key. The `skip` resolver skips the incoming row instead, and the `error` resolver makes the apply process exit with an error.
 
 You can also define a different behavior using a [conflict trigger](/pgd/current/advanced-functionality/stream-triggers/conflict-triggers/).
 
@@ -43,7 +39,7 @@ When two concurrent `UPDATE` operations on different nodes change the same row b
 -   With [row version conflict detection](conflict-detection/#row-version-conflict-detection), PGD compares the version of the row that the sending node updated with the version of the row on the receiving node. If the versions differ, PGD generates an `update_differing` conflict.
 -   With [column-level conflict detection](conflict-detection/#column-level-conflict-detection), PGD tracks when each column last changed and keeps the most recent value of each column. Concurrent updates to the same row aren't conflicts, so PGD generates no conflict type for them.
 
-By default, PGD resolves `update_origin_change` and `update_differing` with the `update_if_newer` resolver.
+By default, PGD resolves `update_origin_change` and `update_differing` with the [`update_if_newer`](/pgd/current/conflict-management/conflict-resolution/#choosing-a-resolver) resolver.
 
 ### UPDATE conflicts on the PRIMARY KEY
 
@@ -51,10 +47,9 @@ An `UPDATE` that changes a `PRIMARY KEY` to a value that already exists on the n
 
 PGD can't reliably resolve conflicts where an `UPDATE` changes a primary key, and these conflicts can leave nodes with different data. See [Divergent conflicts](#divergent-conflicts). The outcome depends on what the nodes change at the same time.
 
--   If two nodes update different rows to different new keys, PGD replicates the changes successfully.
--   If two nodes update the same row to different new keys, each node keeps its own change and generates `update_missing` conflicts when it applies the other node's change. The nodes end up with different data.
--   If two nodes update the same row to the same new key, each node generates an `update_missing` conflict, because the old key no longer exists, and an `update_pkey_exists` conflict, because the new key already exists. By default, PGD resolves `update_missing` with `insert_or_skip` and `update_pkey_exists` with `update_if_newer`, which keeps the newer change on every node, so the nodes converge. Replication halts only if the resolver for one of these conflict types is `error`.
--   If two nodes update different rows to the same new key, PGD keeps one of the rows on every node and deletes the other, so data is lost.
+-   If two nodes update the same row to different new keys, each of these nodes keeps its own change and generates an `update_missing` conflict when it applies the other node's change. Every other node receives both changes and keeps only one of them, so the nodes end up with different data.
+-   If two nodes update the same row to the same new key, each node generates an `update_missing` conflict, because the old key no longer exists, and an `update_pkey_exists` conflict, because the new key already exists. By default, PGD resolves `update_missing` with [`insert_or_skip`](/pgd/current/conflict-management/conflict-resolution/#choosing-a-resolver) and `update_pkey_exists` with `update_if_newer`, which keeps the newer change on every node, so the nodes converge.
+-   If two nodes update different rows to the same new key, each node generates an `update_pkey_exists` conflict when it applies the other node's change, because the new key already exists. By default, PGD resolves it with `update_if_newer`, so every node keeps the same one of the two rows.
 
 For example, take a table with one row:
 
@@ -63,7 +58,7 @@ CREATE TABLE pktest (pk integer PRIMARY KEY, val integer);
 INSERT INTO pktest VALUES (3,1);
 ```
 
-If the nodes update the same row to different new keys, they diverge. Node 1 ends up with `(1,1)` and node 2 with `(2,1)`:
+If the nodes update the same row to different new keys, they diverge. In a two-node cluster, node 1 ends up with `(1,1)` and node 2 with `(2,1)`:
 
 ```sql
 --node 1:
@@ -153,7 +148,9 @@ Reusing identifiers also hurts auditing, traceability, and data quality, because
 
 Sequences and UUIDs avoid the problem, because they never repeat an identifier.
 
-The same problem applies to object names. If you drop a table and re-create a table with the same name soon afterward, a node can see data changes for the new table before it sees the DDL that creates it. With the `skip_if_recently_dropped` resolver, the node then skips those changes as if the table were still dropped, and the data is lost. Avoid reusing the names of dropped tables and sequences.
+The same problem applies to object names. The `skip_if_recently_dropped` resolver skips changes for a table that was dropped in the last 24 hours. If a node is behind, for example because it was down, it can receive data changes for a re-created table before it receives the original `DROP` command. The resolver then skips those changes as if the new table were the dropped one.
+
+Before you re-create a table, or any other object, with the name of a dropped one, make sure that the `DROP` has replicated to all nodes in the cluster. This approach prevents the loss of changes.
 
 ## Schema and DDL conflicts
 
