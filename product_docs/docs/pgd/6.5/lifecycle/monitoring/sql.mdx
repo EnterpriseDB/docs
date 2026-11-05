@@ -11,17 +11,18 @@ Query the monitoring and statistics views specific to EDB Postgres
 Distributed's distributed behavior, and use the standard Postgres monitoring
 views alongside them.
 
-These views need the [`bdr_monitor`](/pgd/current/advanced-functionality/security/pgd-predefined-roles/#bdr_monitor)
-role, including the `bdr.monitor_*` functions that report health, or
-[`bdr_read_all_stats`](/pgd/current/advanced-functionality/security/pgd-predefined-roles/#bdr_read_all_stats)
-for views that expose more sensitive internal or user data. Query the views prefixed `bdr.group` to get a
+PGD's monitoring and statistics views need the [`bdr_read_all_stats`](/pgd/current/advanced-functionality/security/pgd-predefined-roles/#bdr_read_all_stats)
+role, or the broader [`bdr_monitor`](/pgd/current/advanced-functionality/security/pgd-predefined-roles/#bdr_monitor)
+role, which also covers the `bdr.monitor_*` functions that report health
+and views that expose more sensitive internal or user data. Query the views prefixed `bdr.group` to get a
 group-level picture from a single node, since PGD fans these queries out
-across the cluster for you, or grant [`bdr.run_on_all_nodes()`](/pgd/latest/reference/tables-views-functions/functions#bdrrun_on_all_nodes) to run your own
+across the cluster for you, or, if a `bdr_superuser` granted you access to
+[`bdr.run_on_all_nodes()`](/pgd/latest/reference/tables-views-functions/functions#bdrrun_on_all_nodes), run your own
 queries against every node at once.
 
 ## Monitoring cluster topology and membership
 
-Check a cluster's group and node topology, how nodes join and leave, and how PGD keeps them in sync.
+Confirm a cluster's groups and nodes match what you expect, track a node through joining or parting, and check that automatic synchronization catches a reconnected node up.
 
 ### Listing groups
 
@@ -72,11 +73,13 @@ __OUTPUT__
 
 ### Node join and removal
 
-Check node state with `bdr.node_summary` and `bdr.event_summary` to see when
-a join or part operation finishes, if you turn off the default wait with the
-`wait_for_completion` function argument. Alternatively, call
-`bdr.wait_for_join_completion()` to pause the session until all outstanding
-joins complete.
+Node management functions wait for a join or part operation to complete
+by default. Turn waiting off with the `wait_for_completion` function
+argument, then check node state with `bdr.node_summary` and
+`bdr.event_summary` to see when the operation finishes.
+
+Alternatively, call `bdr.wait_for_join_completion()` to pause the session
+until all outstanding node join operations are complete.
 
 
 ```sql
@@ -115,9 +118,9 @@ __OUTPUT__
 
 ### Automatic synchronization
 
-Watch PGD automatically sync a node back up from another node after it goes down and reconnects, with no intervention needed. See [Recovering a failed node](/pgd/current/recovering-from-failures/node-recovery/) for how PGD handles node failures more generally.
+Track sync requests with the view `bdr.sync_node_requests_summary` to watch PGD automatically sync a node back up from another node after it goes down and reconnects. See [Recovering a failed node](/pgd/current/recovering-from-failures/node-recovery/) for how PGD handles node failures more generally.
 
-Track sync requests in progress with the view `bdr.sync_node_requests_summary`. This example shows three completed sync requests, all triggered when `node-2` and `node-1` in turn went down and reconnected:
+This example shows three completed sync requests, all triggered when `node-2` and `node-1` in turn went down and reconnected:
 
 ```sql
 SELECT * FROM bdr.sync_node_requests_summary;
@@ -150,7 +153,9 @@ The configuration parameter that controls automatic sync is [`bdr.enable_auto_sy
 
 ## Monitoring replication
 
-Check replication peers, senders, and slots, to confirm data is flowing correctly between nodes. For each pair of connected nodes, one side's outgoing replication is the other side's incoming replication.
+Check replication peers, senders, and slots regularly, especially after a node goes down, reconnects, or comes under heavy write load, to confirm data is flowing correctly between nodes and catch lag before it becomes a problem.
+
+Each node acts as a sender, also called the origin or provider, for the peers it replicates changes to, maintaining a replication slot per peer. It acts as a receiver, also called a replica or subscriber, for the peers it replicates changes from, holding a subscription per peer. For each pair of connected nodes, one side's outgoing replication is the other side's incoming replication.
 
 ### Outgoing replication
 
@@ -175,7 +180,7 @@ to the local node, use the `catchup_interval` column, which gives the approximat
 the changes still pending.
 
 Query [`bdr.node_slots`](/pgd/latest/reference/tables-views-functions/catalogs-visible/#bdrnode_slots) for outgoing replication from the
-local node. It shows the replication status of every other node in the
+local node. It shows the replication status of every peer node in the
 group known to the current node, plus any additional replication slots
 PGD created on the current node. Run the query on every participating node to get the full view of lag in the cluster.
 
@@ -196,15 +201,15 @@ __OUTPUT__
 
 The third record, beginning with `bdr_group`, is the PGD group slot. Each node has exactly one, and it must never have a connection to it, which is why `active_pid` and `client_addr` are blank. See [Replication slots](/pgd/current/node_management/replication_slots/) for more on the group slot.
 
-`replay_lag_bytes` is the gap, in bytes, between the local server's current
+`replay_lag_bytes` is the gap, in bytes, between the local node's current
 WAL write position and `replay_lsn`, the last position the peer confirmed
 it replayed. `replay_lag_size` is the same gap in a human-readable form.
 
 WAL also grows from `VACUUM` activity, index changes, writes to other
 databases on the node, and writes to tables outside any replication set.
 None of that WAL is sent to the peer, but it still counts toward
-`replay_lag_bytes`. So a high value doesn't mean the peer still has that
-much data to receive. It means the server still has that much WAL to
+`replay_lag_bytes`. A high value doesn't mean the peer still has that
+much data to receive, it means the sender still has that much WAL to
 process before reaching the peer's confirmed position.
 
 Expect `replay_lag_bytes` to rise and fall in bursts rather than shrink
@@ -217,7 +222,7 @@ When replication disconnects, `active_pid` and `client_addr` go `NULL`.
 `sent_lsn` and `replay_lsn` stay fixed at `confirmed_flush_lsn`, the last
 position the peer is known to have replayed and saved, and
 `replay_lag_bytes` and `replay_lag_size` show the distance between that
-fixed position and the server's current WAL insert position.
+fixed position and the node's current WAL insert position.
 
 !!! Note
 
@@ -286,42 +291,7 @@ __OUTPUT__
 
 ### Replication slots
 
-Check that each PGD node keeps two kinds of replication slot:
-
--   One replication slot per active PGD peer
--   One group replication slot
-
-```sql
-SELECT slot_name, database, active, confirmed_flush_lsn
-FROM pg_replication_slots ORDER BY slot_name;
-__OUTPUT__
-                      slot_name                      | database | active | confirmed_flush_lsn 
------------------------------------------------------+----------+--------+---------------------
- bdr_group_184facab927211f15765f70b373c58dc_fc8153ef | pgddb    | f      | 3/25EEB128
- bdr_node_574fd94618cf4b03b4d2d20173b5fa34_fc8153ef  | pgddb    | t      | 3/26E2AA18
- bdr_node_f1e86b14d7124962beb02c10af51c1ab_fc8153ef  | pgddb    | t      | 3/26E2AA18
-(3 rows)
-```
-
-Peer slot names follow the convention `bdr_<DATABASE>_<GROUP>_<PEER>`,
-while the PGD group slot name follows the convention
-`bdr_<DATABASE>_<GROUP>`. Inspect the group slot with the function
-[`bdr.local_group_slot_name()`](/pgd/latest/reference/tables-views-functions/functions#bdrlocal_group_slot_name).
-
-Keep peer replication slots active on all nodes at all times. An inactive
-peer replication slot can mean either:
-
--   The corresponding peer is shut down or not accessible.
--   PGD replication is broken.
-
-In that case, check each node's PostgreSQL server log for `ERROR` or
-`FATAL` entries, and query `bdr.event_summary` on all nodes to find the
-root cause, such as an incompatible DDL statement executed with DDL
-replication disabled on one node.
-
-You don't need to monitor the group replication slot, since it's inactive most of the time and PGD advances its LSN automatically once every peer has consumed the corresponding transactions.
-
-Query [`bdr.monitor_local_replslots()`](/pgd/latest/reference/tables-views-functions/functions#bdrmonitor_local_replslots) for a summary of whether all
+Query [`bdr.monitor_local_replslots()`](/pgd/latest/reference/tables-views-functions/functions#bdrmonitor_local_replslots) for the quickest summary of whether all
 PGD node replication slots are working as expected. This summary is also available on subscriber-only nodes that are operating as subscriber-only group leaders in a PGD cluster when [optimized topology](/pgd/current/nodes/subscriber_only/optimizing-so/) is enabled.
 
 ```sql
@@ -343,9 +313,44 @@ The function returns one of the following status summaries:
 | CRITICAL | There is at least 1 BDR replication slot which is inactive |
 | CRITICAL | There is at least 1 BDR replication slot which is missing  |
 
+For more detail, query the individual replication slots directly. Each
+PGD node keeps two kinds: one per active PGD peer, and one group
+replication slot. Query `pg_replication_slots` to see them:
+
+```sql
+SELECT slot_name, database, active, confirmed_flush_lsn
+FROM pg_replication_slots ORDER BY slot_name;
+__OUTPUT__
+                      slot_name                      | database | active | confirmed_flush_lsn 
+-----------------------------------------------------+----------+--------+---------------------
+ bdr_group_184facab927211f15765f70b373c58dc_fc8153ef | pgddb    | f      | 3/25EEB128
+ bdr_node_574fd94618cf4b03b4d2d20173b5fa34_fc8153ef  | pgddb    | t      | 3/26E2AA18
+ bdr_node_f1e86b14d7124962beb02c10af51c1ab_fc8153ef  | pgddb    | t      | 3/26E2AA18
+(3 rows)
+```
+
+Peer slot names follow the convention `bdr_<DATABASE>_<GROUP>_<PEER>`,
+while the PGD group slot name follows the convention
+`bdr_<DATABASE>_<GROUP>`. Inspect the group slot with the function
+[`bdr.local_group_slot_name()`](/pgd/latest/reference/tables-views-functions/functions#bdrlocal_group_slot_name).
+
+A peer replication slot normally stays active on all nodes. If one goes
+inactive, it can mean one of the following:
+
+-   The peer node is down.
+-   A network issue makes the peer unreachable.
+-   The replication stream was interrupted.
+
+In that case, check each node's PostgreSQL server log for `ERROR` or
+`FATAL` entries, and query `bdr.event_summary` on all nodes to find the
+root cause, such as an incompatible DDL statement executed with DDL
+replication disabled on one node.
+
+You don't need to monitor the group replication slot, since it's inactive most of the time and PGD advances its LSN automatically once every peer has consumed the corresponding transactions.
+
 ## Monitoring replication workers and statistics
 
-Check the workers that apply replication, and the statistics they collect.
+Replication workers can fall behind, block on locks, or get stuck entirely. When replication seems slow, unresponsive, or stalled, query their statistics to see what each worker is doing and how much it has processed, and find the stuck worker or the bottleneck.
 
 ### PGD replication workers
 
@@ -365,11 +370,11 @@ SELECT pid, application_name, connection_manager_client_addr,
     wait_event, state, backend_type
 FROM bdr.stat_activity;
 __OUTPUT__
- pid | application_name              | connection_manager_client_addr | connection_manager_client_port | session_read_only | wait_event_type | wait_event | state  | backend_type      
------+--------------------------------+---------------------------------+---------------------------------+--------------------+------------------+------------+--------+-------------------
-  45 | pgd raft receiver 1187058264  |                                 |                                 | f                  | Client           | ClientRead | idle   | pgd raft receiver
- 318 | pgd raft receiver 4143208450  |                                 |                                 | f                  | Client           | ClientRead | idle   | pgd raft receiver
- 585 | psql                           | 172.22.0.4                      |                           46676 | f                  |                  |            | active | client backend
+ pid |       application_name       | connection_manager_client_addr | connection_manager_client_port | session_read_only | wait_event_type | wait_event | state  |   backend_type    
+-----+------------------------------+--------------------------------+--------------------------------+-------------------+-----------------+------------+--------+-------------------
+  45 | pgd raft receiver 1187058264 |                                |                                | f                 | Client          | ClientRead | idle   | pgd raft receiver 
+ 318 | pgd raft receiver 4143208450 |                                |                                | f                 | Client          | ClientRead | idle   | pgd raft receiver 
+ 585 | psql                         | 172.22.0.4                     |                          46676 | f                 |                 |            | active | client backend    
 (3 rows)
 ```
 
@@ -437,9 +442,10 @@ might apply different transactions at the same time. The
 means that the writer is the first one to commit. Value `-1` means that
 the commit position isn't yet known, which can happen for a streaming
 transaction or when the writer isn't currently applying any transaction.
-For example, this writer is first in the commit queue and applying a
-regular, non-streamed transaction, while the second is mid-transaction and
-streaming, so its commit position isn't known yet, and the third is idle:
+For example, in the following output the first writer is in commit
+position `0`, applying a regular, non-streamed transaction. The second is
+mid-transaction and streaming, so its commit position isn't known yet.
+The third is idle, so its commit position isn't known either:
 
 ```sql
 SELECT sub_name, pid, streaming_allowed, is_streaming, commit_queue_position
@@ -455,7 +461,7 @@ __OUTPUT__
 
 ### Finding writers that wait on locks
 
-Resume replication that is waiting on a lock held by a user session. Replication from a node falls behind, and [`bdr.stat_writer`](/pgd/latest/reference/tables-views-functions/catalogs-visible/#bdrstat_writer) shows a writer that is waiting on a lock. Writers follow the same locking rules as user sessions, so a writer can wait on a lock that a user transaction holds. Most waits are short, and Postgres resolves deadlocks by ending one of the transactions. A writer that Postgres ends retries the transaction and generally succeeds.
+Writers follow the same locking rules as user sessions, so a writer can wait on a lock that a user transaction holds, and replication from that node falls behind until the lock is released. [`bdr.stat_writer`](/pgd/latest/reference/tables-views-functions/catalogs-visible/#bdrstat_writer) shows a writer that's waiting on a lock. Most waits are short, since Postgres resolves deadlocks by ending one of the transactions, and a writer that Postgres ends retries the transaction and generally succeeds.
 
 List the writers that are blocked, with the sessions that block them:
 
@@ -475,13 +481,7 @@ __OUTPUT__
 
 The query lists only user sessions. A writer can also wait for another writer of the same subscription, which resolves without action.
 
-If a session with the state `idle in transaction` has held the lock for a long time, terminate it so that replication continues:
-
-```sql
-SELECT pg_terminate_backend(<blocking_pid>);
-```
-
-Terminating the session rolls back its open transaction, as it does for any other user session that holds a long lock. To log lock waits for later review, enable Postgres's [`log_lock_waits`](https://www.postgresql.org/docs/current/runtime-config-logging.html#GUC-LOG-LOCK-WAITS) configuration parameter.
+To log lock waits for later review, enable Postgres's [`log_lock_waits`](https://www.postgresql.org/docs/current/runtime-config-logging.html#GUC-LOG-LOCK-WAITS) configuration parameter.
 
 ### Apply statistics
 
@@ -526,22 +526,24 @@ defaults to `on`, but `bdr.track_relation_apply` defaults to `off`, so
 
 Reset the stats counters for these views to zero with the functions [`bdr.reset_subscription_stats`](/pgd/latest/reference/tables-views-functions/functions-internal#bdrreset_subscription_stats) and [`bdr.reset_relation_stats`](/pgd/latest/reference/tables-views-functions/functions-internal#bdrreset_relation_stats).
 
-Query [`bdr.stat_receiver`](/pgd/latest/reference/tables-views-functions/catalogs-visible/#bdrstat_receiver) and [`bdr.stat_writer`](/pgd/latest/reference/tables-views-functions/catalogs-visible/#bdrstat_writer) for each subscription's replication receiver and writer statistics, respectively.
+Query [`bdr.stat_receiver`](/pgd/latest/reference/tables-views-functions/catalogs-visible/#bdrstat_receiver) and [`bdr.stat_writer`](/pgd/latest/reference/tables-views-functions/catalogs-visible/#bdrstat_writer) for the receiver and writer process statistics behind each subscription, respectively.
 
 ### Standard Postgres statistics views
 
-Keep table usage statistics accurate on the node applying replicated
-changes, since
+Query `pg_stat_user_tables` and `pg_statio_user_tables` on the node
+applying replicated changes to check table usage. PGD applies changes
+there as real write operations, so these statistics update normally, and
 [autovacuum](https://www.postgresql.org/docs/current/static/routine-vacuuming.html)
-depends on them to work correctly and PGD normally updates them there.
-Query `pg_stat_user_tables` and `pg_statio_user_tables` to check them.
+uses them to keep query performance up.
 
-Expect `n_tup_ins`, `n_tup_upd`, and `n_tup_del` in `pg_stat_user_tables` to
-match between the origin node and the node applying its changes, if the
-applying node has no local writes of its own and statistics haven't been
-reset. The rest of `pg_stat_user_tables`, and all of `pg_statio_user_tables`,
-reflects each node's own query and I/O activity, so don't expect those
-columns to match. For example:
+Expect `n_tup_ins`, `n_tup_upd`, and `n_tup_del` in `pg_stat_user_tables`
+to roughly match between nodes once statistics were reset during a
+quiescent period, some changes have replicated between the nodes in
+either direction, and all replication lag has since drained, so the
+cluster is quiescent again when you query both nodes. The rest of
+`pg_stat_user_tables`, and all of `pg_statio_user_tables`, reflects each
+node's own query and I/O activity, so don't expect those columns to
+match. For example:
 
 ```sql
 SELECT relname, n_tup_ins, n_tup_upd, n_tup_del
@@ -554,16 +556,10 @@ __OUTPUT__
 (1 row)
 ```
 
-This query returns the same result whether you run it on `node-1`, where
-the writes originated, or on `node-2`, which only applies `node-1`'s
-changes and makes no local writes of its own to `orders`.
-
-The two nodes return matching counters only once they've replicated the
-same history. If `node-2` joins the PGD group after `orders` already has
-1M inserts and 1M updates on `node-1`, its counters start at 1M inserts
-and zero updates. From that point on,
-the two nodes' counters change by the same amounts, since all changes on
-one side replicate to the other.
+This query returns the same result on both `node-1` and `node-2` once the
+1M inserts and 1M updates to `orders` have fully replicated between them
+and the cluster is quiescent again, regardless of which node the writes
+originated on.
 
 Query `pg_stat_user_indexes` for `idx_scan` on the applying node to check
 index usage. Expect identifying indexes to see heavier use than
@@ -577,18 +573,20 @@ for details on all these views.
 
 ## Monitoring consensus and routing
 
-Check Raft consensus, connection routing, and global locks, which all depend on cluster-wide agreement.
+Check Raft consensus, connection routing, and global locks, especially after a network split, node outage, or election, since all three depend on cluster-wide agreement and that's where a stuck DDL statement, a failed election, or misrouted connections show up.
 
 ### Raft consensus
 
-Keep Raft consensus working across all nodes at all times. Without it
-working, data changes still replicate normally, but global DDL/DML locks
-and [Eager Replication](/pgd/current/commit-scopes/quorum-commit/how-quorum-commit-works/#eager-conflict-resolution)
-stop working, galloc sequences eventually run out of chunks, and node
-statuses might fall out of sync. Cluster maintenance
-operations like joining or parting a node, or promoting a standby, are
-still allowed but might hang instead of finishing, and the PGD group
-replication slot stops advancing its LSN, keeping WAL files on disk.
+Confirm Raft consensus is working across all nodes, since PGD relies on
+it to coordinate global DDL/DML locks, [Eager
+Replication](/pgd/current/commit-scopes/quorum-commit/how-quorum-commit-works/#eager-conflict-resolution),
+and galloc sequence chunk allocation across the cluster. Regular data
+replication keeps working even when Raft consensus is temporarily
+unavailable. While it's down, operations that need cluster-wide
+agreement, such as acquiring a global lock, allocating a new galloc
+sequence chunk, joining or parting a node, or promoting a standby, wait
+until consensus resumes instead of completing, and the PGD group
+replication slot pauses advancing its LSN until then.
 
 Query [`bdr.group_raft_details`](/pgd/latest/reference/tables-views-functions/catalogs-visible#bdrgroup_raft_details) to check Raft consensus status across all nodes at once. For example:
 
@@ -612,22 +610,24 @@ Each PGD group elects its own Raft leader, so a node can be the
 `node-1` leads the top-level `pgd` group, while `node-2` leads the
 `group-1` subgroup.
 
-Raft consensus works correctly for a given group when all of these
-conditions are met, checked separately for each `node_group_name`:
+Raft consensus works as long as a majority of nodes in the group can
+reach each other over the network. When a majority is reachable,
+querying `bdr.group_raft_details` shows, for each `node_group_name`:
 
--   A valid state (`RAFT_LEADER` or `RAFT_FOLLOWER`) is defined on all
-    nodes in the group.
--   Only one of the nodes in the group is the `RAFT_LEADER`.
--   The `leader_id` is the same on all rows for the group and must match
-    the `node_id` of the row where `state = RAFT_LEADER`.
+-   A valid state (`RAFT_LEADER` or `RAFT_FOLLOWER`) on all nodes in the
+    group.
+-   Only one node in the group as `RAFT_LEADER`.
+-   The same `leader_id` on every row for the group, matching the
+    `node_id` of the row where `state = RAFT_LEADER`.
 
 Raft consensus periodically starts a new election, independently for
 each group, to define a new `RAFT_LEADER`. During an election, there
 might be an intermediary situation where there's no `RAFT_LEADER`, and
-some of the nodes consider themselves as `RAFT_CANDIDATE`. The election
-can't take longer than `bdr.raft_global_election_timeout` (6 seconds by
-default). If the query above returns an in-election situation, wait for
-the timeout to expire and run the query again. If
+some of the nodes consider themselves as `RAFT_CANDIDATE`. If no
+`RAFT_LEADER` is elected within `bdr.raft_global_election_timeout` (6
+seconds by default), PGD starts a new election attempt. If the query
+above returns an in-election situation, wait for the timeout to pass and
+run the query again. If
 the timeout has passed and some of the listed
 conditions still aren't met, Raft consensus isn't working as expected.
 
@@ -637,7 +637,6 @@ considers itself a `RAFT_CANDIDATE`. In this case, ensure that:
 
 -   All PGD nodes can reach each other over both regular and replication
     connections, which you can verify in `pg_hba.conf`.
--   PGD versions are the same on all nodes.
 -   `bdr.raft_global_election_timeout` is the same on all nodes.
 
 In some cases, especially if nodes are geographically distant from each
@@ -704,7 +703,7 @@ __OUTPUT__
 
 ### Routing
 
-Keep routing working correctly, since it's critical for a seamless application experience, fast failure detection, minimal disruption, and load balancing where it's supported. Query these two views to check it:
+Confirm routing is working correctly, since it's critical for a seamless application experience, fast failure detection, minimal disruption, and load balancing where it's supported. Query these two views to check it:
 
 -   [`bdr.stat_routing_state`](/pgd/latest/reference/tables-views-functions/catalogs-visible/#bdrstat_routing_state) for the state of the connection routing that Connection Manager uses to route connections.
 -   [`bdr.stat_routing_candidate_state`](/pgd/latest/reference/tables-views-functions/catalogs-visible/#bdrstat_routing_candidate_state) for routing candidate nodes from the point of view of the Raft leader (empty on other nodes).
@@ -726,7 +725,7 @@ Watch for DDL, and the DML it affects, stuck waiting on a global lock
 across the PGD group. There are two types of global locks used for DDL replication:
 
 -   A DDL lock, used for serializing all DDL operations on permanent
-    (not temporary) objects (that is, tables) in the database
+    (not temporary) objects, such as tables and sequences, in the database
 -   A DML relation lock, used for locking out writes to relations during DDL
     operations that change the relation definition
 
@@ -757,17 +756,17 @@ timing information.
 
 ## Monitoring transactions and conflicts
 
-Check commit scopes and replication conflicts.
+Check commit scopes to catch slow or stuck commits, and replication conflicts to find concurrent writes worth resolving in your application.
 
 ### Commit scopes
 
-Commit scopes affect transaction performance and, in failure scenarios, can make transactions appear stuck. Query these two views for commit scope statistics:
+Commit scopes let you choose the consistency and availability tradeoffs for your transactions, but they also affect transaction performance and, in failure scenarios, can make transactions appear stuck. Query these two views for commit scope statistics:
 
--   [bdr.stat_commit_scope](/pgd/latest/reference/tables-views-functions/catalogs-visible/#bdrstat_commit_scope) for cumulative statistics for each commit scope. Check `ncalls`, `ncommits`, and `naborts` to see how often a commit scope is used and how often it aborts, and `total_commit_time`, `min_commit_time`, `max_commit_time`, and `mean_commit_time` for slow or worsening commit performance. Use it to spot a commit scope that aborts too often, runs consistently slow, or degrades frequently.
+-   [bdr.stat_commit_scope](/pgd/latest/reference/tables-views-functions/catalogs-visible/#bdrstat_commit_scope) for cumulative statistics for each commit scope. Check `ncalls`, `ncommits`, and `naborts` to see how often a commit scope is used and how often it aborts, and `total_commit_time`, `min_commit_time`, `max_commit_time`, and `mean_commit_time` to track its commit performance over time. Use it to see how well a commit scope is performing, and to catch it if it starts aborting more often, running slower, or degrading frequently.
 
 -   [bdr.stat_commit_scope_state](/pgd/latest/reference/tables-views-functions/catalogs-visible/#bdrstat_commit_scope_state) for the commit scopes backend processes are using right now, including which operation each backend is waiting on (`waiting_op_num`) and how many `PREPARE`, `COMMIT`, or LSN confirmations it still needs (`waiting_prepare_confirmations`, `waiting_commit_confirmations`, `waiting_lsn_confirmations`). Use it to see exactly what a specific transaction is stuck waiting for, not just that it's stuck.
 
-[`bdr.stat_activity`](/pgd/latest/reference/tables-views-functions/catalogs-visible#bdrstat_activity) (see [PGD replication workers](#pgd-replication-workers)) also reports transaction commits in progress. Its `wait_event` column shows the commit scope's wait state while a transaction commits. By default, PGD commits transactions only to the local node, so a `COMMIT` is processed quickly and rarely shows waiting. This monitoring only covers transactions in progress, and doesn't provide historical timing information.
+[`bdr.stat_activity`](/pgd/latest/reference/tables-views-functions/catalogs-visible#bdrstat_activity) (see [PGD replication workers](#pgd-replication-workers)) also reports transaction commits in progress. Its `wait_event` column shows the commit scope's wait state while a transaction commits. By default, PGD commits a transaction immediately on the local node and replicates it to the other nodes asynchronously, so a `COMMIT` is processed quickly and rarely shows waiting. This monitoring only covers transactions in progress, and doesn't provide historical timing information.
 
 A commit scope with a [`DEGRADE ON`](/pgd/current/commit-scopes/degrading/) clause relaxes its requirements after a timeout or a connectivity problem. Query `bdr.stat_commit_scope` to track these degrade events:
 
@@ -816,13 +815,13 @@ WHERE local_time > date_trunc('day', current_timestamp)
 
 ## Monitoring background workers and versions
 
-Watch for stuck background workers, and confirm every node runs the same PGD version.
+Watch for the manager worker getting stuck partway through a background task, and confirm every node converges back to the same PGD version after a rolling upgrade, when versions can temporarily differ.
 
 ### The manager worker
 
-Check what the manager worker is doing, especially if it seems stuck, since
-it's responsible for many background tasks, including managing all the
-other workers. Query the [`bdr.stat_worker`](/pgd/latest/reference/tables-views-functions/catalogs-visible/#bdrstat_worker) view for per-worker statistics on PGD workers,
+Check what the manager worker is doing, since it's responsible for many
+background tasks, including managing all the other workers. Query the
+[`bdr.stat_worker`](/pgd/latest/reference/tables-views-functions/catalogs-visible/#bdrstat_worker) view for per-worker statistics on PGD workers,
 including manager workers. Its `query` field reports the manager's current
 task, prefixed with `pgd manager:`, and its `worker_backend_state` field
 reports whether the manager is idle or busy. For example, this manager is
@@ -839,6 +838,10 @@ __OUTPUT__
  manager     |         30 | active                | pgd manager: moving group slot  | 2026-09-23 14:07:29.116613+00
 (1 row)
 ```
+
+A manager that stays `active` on the same task for far longer than that
+task normally takes, with `worker_query_start` not advancing, is stuck
+and needs investigation.
 
 ### PGD versions
 
