@@ -16,6 +16,11 @@ const products = {
   },
   barman: { name: "Barman" },
   "EDB Advanced Storage Pack": { name: "EDB Advanced Storage Pack" },
+  edb_plugin: {
+    name: "EDB Postgres® AI Plugin for CloudNativePG™",
+    shortName: "EDB Plugin",
+    iconName: IconNames.KUBERNETES,
+  },
   edb_plus: { name: "EDB*Plus" },
   "edb-postgres-ai": {
     name: "EDB Postgres AI",
