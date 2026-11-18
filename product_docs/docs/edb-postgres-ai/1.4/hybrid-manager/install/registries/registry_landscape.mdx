@@ -27,20 +27,20 @@ The OCI distribution specification defines one concept for everything between th
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **OCI spec baseline** | any | `<name>` | *none defined* | Yes — `/`-separated components | Not specified |
 | **Azure ACR** | `<name>.azurecr.io` | `<repository>`, which may itself contain `/` | *No formal concept.* Path acts as a pseudo-namespace | Yes, arbitrary depth | No |
-| **AWS ECR** | `<acct>.dkr.ecr.<region>.amazonaws.com` | `<repository>` | *No formal concept;* `/` in repo names is convention only | Yes, within the repository name | Yes — push to a non-existent repository fails |
+| **AWS ECR** | `<acct>.dkr.ecr.<region>.amazonaws.com` | `<repository>` | *No formal concept;* `/` in repo names is convention only | Yes, within the repository name | Yes by default — push to a non-existent repository fails, unless the account has configured a repository creation template with `CREATE_ON_PUSH` for a matching prefix (opt-in, GA since December 2025) |
 | **AWS ECR Public** | `public.ecr.aws` | `<alias>/<repository>` | **Registry alias** | Yes | Yes |
 | **Google Artifact Registry** | `<region>-docker.pkg.dev` | `<project>/<repository>/<image>` | **Project**, then **repository** — both formal | Yes, below the repository | Yes — repository must exist |
 | **Harbor** | `<host>` | `<project>/<repository>` | **Project** — mandatory first segment | Yes, below the project | Project must exist; repositories auto-create |
-| **Quay / Red Hat Quay** | `quay.io` or `<host>` | `<organization>/<repository>` | **Organization** (or user) | Self-hosted Quay: yes, as a named feature since Quay 3.6 (behind a config flag). Quay.io (the hosted service): no — nested pushes are rejected by default | Configurable |
+| **Quay / Red Hat Quay** | `quay.io` or `<host>` | `<organization>/<repository>` | **Organization** (or user) | Self-hosted Quay: yes, via `FEATURE_EXTENDED_REPOSITORY_NAMES` — opt-in (default `false`) when introduced in 3.6, default `true` in current releases. Quay.io (the hosted service): no — nested pushes are rejected by default | Configurable |
 | **Cloudsmith** | `docker.cloudsmith.io` | `<namespace>/<repository>/<image>` | **Namespace** (the org/account), then **repository** | Yes | Repository must exist |
 | **Sonatype Nexus** | `<host>:<port>` (port connector), a dedicated subdomain (subdomain connector, Pro-only), or a shared path (path-based routing — Sonatype's preferred method, and the only option on Nexus Cloud) | `<repository>/<image>` | **Repository**; also **repository group**, which aggregates several | Yes | Hosted repositories must exist |
 | **JFrog Artifactory** | subdomain, port, or repository-path method | `<repository-key>/<image>` | **Repository key**; **virtual repository** aggregates | Yes | Yes |
 | **GitHub GHCR** | `ghcr.io` | `<owner>/<image>` | **Owner** — user or organization | Yes | No — created on push |
-| **Docker Hub** | `docker.io` | `<namespace>/<repository>` | **Namespace** — user or organization. Official images live in `library/` | No — exactly two levels | No |
+| **Docker Hub** | `docker.io` | `<namespace>/<repository>` | **Namespace** — user or organization. Official images live in `library/` | No — exactly two levels | Undocumented — Docker's official docs describe only manual repository creation via the web UI/API; don't rely on push-to-create behavior |
 | **OpenShift internal registry** | `image-registry.openshift-image-registry.svc:5000` | `<project>/<imagestream>` | **Project** — and it's forced to be the Kubernetes namespace | No — exactly one segment | ImageStream auto-creates on push |
 
 !!! Note Verification status
-Every row above was checked against current vendor documentation as of November 2026, with Nexus, Artifactory, Quay's nesting behavior, and ECR Public's alias semantics specifically re-verified. Vendor products change this kind of detail over time, so if you find a stale cell, it's worth a sanity check against that vendor's current docs before you rely on it.
+Every row above was checked against current vendor documentation as of November 2026, across two verification passes. The second pass caught several time-sensitive changes: AWS ECR's new opt-in create-on-push behavior (GA December 2025), Docker Hub's retirement of organization service accounts in favor of access tokens (December 2024), and JFrog Artifactory's deprecation of classic API keys. Vendor products change this kind of detail over time, so if you find a stale cell, it's worth a sanity check against that vendor's current docs before you rely on it.
 !!!
 
 ### Table B — Authentication field mapping
@@ -49,17 +49,17 @@ Every one of these products presents a `docker login` field labelled "username,"
 
 | Product | `docker login` username takes | Password takes | Native term for a machine identity |
 | :--- | :--- | :--- | :--- |
-| **Azure ACR** | A service principal's app ID, the registry name (admin account), the all-zero GUID `00000000-0000-0000-0000-000000000000` (AAD refresh-token exchange flow), or a scope-map token's own name (repository-scoped token) | Client secret, admin password, Entra access token, or the token's generated password | Service principal; repository-scoped token |
+| **Azure ACR** | A service principal's app ID, the registry name (admin account), the all-zero GUID `00000000-0000-0000-0000-000000000000` (used only with the `az acr login --expose-token` / Entra-token exchange flow — not with a service principal), or a scope-map token's own name (repository-scoped token) | Client secret, admin password, Entra access token, or the token's generated password | Service principal; repository-scoped token |
 | **AWS ECR** | Literally the string `AWS` | Output of `aws ecr get-login-password` — a short-lived token, typically valid 12h | IAM role / instance profile, or EKS managed identity |
 | **Google Artifact Registry** | `_json_key`, `_json_key_base64`, or `oauth2accesstoken` | A service account key (JSON or base64-encoded), or an access token | Service account |
-| **Harbor** | Robot account name: `robot$<name>` for a system-level robot, or `robot$<project>+<name>` for a project-level robot — the more common case in practice | Robot secret (shown once at creation; Harbor doesn't store it) | Robot account |
+| **Harbor** | Robot account name: `robot$<name>` for a system-level robot, or `robot$<project>+<name>` for a project-level robot — the more common case in practice. `robot$` is Harbor's default prefix; admins can rename it instance-wide | Robot secret (shown once at creation; Harbor doesn't store it) | Robot account |
 | **Quay** | Robot account name, in the form `<organization>+<robot>` | Robot token | Robot account |
-| **Cloudsmith** | The namespace, or a real username | API key or entitlement token | Entitlement token |
-| **Sonatype Nexus** | Nexus username | Password or token | Nexus service account |
-| **JFrog Artifactory** | Username, or a token name | Password, API key, or identity token | Access / identity token |
+| **Cloudsmith** | Your real Cloudsmith username (for `docker push`), or `OWNER/REGISTRY` — namespace and repository slug together (for `docker pull` via entitlement token or HTTP Basic auth), or a service token's name for service-token auth | API key or entitlement token | Entitlement token |
+| **Sonatype Nexus** | Nexus username | Password or token | Service account — a formally documented feature with its own tokens and realm, available on Nexus Repository Pro and Nexus Cloud only, not Community Edition |
+| **JFrog Artifactory** | Username, or a token name | Password, identity token, or reference token (classic API keys are deprecated — no longer creatable as of Artifactory 7.98) | Access token / identity token / reference token |
 | **GitHub GHCR** | GitHub username | A classic PAT with `read:packages` (pull) or `write:packages` (pull and push) | PAT, or `GITHUB_TOKEN` inside Actions |
-| **Docker Hub** | Docker ID | A personal access token — required once SSO is enforced (Docker discontinued password CLI login under SSO enforcement on 16-Sep-2024) or once two-factor authentication is enabled; a plain password still works otherwise | Access token, or an organization service account |
-| **OpenShift internal registry** | Any non-empty string, conventionally `unused` or the service account's name | A service account token; `oc registry login` handles this for you | Service account |
+| **Docker Hub** | Docker ID | A personal access token — required once SSO is enforced (Docker discontinued password CLI login under SSO enforcement on 16-Sep-2024) or once two-factor authentication is enabled; a plain password still works otherwise | Access token, or an organization access token (OAT) — the current replacement for the deprecated service-account model, retired December 2024 |
+| **OpenShift internal registry** | Any non-empty string, conventionally `unused` or the service account's name | A service account token — `oc whoami -t` plus `podman login` is the documented in-cluster flow (`oc registry login` also works, and is more commonly used for mirroring to external registries) | Service account |
 
 ### Table C — Reverse lookup
 
