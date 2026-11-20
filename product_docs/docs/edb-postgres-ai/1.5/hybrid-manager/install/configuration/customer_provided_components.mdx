@@ -5,28 +5,26 @@ description: Replace Hybrid Manager's bundled cert-manager, Istio, Velero, or Pr
 deepToC: true
 ---
 
-Hybrid Manager (HM) installs its own copies of several open-source components. If your cluster already runs one of them, you can disable HM's copy and have HM use yours instead.
-
-HM doesn't check a component you provide. If it's too old or misconfigured, the HM installation or later operations can fail. Meet the requirements on this page **before** you install HM.
+Hybrid Manager (HM) installs its own copies of several open-source components. If your cluster already runs one of them, you may be able to disable HM's copy and have HM use yours instead.
 
 ## Supported components and minimum versions
 
-| Component | HM component to disable | Keep enabled | Minimum version |
-|---|---|---|---|
-| cert-manager | `upm-cert-manager` | `upm-trust-manager` | 1.20.5 |
-| Istio | `upm-istio` | `upm-istio-gateway` | 1.30 |
-| Velero | `upm-velero` | `upm-velero-config` | 1.17, with the matching provider plugin |
-| Prometheus Operator | `upm-prometheus-operator` | `upm-observability-base`, `upm-prometheus` | 0.86 |
+!!! Warning
 
-Each minimum version is the oldest release still supported upstream, so the minimums rise as new upstream versions ship. Use a version your provider still supports.
+There may be other components named similarly to the components below (such as `upm-prometheus`). These components **are still required**, disable them at your own peril.
 
-Disable only the component that installs the software. The components in the **Keep enabled** column hold HM's own configuration for that software, such as issuers, gateways, and backup schedules, and HM needs them whichever installation you use.
 
-Other HM components can't be replaced with your own installation. This includes `upm-spire`.
+| Component | HM component to disable | Minimum version |
+|---|---|---|
+| cert-manager | `upm-cert-manager` | 1.20.5 |
+| Istio | `upm-istio` | 1.30 |
+| Prometheus Operator | `upm-prometheus-operator`  | 0.86 |
 
-## Disable the bundled component
+Before disabling a component, make sure to consult it's section in [Additional configuration](#additional-configuration) below.
 
-Add the HM component to `disabledComponents` in your `HybridControlPlane` manifest before you install:
+## Disabling the bundled component
+
+To disable a bundled component, simply add the HM component to `disabledComponents` in your `HybridControlPlane` manifest before you install:
 
 ```yaml
 spec:
@@ -38,36 +36,55 @@ spec:
 
 For more about `disabledComponents`, see [Managing Hybrid Manager components](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/manage_components/#permanently-disabling-a-component).
 
-## cert-manager
+## Additional configuration
+
+### cert-manager
 
 Requirements:
 
-- cert-manager 1.20.5 or later, with its CRDs (`cert-manager.io/v1`) installed.
-- The cainjector running. HM webhooks rely on the `cert-manager.io/inject-ca-from` annotation.
+- cert-manager `1.20.5` or later with up-to-date CRDs.
+- cainjector enabled.
 - Installed in the `cert-manager` namespace.
-
-HM's `upm-trust-manager` component creates the issuers and CA bundle that HM uses, so you don't need to create any issuers.
 
 On OpenShift, HM disables `upm-cert-manager` automatically and uses the Red Hat cert-manager Operator. See [Verifying the cert-manager dependency](openshift_operator_airgapped#verifying-the-cert-manager-dependency).
 
-## Istio
+For example, with the upstream helm charts:
+
+```shell
+helm install cert-manager oci://quay.io/jetstack/charts/cert-manager \
+  --version 1.20.5 \
+  -n cert-manager --create-namespace \
+  --set crds.enabled=true
+```
+
+### Istio
 
 Requirements:
 
-- Istio 1.30 or later, with `istio-base` and `istiod` installed in the `istio-system` namespace.
-- Sidecar mode with the default revision. HM selects pods for injection by label, so revision-based (`istio.io/rev`) and ambient-only installations aren't supported.
-- Native sidecars and dual-stack proxy support enabled in istiod.
-- The `istio-system` namespace labeled `pgai.enterprisedb.com/system=true`. HM copies its image pull secret only to namespaces with this label, and HM's gateway component runs images from the EDB registry in `istio-system`.
-
-`upm-istio-gateway` stays enabled and deploys HM's ingress gateway onto your control plane.
+- Version `1.30` or later
+- Installed in the `istio-system` namespace
+  - `pgai.enterprisedb.com/system=true` label is set on the namespace
+- Sidecar mode enabled (ambient mode is not supported at this time)
+- `istio-base`:
+  - with `defaultRevision` set to `default`
+- `istiod`:
+  - Native sidecars enabled via `pilot.env.ENABLE_NATIVE_SIDECARS`
+  - Dual stack support enabled via:
+    - `pilot.env.ISTIO_DUAL_STACK=true`
+    - `meshconfig.defaultConfig.proxyMetadata.ISTIO_DUAL_STACK=true`
+    - `pilot.ipFamilyPolicy=PreferDualStack`
 
 For example, with the upstream Helm charts:
 
 ```shell
-helm install istio-base istio/base --version <ISTIO_VERSION> \
-  -n istio-system --create-namespace --set defaultRevision=default
+helm install istio-base istio/base \
+  --version 1.30 \
+  -n istio-system --create-namespace \
+  --set defaultRevision=default
 
-helm install istiod istio/istiod --version <ISTIO_VERSION> -n istio-system \
+helm install istiod istio/istiod \
+  --version 1.30 \
+  -n istio-system \
   --set pilot.env.ENABLE_NATIVE_SIDECARS=true \
   --set pilot.env.ISTIO_DUAL_STACK=true \
   --set meshConfig.defaultConfig.proxyMetadata.ISTIO_DUAL_STACK=true \
@@ -76,64 +93,16 @@ helm install istiod istio/istiod --version <ISTIO_VERSION> -n istio-system \
 kubectl label namespace istio-system pgai.enterprisedb.com/system=true
 ```
 
-## Velero
-
-Requirements:
-
-- Velero 1.17 or later, installed in the `velero` namespace with a service account named `velero`.
-- The Velero plugin for your object storage provider, at the version paired with your Velero release.
-- EDB's `velero-plugin-for-edbpgai` plugin. HM needs it to restore its resources during disaster recovery. Its image is in the EDB registry, so the Velero deployment needs an image pull secret for that registry.
-- The Kopia uploader. HM doesn't use the Velero node agent or CSI snapshots, so you don't need to deploy them.
-- No backup storage location or volume snapshot location created by your installation. `upm-velero-config` creates the `default` locations, the `velero-backup-kube-state` schedule, and the storage credentials.
-
-For example, with the upstream Helm chart:
-
-```yaml
-image:
-  tag: <VELERO_VERSION>
-  imagePullSecrets:
-    - <EDB_REGISTRY_PULL_SECRET>
-initContainers:
-  - name: velero-plugin-for-<PROVIDER>
-    image: velero/velero-plugin-for-<PROVIDER>:<PLUGIN_VERSION>
-    volumeMounts:
-      - mountPath: /target
-        name: plugins
-  - name: velero-plugin-for-edbpgai
-    image: <EDB_REGISTRY>/velero-plugin-for-edbpgai/velero-plugin-for-edbpgai:<EDBPGAI_PLUGIN_VERSION>
-    volumeMounts:
-      - mountPath: /target
-        name: plugins
-configuration:
-  backupStorageLocation: []
-  volumeSnapshotLocation: []
-  uploaderType: kopia
-  extraArgs:
-    - --disable-informer-cache=true
-credentials:
-  useSecret: false
-snapshotsEnabled: false
-deployNodeAgent: false
-serviceAccount:
-  server:
-    name: velero
-```
-
-!!!note
-The Velero Helm chart reads image pull secrets from `image.imagePullSecrets`. It ignores a top-level `imagePullSecrets` key.
-
-The chart's CRD upgrade job picks its `kubectl` image tag to match your Kubernetes version. If that tag doesn't exist for your version, the job can't pull its image. Set `kubectl.image.tag` to an available tag.
-!!!
-
 ## Prometheus Operator
 
 Requirements:
 
-- Prometheus Operator 0.86 or later.
-- All `monitoring.coreos.com` CRDs installed, including the `v1alpha1` `PrometheusAgent`, `ScrapeConfig`, and `AlertmanagerConfig` CRDs. Outside OpenShift, HM runs Prometheus in agent mode.
-- CRDs at the same version as your operator or newer. An older CRD schema silently drops fields that HM sets, without reporting an error.
-- The operator reconciling HM's `Prometheus` and `Alertmanager` resources in the `edb-observability` namespace. These resources carry no `operator.prometheus.io/controller-id` annotation, so an operator started with `--controller-id` ignores them.
-- The operator watching `ServiceMonitor`, `PodMonitor`, and `PrometheusRule` resources in all namespaces. HM's Prometheus selects them from every namespace by the `upm-prometheus.k8s.enterprisedb.io/scrape-enabled: "true"` label.
-- Only one Prometheus Operator reconciling the `edb-observability` namespace.
+- Version `0.86` or later with up-to-date CRDs
+- An operator watching for the following resource types in the `edb-observability` namespace:
+  - `Prometheus`
+  - `Alertmanager`
+  - `ServiceMonitor`
+  - `PodMonitor`
+  - `PrometheusRule`
 
 For a step-by-step guide, see [Bring your own Prometheus Operator](/portal/kubernetes/learn/how-to/hybrid-manager/byo-prometheus-operator).
