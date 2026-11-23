@@ -1,0 +1,251 @@
+---
+title: "Lasso on hosts"
+navTitle: "Hosts"
+description: "Install Lasso from the edb-lasso5 package on a Linux host, set it up as a service, and run it ad hoc."
+---
+
+On a host (a physical server, a virtual machine or a cloud instance running Linux), Lasso is
+installed from the `edb-lasso5` package. It runs as a systemd service that collects on a schedule
+and uploads each collection to Systems Insights, or by hand when you need a single collection. To
+run Lasso in a Kubernetes cluster instead, see [Lasso on Kubernetes](kubernetes). Every setting
+and flag is in the hosts reference: [Configuration](configuration) and
+[Command line](command-line).
+
+Contents: [Requirements](#requirements) · [Install](#install) ·
+[Agent or ad hoc](#choose-how-to-run-it-agent-or-ad-hoc) · [Set up the agent](#set-up-the-agent) ·
+[Run ad hoc](#run-ad-hoc) · [Collect to a file](#collect-to-a-file-and-upload-it) ·
+[Upgrade](#upgrade) · [Uninstall](#uninstall) · [Troubleshooting](#troubleshooting)
+
+## Requirements
+
+| | |
+|---|---|
+| Operating system | Linux, `amd64` (x86-64) or `arm64` (aarch64). |
+| Package format | Debian (`.deb`) or RPM (`.rpm`). |
+| Tokens | Your **EDB subscription token** (the package repository) and your **company token** and **upload URL** (**Set up lasso**, in the **Collections** tab of your company's page in Systems Insights). |
+| Network | HTTPS to Systems Insights, unless you [collect to a file](#collect-to-a-file-and-upload-it). |
+
+The package installs a single self-contained binary: there is no runtime or interpreter to
+install.
+
+## Install
+
+Configure the EDB repository with the setup script for your subscription, then install the
+package. Replace `{EDB_TOKEN_HERE}` with your EDB subscription token.
+
+**Debian / Ubuntu:**
+
+{/* TODO(DOCS-4429): the repository paths below use dev. Replace with the production paths before publishing. */}
+
+```bash
+curl -1sLf 'https://downloads.enterprisedb.com/{EDB_TOKEN_HERE}/dev/setup.deb.sh' | sudo -E bash
+sudo apt-get install -y edb-lasso5
+```
+
+**RHEL / Rocky / AlmaLinux:**
+
+```bash
+curl -1sLf 'https://downloads.enterprisedb.com/{EDB_TOKEN_HERE}/dev/setup.rpm.sh' | sudo -E bash
+sudo dnf install -y edb-lasso5
+```
+
+Check it:
+
+```bash
+lasso5 --version
+```
+
+The package installs:
+
+| Path | Purpose |
+|---|---|
+| `/usr/bin/lasso5` | The Lasso binary. |
+| `/etc/lasso5/config.yaml` | Default configuration file (mode `0644`, owner `enterprisedb`, readable by any user). Marked as a config file, so it is **not overwritten** on upgrade. |
+| `/etc/lasso5/` | Configuration directory (mode `0755`, group `enterprisedb`). |
+| `/usr/lib/systemd/system/lasso5.service` | systemd service unit (installed **disabled** and **stopped**). |
+| `/etc/sudoers.d/lasso5` | Commands the service may run as another user, all commented out. Marked as a config file. |
+
+The service is left disabled on install, so you can review and edit the configuration before
+Lasso begins collecting.
+
+## Choose how to run it: agent or ad hoc
+
+- **Agent**: Lasso runs continuously as a systemd service, collects on the `schedule` in
+  `/etc/lasso5/config.yaml`, and uploads each collection. Use this for ongoing, unattended
+  collection: follow [Set up the agent](#set-up-the-agent).
+- **Ad hoc**: you run `lasso5` by hand when you need a snapshot (for example while
+  troubleshooting on a call), and leave the service disabled. Follow
+  [Set up the agent](#set-up-the-agent) up to step 5, then [Run ad hoc](#run-ad-hoc).
+
+## Set up the agent
+
+The service runs as the `enterprisedb` user (not `root`), connects to PostgreSQL over TCP on
+localhost, and takes passwords from that user's `~/.pgpass`. Set these up before you start it.
+
+1. **Create a monitoring role** in PostgreSQL. A `pg_monitor` role is recommended over the
+   `postgres` superuser:
+
+   ```sql
+   CREATE ROLE lasso LOGIN PASSWORD 'choose-a-password' IN ROLE pg_monitor;
+   ```
+
+   `pg_hba.conf` must accept a password (`scram-sha-256` or `md5`) for `lasso` from `127.0.0.1`
+   and `::1`. EDB Postgres Advanced Server listens on port `5444` by default, not `5432`.
+
+   On EDB Postgres Distributed (PGD), also grant `bdr_monitor`, in the PGD database. Without it the
+   PGD service reports its peer state as unknown. PGD replicates roles, so run this on one node:
+
+   ```sql
+   GRANT bdr_monitor TO lasso;
+   ```
+
+2. **Give the service the password** in `enterprisedb`'s `~/.pgpass`. The package creates that user
+   with a shell for this:
+
+   ```bash
+   sudo -iu enterprisedb sh -c 'echo "localhost:5432:*:lasso:choose-a-password" >> ~/.pgpass && chmod 600 ~/.pgpass'
+   ```
+
+   The file must be readable by its owner only, or it is ignored. Its home is `/var/lib/edb` when
+   the package created the user; if EDB Postgres Advanced Server created it first, check with
+   `getent passwd enterprisedb`.
+
+3. **Edit `/etc/lasso5/config.yaml`**: set your `company_token` and the `upload_url` (both from
+   **Set up lasso** in the **Collections** tab of your company's page in Systems Insights), check
+   the PostgreSQL service's `user` is your role (`lasso` by default), and add the other services
+   on this host. You can also [tag](configuration#tags-tags) the host and its services. See
+   [Configuration](configuration).
+
+4. **Let the service read what PostgreSQL owns.** Some data can only be read as the server's owner:
+   `pg_controldata`, and the files in its data directory such as `postgresql.conf` and
+   `pg_hba.conf`. The service reads them through `sudo`, for the exact commands allowed in
+   `/etc/sudoers.d/lasso5`. The package installs that file with every line commented out, so
+   uncomment the line for PostgreSQL, and those for Barman or repmgr if they run on this host:
+
+   ```bash
+   sudo visudo -f /etc/sudoers.d/lasso5
+   sudo visudo -cf /etc/sudoers.d/lasso5     # check it
+   ```
+
+   A line must match the exact binary and arguments Lasso runs: when you set a service's
+   `config_file` to a non-default path, adjust its line to match. Lasso re-checks every 5 minutes,
+   so no restart is needed. See
+   [Running commands as another user](configuration#running-commands-as-another-user-run_as).
+
+5. **Check it before you start the service**, as the service's user. `--dry-run` connects to each
+   service and reports whether it's up; a single shallow collection shows what will be sent:
+
+   ```bash
+   sudo -iu enterprisedb lasso5 /etc/lasso5/config.yaml --dry-run
+   sudo -iu enterprisedb lasso5 /etc/lasso5/config.yaml --depth shallow --output-mode local | head
+   ```
+
+   Give `--depth` for a single run: the packaged config has a `schedule`, so without it Lasso
+   starts collecting on that schedule and keeps running.
+
+6. **Enable and start the service, and send a first collection:**
+
+   ```bash
+   sudo systemctl enable --now lasso5
+   sudo -iu enterprisedb lasso5 /etc/lasso5/config.yaml --depth deep --output-mode upload
+   ```
+
+   The service's first scan follows its `schedule` (midnight in the packaged config), and Systems
+   Insights skips telemetry from a system it has no scan of yet. The one-off collection makes the
+   host appear in Systems Insights now.
+
+7. **Check its status and logs:**
+
+   ```bash
+   systemctl status lasso5
+   journalctl -u lasso5 -f
+   ```
+
+The unit runs:
+
+```ini
+ExecStart=/usr/bin/lasso5 /etc/lasso5/config.yaml --agent --output-mode upload --log-format json
+```
+
+`--agent` keeps the service running even if no `schedule` is configured, so the unit stays active
+and runs scheduled collections once a schedule is set. See [Run modes](command-line#run-modes).
+
+`/etc/lasso5/config.yaml` is readable by any user. To keep the company token out of it, set it in
+the unit instead and leave `company_token` empty:
+
+```bash
+sudo systemctl edit lasso5
+# add under [Service]:  Environment=LASSO_COMPANY_TOKEN=<your company token>
+```
+
+To run the service as another user, override both its user and group. The sudoers lines name
+`enterprisedb`, so change them too; running as `root` needs none, since Lasso then switches user
+itself:
+
+```bash
+sudo systemctl edit lasso5
+# add under [Service]:  User=postgres  and  Group=postgres
+```
+
+## Run ad hoc
+
+Copy the packaged config to a working file, so your changes don't alter what the service collects,
+and run it as `enterprisedb` so its `~/.pgpass` and sudoers lines apply:
+
+```bash
+sudo -iu enterprisedb cp /etc/lasso5/config.yaml lasso5-manual.yaml
+sudo -iu enterprisedb lasso5 lasso5-manual.yaml --depth deep --output-mode file
+```
+
+The collection is written to `enterprisedb`'s home (`/var/lib/edb`), ready to upload in Systems
+Insights. Always give `--depth`: with the packaged `schedule`, Lasso otherwise keeps running. See
+[Command line](command-line) for the depths and output modes.
+
+## Collect to a file and upload it
+
+When a host can't reach Systems Insights, or you want the file itself, collect to a file and
+upload it yourself:
+
+```bash
+sudo -iu enterprisedb lasso5 /etc/lasso5/config.yaml --depth deep --output-mode file --output-dir /tmp
+ls /tmp/lasso-*.json.gz
+```
+
+Lasso writes `lasso-<collection_id>.json.gz` to `--output-dir` (without it, to the current
+directory: `enterprisedb`'s home, `/var/lib/edb`). Copy it to a machine that can reach Systems
+Insights and upload it from your company's page. The file holds the same validated payload an
+upload would send; see [Collection payload](payload).
+
+## Upgrade
+
+Upgrade the package with your package manager, then restart the service so it runs the new
+version:
+
+```bash
+sudo apt-get install --only-upgrade edb-lasso5     # Debian / Ubuntu
+sudo dnf upgrade edb-lasso5                        # RHEL / Rocky / AlmaLinux
+sudo systemctl restart lasso5
+```
+
+`/etc/lasso5/config.yaml` and `/etc/sudoers.d/lasso5` are kept as you edited them.
+
+## Uninstall
+
+Remove the package with your package manager (`apt-get remove edb-lasso5` or
+`dnf remove edb-lasso5`). The service is stopped and disabled as part of removal. These stay
+behind:
+
+- the `enterprisedb` user and its `~/.pgpass`, since EDB's server packages often share that user;
+- on Debian and Ubuntu, `/etc/lasso5/config.yaml` and `/etc/sudoers.d/lasso5`: use
+  `apt-get purge edb-lasso5` to remove them too;
+- the `lasso` role in PostgreSQL.
+
+## Troubleshooting
+
+| Symptom | Cause, and fix |
+|---|---|
+| Log: *run_as postgres: sudo does not allow /usr/bin/cat .../postgresql.conf*, and those settings are missing | The PostgreSQL line in `/etc/sudoers.d/lasso5` is commented out, or doesn't match a non-default `config_file`: see [step 4](#set-up-the-agent). |
+| Log: *target entity has no scan*, and the host doesn't appear | Systems Insights has no scan of the host yet: send a deep collection ([step 6](#set-up-the-agent)). |
+| PostgreSQL down in the dry run | The role can't log in: `pg_hba.conf` doesn't accept its password from localhost ([step 1](#set-up-the-agent)), or `~/.pgpass` has another password, isn't mode `600`, or is in another user's home ([step 2](#set-up-the-agent)). |
+| PGD peer state unknown | The role lacks `bdr_monitor`: see [step 1](#set-up-the-agent). |
+| A run by hand doesn't exit | No `--depth`: the packaged config's `schedule` started the agent. |
