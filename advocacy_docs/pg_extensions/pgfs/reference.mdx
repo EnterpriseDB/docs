@@ -41,6 +41,8 @@ These functions are created in the `pgfs` schema to create, manage, and view the
 | `pgfs.get_default_storage_location`               | TABLE       | Retrieves details of the default storage location.                                                                           |
 | `pgfs.get_storage_location`                       | TABLE       | Retrieves details for a specific storage location by name.                                                                   |
 | `pgfs.list_storage_locations`                     | TABLE       | Returns a list of all PGFS storage locations including their URLs, IDs, options, and credentials.                                      |
+| `pgfs.oauth_device_start`                         | TABLE       | Starts a device code sign-in for a `sharepoint://` storage location and returns the code the user enters.                   |
+| `pgfs.oauth_device_poll`                          | TEXT        | Checks whether the user finished a device code sign-in, and stores the token when they did.                                  |
 | `pgfs.set_default_storage_location`               | TEXT        | Updates the `pgfs.config` table to set a global default storage location.                                                    |
 | `pgfs.update_storage_location`                    | TEXT        | Replaces an existing storage location with new configuration details.                                                        |
 
@@ -52,7 +54,7 @@ Creates a storage location in the database using the following parameters:
 | Parameter     | Type | Default | Description                                                                                                                                         |
 |---------------|------|---------|-----------------------------------------------------------------------------------------------------------------------------------------------------|
 | `name`        | TEXT | None    | Name for storage location.                                                                                                                           |
-| `url`         | TEXT | None    | URL for this storage location in the `prefix://path` format. The prefix  can be `s3:`, `gs:`, `file:`, `az:`, `adl:`, `azure:`, `abs:`, `abfss`, or `https`. |
+| `url`         | TEXT | None    | URL for this storage location in the `prefix://path` format. The prefix  can be `s3:`, `gs:`, `file:`, `az:`, `adl:`, `azure:`, `abs:`, `abfss`, `https`, or `sharepoint:`. |
 | `options`     | JSON | Null    | Options for the storage location (optional).                                                                                                        |
 | `credentials` | JSON | Null    | Credentials for the storage location (optional).                                                                                                     |
 
@@ -80,7 +82,7 @@ Creates a storage location in the database and associates it with a foreign tabl
 | Parameter               | Type | Default | Description                                                                                                                                         |
 |-------------------------|------|---------|-----------------------------------------------------------------------------------------------------------------------------------------------------|
 | `storage_location_name` | TEXT | None    | Name for storage location and the table prefix.                                                                                                     |
-| `url`                   | TEXT | None    | URL for this storage location in the `prefix://path` format. The prefix  can be `s3:`, `gs:`, `file:`, `az:`, `adl:`, `azure:`, `abs:`, `abfss`, or `https`. |
+| `url`                   | TEXT | None    | URL for this storage location in the `prefix://path` format. The prefix  can be `s3:`, `gs:`, `file:`, `az:`, `adl:`, `azure:`, `abs:`, `abfss`, `https`, or `sharepoint:`. |
 | `options`               | JSON | Null    | Connection parameters for the storage location  (optional).                                                                                          |
 | `credentials`           | JSON | Null    | Authentication parameters for the storage location (optional).                                                                                       |
                                                                                                 |
@@ -118,7 +120,7 @@ It returns the following values:
 | Column        | Type | Description                                                                                                                                         |
 |---------------|------|-----------------------------------------------------------------------------------------------------------------------------------------------------|
 | `name`        | TEXT | Name for storage location.                                                                                                                          |
-| `url`         | TEXT | URL for this storage location in the `prefix://path` format. The prefix  can be `s3:`, `gs:`, `file:`, `az:`, `adl:`, `azure:`, `abs:`, `abfss`, or `https`. |
+| `url`         | TEXT | URL for this storage location in the `prefix://path` format. The prefix  can be `s3:`, `gs:`, `file:`, `az:`, `adl:`, `azure:`, `abs:`, `abfss`, `https`, or `sharepoint:`. |
 | `options`     | JSON | Options used to connect the given storage location.                                                                                                              |
 | `credentials` | JSON | Credentials used to connect the given storage location.                                                                                                          |
 
@@ -130,10 +132,49 @@ Lists all storage locations in the database with the following values:
 | Column        | Type | Description                                                                                                                                         |
 |---------------|------|-----------------------------------------------------------------------------------------------------------------------------------------------------|
 | `name`        | TEXT | Name for storage location.                                                                                                                          |
-| `url`         | TEXT | URL for this storage location in the `prefix://path` format. The prefix  can be `s3:`, `gs:`, `file:`, `az:`, `adl:`, `azure:`, `abs:`, `abfss`, or `https`. |
+| `url`         | TEXT | URL for this storage location in the `prefix://path` format. The prefix  can be `s3:`, `gs:`, `file:`, `az:`, `adl:`, `azure:`, `abs:`, `abfss`, `https`, or `sharepoint:`. |
 | `options`     | JSON | Options used for the storage location.                                                                                                              |
-| `credentials` | JSON | Credentials used for the storage location.                                                                                                          |
+| `credentials` | JSON | The names of the credentials configured for the storage location. The values are replaced with `<redacted>`. Use `pgfs.get_storage_location()` to read the values. |
 
+Credentials come from the calling user's own user mapping, or from the `PUBLIC` mapping if the user has none.
+
+
+#### pgfs.oauth_device_start
+
+Starts signing in to a `sharepoint://` storage location as a user, using the OAuth device code flow. Only the owner of the storage location can run it. The storage location must have a `client_id` and no `client_secret`. See [Using PGFS with SharePoint and OneDrive](./using/sharepoint).
+
+| Parameter               | Type | Default | Description                           |
+|-------------------------|------|---------|---------------------------------------|
+| `storage_location_name` | TEXT | None    | Name of the storage location.         |
+
+It returns the following values:
+
+| Column                      | Type | Description                                                                          |
+|-----------------------------|------|--------------------------------------------------------------------------------------|
+| `user_code`                 | TEXT | The code the user enters at the verification URL.                                    |
+| `verification_url`          | TEXT | The URL the user opens, on any device, to enter the code and sign in.                |
+| `verification_url_complete` | TEXT | The verification URL with the code included, when Microsoft provides one.            |
+| `expires_in`                | INT  | The number of seconds before the code expires.                                       |
+| `interval`                  | INT  | The number of seconds to wait between polls.                                         |
+
+#### pgfs.oauth_device_poll
+
+Completes a sign-in that `pgfs.oauth_device_start()` began. When the user has signed in, it stores the token in the storage location's user mapping. Run it as a separate statement from `pgfs.oauth_device_start()`.
+
+| Parameter               | Type | Default | Description                                                                                  |
+|-------------------------|------|---------|----------------------------------------------------------------------------------------------|
+| `storage_location_name` | TEXT | None    | Name of the storage location.                                                                |
+| `wait_seconds`          | INT  | 0       | How long to keep checking before returning. With `0`, it checks once.                        |
+
+It returns one of the following values as TEXT:
+
+| Value        | Meaning                                                              |
+|--------------|----------------------------------------------------------------------|
+| `pending`    | The user hasn't finished signing in yet.                             |
+| `slow_down`  | Microsoft asks you to poll less often. Wait longer between polls.    |
+| `authorized` | The user signed in. The token is stored and the storage location works. |
+| `declined`   | The user declined the sign-in. Start again.                          |
+| `expired`    | The code expired. Start again.                                       |
 
 #### pgfs.set_default_storage_location
 

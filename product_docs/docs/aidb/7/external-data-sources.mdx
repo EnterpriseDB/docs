@@ -1,7 +1,7 @@
 ---
 title: Configuring external storage
 navTitle: External storage
-description: How to connect AIDB pipelines to external storage — S3-compatible object stores, Google Cloud Storage, Azure, and local file systems — using PGFS storage locations and AIDB volumes.
+description: How to connect AIDB pipelines to external storage — S3-compatible object stores, Google Cloud Storage, Azure, SharePoint and OneDrive, and local file systems — using PGFS storage locations and AIDB volumes.
 redirects:
  - /edb-postgres-ai/latest/ai-factory/pipeline/pgfs
  - /edb-postgres-ai/latest/ai-factory/pipeline/volumes
@@ -10,7 +10,7 @@ redirects:
 AIDB pipelines can read from two types of data source:
 
 - **Postgres tables** — reference a table directly by name using the `source` parameter in `aidb.create_pipeline()`. See [Creating pipelines](./data-pipelines/data-processing#table-sources).
-- **External storage volumes** — connect S3-compatible object stores, Google Cloud Storage, Azure, or local file systems via PGFS. The rest of this page covers how to set this up.
+- **External storage volumes** — connect S3-compatible object stores, Google Cloud Storage, Azure, SharePoint, OneDrive, or local file systems via PGFS. The rest of this page covers how to set this up.
 
 External storage is accessed through the Postgres File System (PGFS) extension, which maps external storage into Postgres as storage locations. AIDB then wraps each storage location in a *volume* that pipelines reference by name. A volume is a [foreign table](https://www.postgresql.org/docs/current/sql-createforeigntable.html), so you can list, read, write, and delete objects with standard SQL.
 
@@ -75,7 +75,22 @@ SELECT pgfs.create_storage_location(
 );
 ```
 
-For full details on storage location options for S3, GCS, and Azure, see the [PGFS documentation](/pg_extensions/pgfs/).
+### SharePoint and OneDrive
+
+Use a `sharepoint://` URL to read files from a SharePoint document library or a OneDrive. The host and path are the folder inside the library, and the `site_id` or `drive_id` option chooses the library. You can sign in as an app with a client secret, or as a user with a device code.
+
+```sql
+SELECT pgfs.create_storage_location(
+    name        => 'policies_sp',
+    url         => 'sharepoint://Policies',
+    options     => '{"tenant": "<tenant id>", "client_id": "<app id>", "site_id": "<site id>"}',
+    credentials => '{"client_secret": "<secret>"}'
+);
+```
+
+For the sign-in options, the device code flow, and the limits of SharePoint names, see [Using PGFS with SharePoint and OneDrive](/pg_extensions/pgfs/using/sharepoint).
+
+For full details on storage location options for S3, GCS, Azure, and SharePoint, see the [PGFS documentation](/pg_extensions/pgfs/).
 
 !!!Note Restricting egress to your object store
 PGFS supports an optional outbound allowlist (`pgfs.egress_allowlist`, with `edb.egress_allowlist` as a shared fallback) that restricts which hosts PGFS is allowed to reach when accessing storage locations. This is independent of AIDB's allowlist for model-provider traffic; both can be configured together. See [PGFS — Network egress](/pg_extensions/pgfs/configuring#network-egress) and [AIDB — Network egress](./install/configure#network-egress).
@@ -101,7 +116,7 @@ Parameters:
 | `name`        | Unique name for the volume. Must be a valid unquoted PostgreSQL identifier (lowercase, starts with a letter or underscore, contains only letters, digits, and underscores — no dashes or spaces). Used as the foreign-table name. |
 | `server_name` | Name of the PGFS storage location to attach.                                                             |
 | `path`        | Optional sub-path within the storage location. See [Path handling](#path-handling) below.                |
-| `data_format` | The type of data in this volume. One of `Text`, `Image`, or `Pdf`. Pipelines use this to choose the correct parsing step. |
+| `data_format` | The type of data in this volume. One of `Text`, `Image`, or `Pdf`. Pipelines use this to choose the correct parsing step. There's no separate format for Word, PowerPoint, or Excel files. See [Reading Office documents from SharePoint](#reading-office-documents-from-sharepoint). |
 
 !!!note
 `data_format` is metadata — it tells AIDB how to treat the objects, but doesn't filter them. Ensure the volume only contains objects of the declared format.
@@ -140,6 +155,21 @@ SELECT pgfs.create_storage_location('local_tmp_pgfs', 'file:///tmp/pgfs/');
 SELECT aidb.create_volume('ocr_input_volume', 'local_tmp_pgfs', 'ocr_input/', 'Image');
 ```
 
+### Example: Office documents in SharePoint
+
+```sql
+SELECT pgfs.create_storage_location(
+    name        => 'policies_sp',
+    url         => 'sharepoint://Policies',
+    options     => '{"tenant": "<tenant id>", "client_id": "<app id>", "site_id": "<site id>"}',
+    credentials => '{"client_secret": "<secret>"}'
+);
+
+SELECT aidb.create_volume('policy_files', 'policies_sp', '/', 'Pdf');
+```
+
+See [Reading Office documents from SharePoint](#reading-office-documents-from-sharepoint) to parse these files in a pipeline.
+
 ## Step 3: Using the volume as a pipeline source
 
 Set the `source` parameter in `aidb.create_pipeline()` to the volume name. Volume sources work the same as table sources from the pipeline's perspective:
@@ -156,6 +186,29 @@ SELECT aidb.create_pipeline(
 ```
 
 See [Create a pipeline](./data-pipelines/data-processing#volume-sources-pgfs) for a full walkthrough.
+
+## Reading Office documents from SharePoint
+
+AIDB can ingest Microsoft Word (`.docx`), PowerPoint (`.pptx`), and Excel (`.xlsx`) files, along with PDFs, using the [`ParseDocument`](./data-pipelines/pipeline-steps#parsedocument) step. Combined with a SharePoint or OneDrive storage location, a pipeline can keep a knowledge base in step with the files people already maintain in Microsoft 365.
+
+1. Create a [`sharepoint://` storage location](#sharepoint-and-onedrive) and a volume on it, as in [Example: Office documents in SharePoint](#example-office-documents-in-sharepoint).
+
+   There's no separate volume `data_format` for Office files. `data_format` is metadata and doesn't filter objects, so declare a volume of mixed binary documents as `Pdf`. `ParseDocument` identifies each file from its contents, not from its name or from `data_format`.
+
+2. Use the volume as the source of a pipeline that starts with `ParseDocument`:
+
+   ```sql
+   SELECT aidb.create_pipeline(
+       name           => 'policy_pipeline',
+       source         => 'policy_files',
+       step_1         => 'ParseDocument',
+       step_2         => 'ChunkText',
+       step_3         => 'KnowledgeBase',
+       step_3_options => aidb.knowledge_base_config('bert_local', 'Text')
+   );
+   ```
+
+Each file becomes one row per page, section, slide, or sheet. Files that AIDB can't read, such as legacy `.doc`, `.xls`, and `.ppt` files and password-protected Office files, are recorded with the reason in the pipeline's [error log](./data-pipelines/orchestration/error-log), and the run continues with the other files.
 
 ## Managing volumes
 

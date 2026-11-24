@@ -1,6 +1,6 @@
 ---
 title: Pipeline steps
-description: Learn how to configure each pipeline step — ChunkText, ParseHtml, ParsePdf, PdfToImage, PerformOcr, SummarizeText, and KnowledgeBase — and how to persist intermediate step output, when building AI pipelines in EDB Postgres AI.
+description: Learn how to configure each pipeline step — ChunkText, ParseHtml, ParsePdf, ParseDocument, PdfToImage, PerformOcr, SummarizeText, and KnowledgeBase — and how to persist intermediate step output, when building AI pipelines in EDB Postgres AI.
 ---
 
 Each step in an AI pipeline is defined by its operation type and an optional configuration object. You pass the operation name as a string to the `step_N` parameter of `aidb.create_pipeline()`, and the configuration as JSONB to the corresponding `step_N_options` parameter.
@@ -186,6 +186,51 @@ SELECT aidb.create_pipeline(
 ### Result
 
 `ParsePdf` unnests results — a multi-page PDF produces one row per page, each with a `part_id` corresponding to the page index.
+
+## ParseDocument
+
+Extracts text from PDF, Word (`.docx`), PowerPoint (`.pptx`), and Excel (`.xlsx`) files. Use it when a source holds a mix of Microsoft Office files and PDFs, or when you don't know in advance which format each file is. The step identifies each file from its contents and parses it with the matching parser. A file that isn't one of these formats is recorded in the pipeline's [error log](./orchestration/error-log) and doesn't stop the run.
+
+**Helper function:** `aidb.document_parse_config()`
+
+| Parameter   | Type     | Default | Description                                                                                                                            |
+|-------------|----------|---------|----------------------------------------------------------------------------------------------------------------------------------------|
+| `max_bytes` | `BIGINT` | `NULL`  | Rejects any file larger than this many bytes. A file over the limit is recorded as a permanent record error. By default there's no limit. |
+| `pdf`       | `JSONB`  | `NULL`  | PDF options, built with `aidb.pdf_parse_config()`. Applies to PDF files only. `method` is optional and defaults to `Structured`.        |
+
+Word, PowerPoint, and Excel files have no options. The resulting `part_id` column maps to the part each text came from:
+
+| Format     | A part is                                                                                       |
+|------------|-------------------------------------------------------------------------------------------------|
+| PDF        | A page.                                                                                         |
+| Word       | A top-level section (the text is split at each top-level heading).                              |
+| PowerPoint | A visible slide, including its speaker notes and comments. Hidden slides are skipped.           |
+| Excel      | A visible sheet, written as a Markdown table whose header repeats every 50 rows.                |
+
+```sql
+SELECT aidb.create_pipeline(
+    name               => 'office_pipeline',
+    source             => 'documents_table',
+    source_key_column  => 'id',
+    source_data_column => 'file_data',
+    step_1             => 'ParseDocument',
+    step_1_options     => aidb.document_parse_config(max_bytes => 50000000),
+    step_2             => 'ChunkText',
+    step_2_options     => aidb.chunk_text_config(desired_length => 300),
+    step_3             => 'KnowledgeBase',
+    step_3_options     => aidb.knowledge_base_config(model => 'bert', data_format => 'Text')
+);
+```
+
+The source data column must be `BYTEA`. To read files from SharePoint or other external storage, use a [volume](../external-data-sources#reading-office-documents-from-sharepoint) as the source.
+
+### Result
+
+`ParseDocument` unnests results — each file produces one row per page, section, slide, or sheet, each with a `part_id` corresponding to the part index.
+
+!!!note
+`ParseDocument` doesn't render Office files to images. To run OCR on a PDF, use `PdfToImage` followed by `PerformOcr`. Charts, shapes, and pictures inside Office files aren't extracted; only their text is.
+!!!
 
 ## PdfToImage
 

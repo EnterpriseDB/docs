@@ -1,0 +1,147 @@
+---
+title: Using PGFS with SharePoint and OneDrive
+navTitle: SharePoint and OneDrive
+description: Connect PGFS to a SharePoint document library or a OneDrive through Microsoft Graph, signing in as an app or as a user with a device code.
+---
+
+PGFS can read and write files in a SharePoint document library or a OneDrive through Microsoft Graph. Use it to bring Word, PowerPoint, and Excel files that people already keep in Microsoft 365 into [AIDB pipelines](/aidb/latest/external-data-sources#reading-office-documents-from-sharepoint) without copying them to another store first.
+
+## Syntax
+
+PGFS uses the `sharepoint://` prefix. The host and path of the URL are the folder to use inside the library. For example, `sharepoint://Reports/2025` is the `Reports/2025` folder, and `sharepoint://` is the root of the library.
+
+```sql
+SELECT pgfs.create_storage_location(
+  'storage_location_name',
+  'sharepoint://folder/path',
+  options     => '{"site_id": "<site id>", ...}',
+  credentials => '{}');
+```
+
+Choose the library with one of these options:
+
+| Option     | Description                                                                                        |
+|------------|----------------------------------------------------------------------------------------------------|
+| `site_id`  | A site's default library, in the form `hostname,siteCollectionId,siteId`.                          |
+| `drive_id` | A specific library, in the form `b!...`.                                                           |
+
+When you sign in as a user and set neither option, the storage location is the user's own OneDrive.
+
+## Signing in
+
+You can sign in in two ways:
+
+| Way         | Options                                                                | Notes                                                                                                                                                                                      |
+|-------------|------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| As the app  | `client_id`, `client_secret`, `tenant`, plus `site_id` or `drive_id`   | Needs Microsoft Graph application permissions with admin consent. Application permissions reach every site they're granted on, so prefer `Sites.Selected` with a grant on a single site.     |
+| As a user   | `client_id`, `tenant`, plus `site_id` or `drive_id`                    | Reaches only what the user can reach. PGFS stores the token the sign-in produces. A renewed refresh token is kept in memory only.                                                          |
+
+!!!note
+Put `client_secret` in `credentials` so it's hidden from users who query the extension. Options such as `client_id`, `tenant`, and `site_id` are visible to anyone who can list storage locations.
+!!!
+
+### Signing in as the app
+
+Register an app in Microsoft Entra ID, grant it Microsoft Graph application permissions, and get admin consent. Then create the storage location with the app's credentials:
+
+```sql
+SELECT pgfs.create_storage_location(
+    'team_docs',
+    'sharepoint://Reports/2025',
+    options     => '{"tenant": "<tenant id>", "client_id": "<app id>", "site_id": "<site id>"}',
+    credentials => '{"client_secret": "<secret>"}'
+);
+```
+
+### Signing in as a user
+
+To act as a user, PGFS uses the OAuth device code flow, which needs no browser on the database server.
+
+1. Register an app in Microsoft Entra ID and turn on **Allow public client flows**.
+2. Give the app the delegated Microsoft Graph permissions `Files.ReadWrite.All`, `Sites.ReadWrite.All`, and `offline_access`.
+3. Create the storage location with the app's `client_id` and `tenant`. Leave out `client_secret` (a public client must not send one) and leave `credentials` empty:
+
+   ```sql
+   SELECT pgfs.create_storage_location(
+       'docs',
+       'sharepoint://',
+       options     => '{"client_id": "<app id>", "tenant": "<tenant id>", "site_id": "<site id>"}',
+       credentials => '{}'
+   );
+   ```
+
+4. Start the sign-in:
+
+   ```sql
+   SELECT * FROM pgfs.oauth_device_start('docs');
+   __OUTPUT__
+    user_code |          verification_url          | ...
+   -----------+------------------------------------+-----
+    ABCD-EFGH | https://login.microsoft.com/device | ...
+   ```
+
+5. On any device, open the verification URL, enter the code, and sign in.
+6. Back in SQL, wait for the sign-in to finish. Run this as a separate statement from the one in step 4:
+
+   ```sql
+   SELECT pgfs.oauth_device_poll('docs', wait_seconds => 120);
+   __OUTPUT__
+    oauth_device_poll
+   -------------------
+    authorized
+   ```
+
+Once the poll returns `authorized`, PGFS stores the token in the storage location's user mapping, and the storage location works. The token is masked by `pgfs.list_storage_locations()`.
+
+- Only the owner of the storage location can sign in for it.
+- If the code expires or is declined, start again with `pgfs.oauth_device_start()`.
+- The refresh token lasts 90 days. After that, sign in again.
+
+See [`pgfs.oauth_device_start`](../reference#pgfsoauth_device_start) and [`pgfs.oauth_device_poll`](../reference#pgfsoauth_device_poll) for the full result columns and values.
+
+## Other options
+
+| Option       | Description                                                                                          |
+|--------------|------------------------------------------------------------------------------------------------------|
+| `region`     | The Microsoft cloud to use: `global` (default), `us` (US Government), or `cn` (China).               |
+| `chunk_size` | The size of each piece of a large upload, as a multiple of 320 KiB. Default 10 MiB.                  |
+| `list_chunk` | The number of items to request per page when listing a folder.                                       |
+| `timeout`    | The request timeout, in seconds.                                                                     |
+
+## Behavior and limits
+
+- Files over 4 MiB are uploaded in pieces. An interrupted upload carries on from where the server stopped.
+- Copy and rename aren't supported.
+- SharePoint doesn't allow `"`, `*`, `:`, `<`, `>`, `?`, `\`, or `|` in names, and refuses control characters and a trailing dot or space. PGFS refuses these names with an error.
+- Names are case-insensitive.
+- Folder-only entries, shortcuts, and OneNote notebooks are skipped when listing.
+- Throttled requests and temporary server errors are retried automatically.
+
+## Network egress
+
+If you restrict outbound traffic with the [egress allowlist](../configuring#network-egress), add every host PGFS contacts for the storage location. They depend on `region`:
+
+| Region           | Microsoft Graph host              | Sign-in host                    |
+|------------------|-----------------------------------|---------------------------------|
+| `global`         | `graph.microsoft.com`             | `login.microsoftonline.com`     |
+| `us`             | `graph.microsoft.us`              | `login.microsoftonline.us`      |
+| `cn`             | `microsoftgraph.chinacloudapi.cn` | `login.chinacloudapi.cn`        |
+
+Microsoft Graph answers file reads with a redirect to a short-lived download URL on another host, and large uploads go to an upload URL on another host. PGFS checks those hosts against the allowlist too, so your allowlist must include the hosts Microsoft returns for your tenant. PGFS never sends the access token to those hosts.
+
+## Example: Office files for AIDB
+
+Create a storage location for a library, and expose it to AIDB as a volume so a pipeline can parse the Word, PowerPoint, and Excel files in it:
+
+```sql
+SELECT pgfs.create_storage_location(
+    'policies',
+    'sharepoint://Policies',
+    options     => '{"tenant": "<tenant id>", "client_id": "<app id>", "site_id": "<site id>"}',
+    credentials => '{"client_secret": "<secret>"}'
+);
+
+SELECT aidb.create_volume('policy_files', 'policies', '/', 'Pdf');
+```
+
+See [Reading Office documents from SharePoint](/aidb/latest/external-data-sources#reading-office-documents-from-sharepoint).
