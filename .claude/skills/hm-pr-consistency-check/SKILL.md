@@ -26,7 +26,7 @@ Three rules govern everything below:
 
 Search root: `product_docs/docs/edb-postgres-ai/` and every child folder. It holds parallel version trees, each with a `hybrid-manager/` subfolder (at last check `innovation-release/`, `1.4/`, `1.3/`). Discover the actual layout each run with `git ls-tree`; new trees appear. Each tree has the same shape: `index.mdx`, `release_notes/`, `overview/` (including `known_issues.mdx`, `supported_versions.mdx`, `architecture.mdx`), `install/`, `using_hybrid_manager/`, `ai-factory/`, `analytics/`, `system/`, and `images/`.
 
-Also check repo-wide, outside the search root, for inbound links to anything the PR renames, moves, or deletes (`product_docs/` and `advocacy_docs/`).
+Links are out of scope. The repo's link checker (the `check links on PR` workflow) handles them. See "Out of scope: links" in Step 7.
 
 ## Step 0: Preflight (always run first)
 
@@ -111,7 +111,7 @@ Write a numbered claim inventory, one line per discrete fact the PR adds, change
 - **Versions and timing**: which release introduces, removes, or deprecates something; supported Kubernetes distros and versions; operator, agent, and Postgres compatibility; EOL dates
 - **Procedures**: steps added, removed, reordered; prerequisites; permissions; order of operations
 - **Behavior**: what happens on upgrade, restore, failover, migration; what is or isn't supported; error messages
-- **Structure**: files added, renamed, moved, deleted; navigation, `navTitle`, `redirects`; headings and anchors others link to
+- **Structure**: files added, renamed, moved, deleted; navigation and `navTitle`
 - **Status**: GA vs preview, known issues added or resolved, release-note entries
 
 Quote, don't paraphrase. If the diff is large (more than about 40 claims), group by theme.
@@ -173,7 +173,8 @@ Search for the old wording, the new wording (other pages may contradict it), and
 - `using_hybrid_manager/edbctl/`, `system/` (faq, glossary, concepts, specs), `overview/architecture.mdx`, `images/` alt text
 - Whole feature doc sets for something the PR removes or deprecates (every page of that set needs the banner or removal, not just its landing page)
 - Landing and `index.mdx` pages that repeat feature lists
-- Link targets: for every renamed, moved, or deleted file or heading, `git grep` the old path and anchor across `product_docs/` and `advocacy_docs/`. Verify each new link and anchor the PR adds resolves in the merged tree of every base.
+
+**Out of scope: links.** Treat broken links, anchors that don't resolve, and missing redirects as the link checker's job (the `check links on PR` workflow). Don't search for them, and don't report them: not as findings, and not under "Not checked", since leaving them out is by design. Only the link itself is out of scope. If the text *around* a link now contradicts the PR or has gone stale (for example, "see the removal steps in X" when X no longer has them), report that as a content finding. Check links only if the writer explicitly asks for it in this run.
 
 **Classify each hit:**
 
@@ -181,9 +182,9 @@ Search for the old wording, the new wording (other pages may contradict it), and
 |---|---|
 | **Contradiction** | A page states something that cannot be true if the PR's claim is true. |
 | **Stale** | Not strictly false, but incomplete or misleading because of the PR (old name, old step list, old default, a sample that still includes a removed option). |
-| **Gap** | The PR creates something other content should cover and doesn't: a removal with no banner on the affected pages, a summary page that omits the new change, a new prerequisite missing from sibling guides, a removed page with no redirect, a link to a page absent on that base. |
+| **Gap** | The PR creates something other content should cover and doesn't: a removal with no banner on the affected pages, a summary page that omits the new change, a new prerequisite missing from sibling guides. Not links or redirects (see "Out of scope: links"). |
 | **Timeline conflict** | Two pages disagree on *when* something changed (which release added, removed, or deprecated it). Quote both and don't pick a winner. |
-| **Base drift** | The page differs between bases in a way that matters, the PR depends on a page missing on a base, or merging adds a conflict. |
+| **Base drift** | The page differs between bases in a way that matters, the PR depends on content that exists on only one base, or merging adds a conflict. |
 | **Collision** | An in-flight PR edits the same file or lines. |
 | **Sibling-version candidate** | The same fact appears in another version tree. **Not a contradiction by default**; versions legitimately differ. Report as "decide whether this applies to <tree>". Escalate only if the PR claims to apply to all versions. |
 
@@ -204,6 +205,8 @@ Write it the way a colleague would: short, specific, plain words. Lead with the 
 **Default (chat reply and anything posted to a PR):**
 
 ```
+**TL;DR:** <what blocks this PR, in one to three plain sentences, or "Nothing blocks this PR.">
+
 Checked #<N> at `<head sha, 7 chars>` against <bases> and open PRs <#a, #b>. First pass, not SME-reviewed.
 
 **Question:** <the decision someone has to make, with the 1-3 quotes that conflict>
@@ -216,6 +219,14 @@ Checked #<N> at `<head sha, 7 chars>` against <bases> and open PRs <#a, #b>. Fir
 
 Not checked: <short list>
 ```
+
+**The TL;DR** goes first, above everything else in the report. It is for a reviewer who won't read the rest.
+
+- Plain language. Say what is wrong or undecided and what has to happen, for example: "Engineering needs to confirm which release removed `ai`; the docs disagree." or "The install guide's sample manifest still tells readers to enable a scenario that no longer exists." No file paths, line numbers, category names, PR jargon, or quotes. Those stay below.
+- Only blockers. A **blocker** is a finding where, if the PR merged as is, readers would get wrong or conflicting instructions, or where nobody can settle the wording without an SME's answer. Stale wording, cosmetic gaps, base drift, sibling-version candidates, and anything another PR already covers are follow-ups, not blockers. Mention them in the TL;DR only as a count ("3 smaller follow-ups below").
+- If nothing blocks, say "Nothing blocks this PR." and give the follow-up count, if any.
+- Keep it to three sentences. With several blockers, use one short bullet each, five at most.
+- It must match the details. Every blocker in the TL;DR appears below, and every finding below that needs an SME or would mislead readers appears in the TL;DR. The blocker call is the check's read, so a reviewer can disagree.
 
 Rules for the default report:
 
@@ -236,7 +247,7 @@ A run that leaves no trace on the PR can't be reviewed later, and "Checked for c
 
 1. **Pin the commit.** Re-read the PR head (`gh api repos/$R/pulls/<N> --jq .head.sha`). If it differs from the SHA you checked, say so and ask whether to re-run on the new head before posting. Branches get force-pushed after a check, and a result that names no commit can't be tied to what merged.
 2. **Prepare the comment.** Show the exact text in the conversation, in a code block, so the writer can copy it or approve it as is. It is the Step 8 default report, plus:
-   - a first line the team can scan for: `HM consistency check at <sha7>`, then a hidden marker on its own line, `<!-- hm-consistency-check sha=<full head sha> -->`, so later tooling can find these comments;
+   - a first line the team can scan for: `HM consistency check at <sha7>`, then a hidden marker on its own line, `<!-- hm-consistency-check sha=<full head sha> -->`, so later tooling can find these comments. The Step 8 **TL;DR** comes straight after them, as the first visible content of the comment. Every comment has one, including "nothing found" runs;
    - a `Status` for each finding, set to `Open`, `Covered by #M`, or `Needs SME`, so reviewers can see what still needs action;
    - for a clean result, one line ("No issues found at `<sha7>`") and the searched/not-checked lines;
    - a collapsed `<details><summary>Coverage and method</summary>` block holding the refs compared with SHAs, the trees and terms searched, and the exact `git` and `gh` commands. Keep the visible part short.
@@ -283,3 +294,5 @@ If it differs, say which direction: `git log --oneline HEAD..<editorial-remote>/
 - Reporting a gap that an in-flight PR already closes, or blaming the PR for conflicts that exist between the base branches already.
 - Treating "file absent on develop" as an error when it arrives through the release-to-develop PR.
 - Forgetting release notes, known issues, the upgrade index page, and sample manifests, which are the most common misses.
+- Reporting broken links, bad anchors, or missing redirects. The link checker owns those.
+- A TL;DR that names a blocker the details don't show, or leaves one out, or is full of file paths and category names.
