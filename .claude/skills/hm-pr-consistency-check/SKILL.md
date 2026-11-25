@@ -222,7 +222,8 @@ Not checked: <short list>
 
 **The TL;DR** goes first, above everything else in the report. It is for a reviewer who won't read the rest.
 
-- Plain language. Say what is wrong or undecided and what has to happen, for example: "Engineering needs to confirm which release removed `ai`; the docs disagree." or "The install guide's sample manifest still tells readers to enable a scenario that no longer exists." No file paths, line numbers, category names, PR jargon, or quotes. Those stay below.
+- Plain language. Say what is wrong or undecided and what has to happen, for example: "Engineering needs to confirm which release removed `ai`; the docs disagree." or "The install guide's sample manifest still tells readers to enable a scenario that no longer exists." No file paths, line numbers, category names, PR jargon, or quotes in the sentence itself. Those stay below.
+- Link each blocker to the place it is about. Make the plain words of the issue the link text, for example "the [Langflow permissions table](<url>) still names the old role", so the sentence stays readable and the reader can click straight to the spot. If two places conflict, link both. If something is missing (a notice, an update), link the page that lacks it. Use a permalink, `https://github.com/<owner>/<repo>/blob/<commit sha>/<path>#L<line>`, where the commit is one that really contains the text (a base tip or the PR head, never the merged tree) and the line number was read from that commit (`git grep -n "<term>" <sha> -- <path>`). Before you post, confirm each linked line shows what you say it does (`git show <sha>:<path> | sed -n '<line>p'`). A blocker you can't link to isn't ready to state.
 - Only blockers. A **blocker** is a finding where, if the PR merged as is, readers would get wrong or conflicting instructions, or where nobody can settle the wording without an SME's answer. Stale wording, cosmetic gaps, base drift, sibling-version candidates, and anything another PR already covers are follow-ups, not blockers. Mention them in the TL;DR only as a count ("3 smaller follow-ups below").
 - If nothing blocks, say "Nothing blocks this PR." and give the follow-up count, if any.
 - Keep it to three sentences. With several blockers, use one short bullet each, five at most.
@@ -295,4 +296,4 @@ If it differs, say which direction: `git log --oneline HEAD..<editorial-remote>/
 - Treating "file absent on develop" as an error when it arrives through the release-to-develop PR.
 - Forgetting release notes, known issues, the upgrade index page, and sample manifests, which are the most common misses.
 - Reporting broken links, bad anchors, or missing redirects. The link checker owns those.
-- A TL;DR that names a blocker the details don't show, or leaves one out, or is full of file paths and category names.
+- A TL;DR that names a blocker the details don't show, or leaves one out, or doesn't link to where the problem is, or is full of file paths and category names.
