@@ -83,6 +83,8 @@ The chain is the ordered list of bases the change flows into, nearest first, for
 
 **Always show the chain and get a one-line confirmation before comparing anything.** A wrong chain makes the report meaningless. Leave `main` out unless asked; it is production and is promoted from `develop`.
 
+**If the PR is itself a release-branch PR** (its head is a release branch and its title reads like "[HM 1.5] Release branch"), it is a link in someone else's chain, and its diff is many already-reviewed PRs bundled together. Don't re-review each change. Tell the writer that's what it is and check three things instead: whether changes that were merged separately into the release branch contradict each other once combined, what merging the release branch into the next base conflicts with or leaves behind, and which open PRs against `develop` collide with it. If the writer wants one change inside it checked, ask for the PR that made the change and run the skill on that.
+
 ### Step 3: Fetch into named refs
 
 Fetch every ref into its own name. **Never fetch several refs in one command and then rely on `FETCH_HEAD`**: it points at whichever ref was fetched first, which may not be the PR. Cross-check the PR head against `head_sha` from the API.
@@ -158,6 +160,8 @@ git grep -n -i -F -e "<old term>" -e "<new term>" <tree> -- product_docs/docs/ed
 ```
 
 Search for the old wording, the new wording (other pages may contradict it), and neighbors: synonyms, the same value elsewhere, the CLI form vs the UI form, the same step in another platform's guide.
+
+**For a rename or removal, search every form of the old name, not just the one the PR edits.** Include short forms and abbreviations ("Organization Administrator" also appears as "Organization Admin" and "Org admin"), different capitalization, plurals, hyphenated and code forms (CLI flags, API values, annotation keys, `values.yaml` keys), and the name inside image alt text. Pages in the other version trees often use a different short form, and those are the ones a search for the exact old name misses.
 
 **Keep the search specific.** Broad topic words ("migration", "scenario") return hundreds of hits. Use the claim's distinctive terms (an annotation name, an exact error string, a component name), count hits per file to find the heavy files, then read the context of each. Read the line before deciding. A grep hit is a lead, not a finding.
 
