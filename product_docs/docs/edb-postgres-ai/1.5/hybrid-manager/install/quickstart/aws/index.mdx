@@ -1,0 +1,495 @@
+---
+title: Hybrid Manager on AWS (EKS) with the installer console
+navTitle: AWS (EKS)
+description: Deploy Hybrid Manager on Amazon Elastic Kubernetes Service (EKS) using the installer console, from an empty AWS account to a reachable HM console.
+deepToC: true
+---
+
+This quickstart takes you from an empty AWS account to a reachable Hybrid Manager (HM) console on a dedicated EKS cluster, using the installer console.
+
+It mirrors the six phases of the [step-by-step installation guide](../../install_guide) — plan, gather requirements, deploy Kubernetes, prepare your environment, install HM, and explore post-installation — but collapses each phase to the shortest supported path. The two planning phases are deliberately brief: rather than have you design the deployment, the quickstart *prescribes* an opinionated architecture and set of requirements and records them for you, so the decisions here map one-to-one onto the full guide and onto the [GKE quickstart](../gke). Each phase links to the guide page that explains it in depth.
+
+Commands set shell variables that later phases reuse, so run them in a single session.
+
+!!! Note Why commands, variables, and validation
+This quickstart gives you explicit commands rather than a script, since infrastructure varies (org policy, quotas, region, CNI) and commands are easier to read and adapt to your environment. It uses environment variables to keep resource names consistent and cleanup easy (see `TICKET` below), and follows most steps with a `describe`/`get` **validation** rather than an `echo`, so a typo or an empty variable fails fast at that step instead of surfacing cryptically several steps later.
+!!!
+
+!!! Warning First draft — not yet validated on a real cluster
+Unlike the [GKE quickstart](../gke), this page hasn't been run end to end against a live EKS cluster yet. It's assembled from EDB's existing EKS-specific guidance (object storage, image discovery, and node abstractions) plus standard AWS/`eksctl` practice, substituted into the same six-phase shape as the GKE quickstart. Treat every command as a starting point, not a proven path, and confirm these specific open items on a real cluster before relying on it:
+
+- **Load-balancer annotations** — The installer console's **Configure** screen doesn't expose `spec.resourceAnnotations`, so it's unclear whether the AWS internet-facing scheme annotation (Phase 3) needs to be patched onto the `HybridControlPlane` CR or the Istio Service after install, or whether the AWS Load Balancer Controller's defaults already cover it.
+- **Control-plane pod capacity** — `m5.2xlarge`'s default (non-prefix-delegation) pod ceiling may sit at or below HM's 60-pod control-plane minimum (see Phase 2). Confirm the real number for your chosen instance type and VPC CNI configuration, or enable prefix delegation.
+- **Volume snapshots** — Confirm whether the EKS-managed `aws-ebs-csi-driver` addon installs the `VolumeSnapshotClass`/`VolumeSnapshotContent`/`VolumeSnapshot` CRDs and the external-snapshotter controller, or whether those need a separate install, before relying on HM's backup path.
+- **Object storage identity** — The EKS Pod Identity association in Phase 3 uses a placeholder namespace/service-account. Confirm the real values against a running HM install (see [Configuring image discovery](../../configuration/image_discovery#aws-elastic-container-registry-ecr) for the equivalent ECR association) before applying.
+- **Scenario list on screen** — The step-by-step guide's [installer console walkthrough](../../install_guide/installing/install_hm_web_installer) still describes the pre-1.5 scenario set (`core`, `dbaas`, `migration`, `ai`, `analytics`, `klio`). Confirm the Configure screen actually offers 1.5's current set (below) before following Phase 5.2 here.
+- **Version placeholders** — `HM_VERSION` and the installer chart/AWS Load Balancer Controller versions are unset below since HM 1.5 hasn't shipped yet (tentative publish date: 14 December 2026). Fill these in once you have a build to install.
+!!!
+
+## Phases
+
+This quickstart prescribes Phases 1 and 2 — captured below as their architecture decision record (ADR) — so they're already decided for you; begin at Phase 3. Confirm the [requirements checklist](../#requirements-checklist) on the quickstart overview first.
+
+- [x] Phase 1 — [Plan your architecture](#phase-1-plan-your-architecture-prescribed-adr)
+- [x] Phase 2 — [Gather system requirements](#phase-2-gather-system-requirements-prescribed-adr)
+- [ ] Phase 3 — [Deploy the EKS cluster](#phase-3-deploy-the-eks-cluster)
+- [ ] Phase 4 — [Prepare your environment](#phase-4-prepare-your-environment)
+- [ ] Phase 5 — [Install Hybrid Manager](#phase-5-install-hybrid-manager)
+- [ ] Phase 6 — [Explore post-installation](#phase-6-explore-post-installation)
+
+* * *
+
+## Phase 1: Plan your architecture (prescribed ADR)
+
+The quickstart prescribes the architecture so you don't have to design one. These are the decisions you would otherwise capture in an architecture decision record; the [Planning your architecture](../../install_guide/planning_arch) guide covers the full set of choices and trade-offs.
+
+- **Topology** — One dedicated EKS cluster, 1:1 with HM, in a single region.
+- **Nodes** — A labeled control-plane node group for HM's services and an optional Postgres node group for database workloads, placed with the `edbaiplatform.io/control-plane` and `edbaiplatform.io/postgres` node labels.
+- **Ingress** — A single public AWS Network Load Balancer (NLB), provisioned by the AWS Load Balancer Controller from HM's Istio ingress gateway. Unlike GKE, EKS needs this controller installed explicitly — it isn't preinstalled on the cluster.
+- **Scenarios** — `core` plus `dbaas`, `pgd`, `marketplace`, and `analytics`. `core` is required and always on; this quickstart enables the rest of the generally-available set. `ai` (self-hosted model serving) is currently paused platform-wide — see the pause banner on [AI Factory](../../../ai-factory) — so it's left unselected here; add `chatbot` instead if you want to connect an externally hosted model endpoint. For a minimal HM console, `core` alone is sufficient. `migration` and `klio`, present in earlier HM releases, are no longer part of the HM 1.5 scenario set.
+
+* * *
+
+## Phase 2: Gather system requirements (prescribed ADR)
+
+These are the prescribed requirements for the architecture above — your system-requirements record. The [Gathering your system requirements](../../install_guide/sys_reqs) guide gives the full matrix and the reasoning behind each value.
+
+| Requirement | Quickstart value |
+|---|---|
+| Kubernetes | EKS, x86-64 node groups, a currently-supported EKS Kubernetes version |
+| Control-plane nodes | 3 × `m5.2xlarge` (8 vCPU / 32 GB), 500 GB `gp3` root volume |
+| Data-plane nodes | 1 × `m5.2xlarge` (non-HA; use 3 or more for HA) |
+| Block storage | `gp3` storage class (not the in-cluster default) plus a `VolumeSnapshotClass`, via the `aws-ebs-csi-driver` addon |
+| Object storage | A dedicated, empty S3 bucket and an IAM role, associated via EKS Pod Identity (no static credentials) |
+| Ingress and DNS | AWS Load Balancer Controller provisioning a public NLB; CNAME records to its hostname in a Route 53 hosted zone |
+| TLS | Self-signed for a test HM console; a `cert-manager` issuer for production (cert-manager installs the same way on EKS as on GKE/AKS) |
+| Registry and token | Images from `docker.enterprisedb.com/pgai-platform`; an EDB subscription token |
+
+!!! Note
+`m5.2xlarge` is the closest general-purpose AWS equivalent to the GKE quickstart's `e2-standard-8` (8 vCPU / 32 GB). EKS assigns per-node pod capacity from the VPC CNI's ENI/IP table rather than a flat default, and depending on the instance type and whether prefix delegation is enabled, that ceiling can land at or under the ~60-pods-per-node floor HM's control-plane pool needs (see [Set your node abstractions](../../install_guide/k8s_install#set-your-node-abstractions)). Confirm the real figure for your instance type, or enable prefix delegation (`ENABLE_PREFIX_DELEGATION=true` on the VPC CNI add-on) to raise it well above that floor.
+!!!
+
+* * *
+
+## Phase 3: Deploy the EKS cluster
+
+Authenticate and set the variables this phase and later phases reuse:
+
+```shell
+aws configure   # or export AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN
+
+export AWS_REGION="us-east-1"
+export TICKET="ticket-00000"     # a helpful lowercased prefix so your work can be readily identified; prefixes every resource name for easy cleanup
+export CLUSTER="${TICKET}-hm"
+export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+
+# validate: the values resolved to real resources, not just non-empty strings
+aws sts get-caller-identity                                   # -> your account, user/role ARN
+aws ec2 describe-availability-zones --region "$AWS_REGION" --query 'AvailabilityZones[].ZoneName'
+```
+
+!!! Note
+`TICKET` is a naming prefix — use your Jira ID, slugged to lowercase, since several AWS resource names below must be lowercase and DNS-safe. It names the cluster, the node groups, the bucket, and the IAM roles, and tags the cluster and bucket with a `ticket` key — so you can find and remove everything later. See [Clean up](#clean-up-optional).
+!!!
+
+Create the cluster with its control-plane node group, enabling the IAM OIDC provider the later IRSA/Pod Identity steps need. Each of the following operations takes roughly 15–20 minutes while AWS provisions the control plane and the node group.
+
+```shell
+eksctl create cluster \
+  --name "$CLUSTER" --region "$AWS_REGION" \
+  --nodegroup-name "${TICKET}-cp" --node-type m5.2xlarge \
+  --nodes 3 --nodes-min 3 --nodes-max 3 \
+  --node-volume-size 500 --node-volume-type gp3 \
+  --node-labels "edbaiplatform.io/control-plane=true" \
+  --managed --with-oidc \
+  --tags "ticket=$TICKET"
+
+kubectl get nodes -L edbaiplatform.io/control-plane   # -> 3 nodes, all "true"
+eksctl utils associate-iam-oidc-provider --cluster "$CLUSTER" --region "$AWS_REGION" --approve   # no-op if --with-oidc already enabled it
+```
+
+Add the data-plane (Postgres) node group:
+
+```shell
+eksctl create nodegroup \
+  --cluster "$CLUSTER" --region "$AWS_REGION" \
+  --name "${TICKET}-dp" --node-type m5.2xlarge \
+  --nodes 1 --nodes-min 1 --nodes-max 1 \
+  --node-volume-size 500 --node-volume-type gp3 \
+  --node-labels "edbaiplatform.io/postgres=true" \
+  --managed
+
+kubectl get nodes -L edbaiplatform.io/control-plane,edbaiplatform.io/postgres   # expect 4 nodes: 3 control-plane, 1 postgres
+```
+
+EKS provides an in-tree `gp2` default storage class but no `gp3` class and no `VolumeSnapshotClass` — HM uses `gp3` for better price/performance and a `VolumeSnapshotClass` for backups. Install the EBS CSI driver addon with its own IAM role, then create both objects:
+
+```shell
+eksctl create iamserviceaccount \
+  --cluster "$CLUSTER" --region "$AWS_REGION" \
+  --namespace kube-system --name ebs-csi-controller-sa \
+  --role-name "${TICKET}-ebs-csi-role" \
+  --attach-policy-arn arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy \
+  --role-only --approve
+
+export EBS_CSI_ROLE_ARN=$(aws iam get-role --role-name "${TICKET}-ebs-csi-role" --query 'Role.Arn' --output text)
+
+eksctl create addon --cluster "$CLUSTER" --region "$AWS_REGION" \
+  --name aws-ebs-csi-driver --service-account-role-arn "$EBS_CSI_ROLE_ARN" --force
+
+kubectl apply -f - <<'EOF'
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: eks-snapshotclass
+driver: ebs.csi.aws.com
+deletionPolicy: Delete
+EOF
+
+kubectl get sc gp3                        # -> gp3 (default)
+kubectl get volumesnapshotclass           # -> eks-snapshotclass   ebs.csi.aws.com
+```
+
+Create the object storage the platform will use for backups and WAL archives: a dedicated, empty S3 bucket and an IAM role associated to HM's service account through EKS Pod Identity, then the `edb-object-storage` secret HM reads using `workloadIdentity` — no static access keys. See [Configuring object storage](../../configuration/object_storage#aws-iam-eks-and-rosa).
+
+```shell
+export BUCKET="${TICKET}-hm-object-store-${ACCOUNT_ID}"
+export OBJ_ROLE_NAME="${TICKET}-hm-object-storage"
+
+aws s3api create-bucket --bucket "$BUCKET" --region "$AWS_REGION" \
+  $( [ "$AWS_REGION" != "us-east-1" ] && echo "--create-bucket-configuration LocationConstraint=$AWS_REGION" )
+aws s3api put-bucket-tagging --bucket "$BUCKET" --tagging "TagSet=[{Key=ticket,Value=$TICKET}]"
+
+cat <<'EOF' > object-storage-trust.json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Sid": "AllowEksAuthToAssumeRoleForPodIdentity",
+    "Effect": "Allow",
+    "Principal": {"Service": "pods.eks.amazonaws.com"},
+    "Action": ["sts:AssumeRole", "sts:TagSession"]
+  }]
+}
+EOF
+aws iam create-role --role-name "$OBJ_ROLE_NAME" --assume-role-policy-document file://object-storage-trust.json
+
+cat <<EOF > object-storage-policy.json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket", "s3:GetBucketLocation"],
+    "Resource": ["arn:aws:s3:::$BUCKET", "arn:aws:s3:::$BUCKET/*"]
+  }]
+}
+EOF
+aws iam put-role-policy --role-name "$OBJ_ROLE_NAME" --policy-name hm-object-storage \
+  --policy-document file://object-storage-policy.json
+
+export OBJ_ROLE_ARN=$(aws iam get-role --role-name "$OBJ_ROLE_NAME" --query 'Role.Arn' --output text)
+
+# [UNVERIFIED] namespace/service-account below are placeholders — confirm the real values HM's
+# object-storage client runs as (the ECR association in Configuring image discovery uses
+# upm-beacon / upm-beacon-agent-k8s for a similar purpose, but object storage may differ).
+aws eks create-pod-identity-association --cluster-name "$CLUSTER" \
+  --namespace <hm-component-namespace> --service-account <hm-component-service-account> \
+  --role-arn "$OBJ_ROLE_ARN" --region "$AWS_REGION"
+
+kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Secret
+metadata:
+  name: edb-object-storage
+  namespace: default
+stringData:
+  auth_type: workloadIdentity
+  aws_region: "$AWS_REGION"
+  aws_role_arn: "$OBJ_ROLE_ARN"
+  bucket_name: "$BUCKET"
+EOF
+
+# validate
+aws s3api head-bucket --bucket "$BUCKET"
+kubectl get secret edb-object-storage -n default
+```
+
+Unlike GKE, EKS has no built-in load-balancer controller — install the AWS Load Balancer Controller so the Istio ingress gateway can get a public NLB. See [Deploying your Kubernetes cluster](../../install_guide/k8s_install) and [5.1 Load balancer controller](../../install_guide/sys_reqs#51-load-balancer-controller).
+
+```shell
+curl -O https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/main/docs/install/iam_policy.json   # confirm against the chart version you install
+aws iam create-policy --policy-name "${TICKET}-AWSLoadBalancerControllerIAMPolicy" --policy-document file://iam_policy.json
+
+eksctl create iamserviceaccount \
+  --cluster "$CLUSTER" --region "$AWS_REGION" \
+  --namespace kube-system --name aws-load-balancer-controller \
+  --role-name "${TICKET}-alb-controller-role" \
+  --attach-policy-arn "arn:aws:iam::${ACCOUNT_ID}:policy/${TICKET}-AWSLoadBalancerControllerIAMPolicy" \
+  --approve
+
+helm repo add eks https://aws.github.io/eks-charts
+helm repo update eks
+helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller \
+  -n kube-system \
+  --set clusterName="$CLUSTER" \
+  --set serviceAccount.create=false \
+  --set serviceAccount.name=aws-load-balancer-controller
+
+kubectl get deploy -n kube-system aws-load-balancer-controller   # -> Running
+```
+
+Confirm the cluster can obtain a public load balancer, and note the Route 53 hosted zone you'll write records into. NLBs on AWS are addressed by a generated DNS hostname, not a static IP — keep that in mind for Phase 5.3, which uses CNAME records rather than GKE's A records.
+
+```shell
+kubectl create service loadbalancer lb-check --tcp=80:80
+kubectl annotate service lb-check \
+  service.beta.kubernetes.io/aws-load-balancer-type=nlb \
+  service.beta.kubernetes.io/aws-load-balancer-scheme=internet-facing
+kubectl get svc lb-check -w    # EXTERNAL-IP shows a <hostname>.elb.<region>.amazonaws.com name within ~1-3 min, then Ctrl-C
+kubectl delete service lb-check
+
+aws route53 list-hosted-zones --query "HostedZones[].{Name:Name,Id:Id}" --output table   # note the Id column
+```
+
+* * *
+
+## Phase 4: Prepare your environment
+
+Set the variables the remaining phases reuse:
+
+```shell
+export EDB_SUBSCRIPTION_TOKEN="your-edb-subscription-token"
+export HM_VERSION="1.5.0"                             # confirm the exact release tag once HM 1.5 publishes
+export INSTALLER_VERSION="<installer-console-chart-version>"   # confirm once validated against a real release
+export INSTALL_REGISTRY="docker.enterprisedb.com/pgai-platform"
+export EDB_HELM_REPO="https://downloads.enterprisedb.com/$EDB_SUBSCRIPTION_TOKEN/pgai-platform/helm/charts/"
+export REGISTRY_USER="pgai-platform"
+export DNS_DOMAIN="example.com"                       # your Route 53 hosted zone's domain (without the trailing dot)
+export PORTAL_DOMAIN="portal-$TICKET.$DNS_DOMAIN"     # portal hostname
+```
+
+Create the **image-pull secret**. It stores your EDB registry credentials so the cluster can pull HM's container images from EDB — without it, image pulls fail.
+
+```shell
+edbctl image-pull-secret create \
+  --registry "$INSTALL_REGISTRY" --username "$REGISTRY_USER" --password "$EDB_SUBSCRIPTION_TOKEN" -y
+
+edbctl image-pull-secret list        # validate
+```
+
+Create the **install secrets**. This generates the platform's core secrets — the bootstrap Fernet key (which encrypts connector configuration) and the system-database credentials — and, crucially, prompts for the **HM console admin email and password**, which is your console login. It also creates the namespaces the operator uses, so run it before installing the operator (Phase 5).
+
+For a non-production install you can press Enter through the prompts: the keys are generated for you and the optional entries (a second admin, AI/HuggingFace tokens) are skippable — just set an admin email and password you'll remember. Production installs can manage each secret explicitly (per-scenario keys, an external admin identity provider, and so on); see [Customizing secrets](../../configuration/customizing_secrets).
+
+```shell
+edbctl hm create-install-secrets --version "$HM_VERSION" -y
+
+edbctl hm list-install-secrets --version "$HM_VERSION"   # lists what this version requires
+kubectl get secret -A -l app.kubernetes.io/managed-by=edbctl   # lists what was created
+```
+
+* * *
+
+## Phase 5: Install Hybrid Manager
+
+Install the operator, deploy the installer console and work through its screens, then point DNS at the load balancer.
+
+### 5.1 Install the operator
+
+Install the operator, which provides the custom resources the installer console depends on. `edbctl` selects the matching operator version automatically:
+
+```shell
+edbctl hm upgrade-operator \
+  --registry-uri "$INSTALL_REGISTRY" --registry-username "$REGISTRY_USER" --registry-password "$EDB_SUBSCRIPTION_TOKEN" -y
+
+kubectl get pods -n edb-hcp-operator-system     # controller-manager Running
+kubectl get crd | grep -i edbpgai               # hybridcontrolplanes, preflights, postflights, hmregistries
+```
+
+### 5.2 Deploy and run the installer console
+
+Deploy the installer from the EDB Helm repository and wait for its pod to come up.
+
+```shell
+helm repo add enterprisedb-edbpgai "$EDB_HELM_REPO"
+helm repo update enterprisedb-edbpgai
+
+helm upgrade --install hm-installer enterprisedb-edbpgai/hm-installer \
+  --version "$INSTALLER_VERSION" \
+  -n edbpgai-bootstrap --create-namespace \
+  --set "imagePullSecrets[0].name=edb-cred"
+
+kubectl -n edbpgai-bootstrap get pods -w     # wait for hm-installer to be Running, then Ctrl-C
+```
+
+Open the installer with a port-forward.
+
+!!! Warning Reach the installer only through the port-forward
+The installer console has **no authentication** — it's for install-time use only. Reach it exclusively through this local port-forward; never expose it through an Ingress, a LoadBalancer, or any other public endpoint.
+!!!
+
+```shell
+kubectl -n edbpgai-bootstrap port-forward svc/hm-installer 8080:8080
+```
+
+Open `http://localhost:8080` in your browser, then work through the installer's five screens; each gates the next. For the operator method in detail, see [Install Hybrid Manager on Kubernetes](../../install_guide/installing/install_hm).
+
+#### 5.2.1 Prerequisites
+
+The installer validates the cluster before letting you proceed. The operator check is the hard gate; the screen also verifies the nodes and their role labels, the storage classes, the load-balancer controller, and the image-pull and object-storage secrets. Use the per-row test controls, fix anything flagged, refresh, then begin.
+
+The **LoadBalancer controller** row should report the AWS Load Balancer Controller detected, since — unlike GKE — EKS has no load-balancer controller until you install one (Phase 3).
+
+#### 5.2.2 Configure
+
+Set the values that become the `HybridControlPlane` custom resource — the only screen with significant input. `eks` and `Load Balancer` should auto-detect and `core` is always on. Print the values to enter with:
+
+```shell
+echo "Hybrid Manager Version  : $HM_VERSION"
+echo "Portal Domain Name      : $PORTAL_DOMAIN"
+echo -n "Storage Class (default) : "; kubectl get sc -o jsonpath='{.items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")].metadata.name}'; echo
+```
+
+1. **Hybrid Manager Version** — the HM release to install (`$HM_VERSION`).
+2. **Scenarios** — feature bundles. Select `core`, `dbaas`, `pgd`, `marketplace`, and `analytics` to match Phase 1's ADR; `core` is required and always on. Leave `ai` unselected (paused platform-wide) and add `chatbot` instead if you need external model endpoints. If the screen still lists `migration`, `ai`, or `klio` as if nothing changed, that reflects the step-by-step guide's own pending update for HM 1.5 — see the warning at the top of this page — not a choice you need to make here.
+3. **Storage Class** — the class marked `(default)`: `gp3`.
+4. **Portal Domain Name** — the hostname users browse to (`$PORTAL_DOMAIN`). Becomes `portal_domain_name` in the custom resource and the DNS record you create below.
+
+Container Registry and Image Discovery Container Registry are both `$INSTALL_REGISTRY`; Portal Port is `443`; set Image Discovery Authentication Type to `token` (your subscription token). Leave **Send usage data to EDB** off for a proof of concept.
+
+!!! Note AWS load-balancer scheme — confirm on a live cluster
+Preview the generated `HybridControlPlane` before applying. If the internet-facing NLB scheme annotation from [5.1 Load balancer controller](../../install_guide/sys_reqs#51-load-balancer-controller) isn't already present, you may need to add it to `spec.resourceAnnotations` after Preview, or patch the `istio-ingressgateway` Service directly once Install completes. This hasn't been confirmed against a real EKS install yet — see the warning at the top of this page.
+!!!
+
+#### 5.2.3 Preflight
+
+After you apply, the operator validates the Kubernetes secrets the custom resource references and advances automatically when they pass. If a secret is missing or malformed, the screen reports the specific blocker; fix it and retry.
+
+#### 5.2.4 Install
+
+The operator rolls out the selected components, scenario by scenario. Expect roughly **30–45 minutes**, scaling with the number of scenarios selected — most of that is the operator pulling component images on demand as each scenario deploys. The `HybridControlPlane` moves from `deploying` to `deployed`.
+
+#### 5.2.5 Postflight
+
+When the deployment reaches `deployed`, the operator runs its ongoing health checks — pods, databases, backups, nodes, and certificates — and reports `Healthy`, then shows the HM console link. Create the DNS record in the next section so that link resolves.
+
+```shell
+kubectl get hybridcontrolplane -o wide    # status -> deployed
+kubectl get postflight                    # phase -> Healthy
+```
+
+#### 5.2.6 Clean up the installer console
+
+Removing the installer is the correct last step here, not optional tidying — it has no authentication of its own, and your HM installation doesn't depend on it staying deployed.
+
+```shell
+helm uninstall hm-installer -n edbpgai-bootstrap
+```
+
+### 5.3 Point DNS at the load balancer and sign in
+
+Read the load-balancer hostname from the Istio ingress gateway Service, then create a CNAME record for the portal hostname. On AWS the NLB is addressed by a generated DNS hostname, not a static IP, so use CNAME records, not A records (contrast with the GKE quickstart's A records).
+
+```shell
+export LB_HOST=$(kubectl get svc -n istio-system istio-ingressgateway -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+export ZONE_ID="<hosted-zone-id>"   # the Id column from the `aws route53 list-hosted-zones` output above
+
+for H in $(kubectl get hybridcontrolplane -A -o jsonpath='{range .items[*]}{.spec.globalParameters.portal_domain_name}{"\n"}{.spec.componentsParameters.upm-beacon.server_host}{"\n"}{end}' | sort -u); do
+cat <<EOF > "/tmp/change-${H}.json"
+{
+  "Changes": [{
+    "Action": "UPSERT",
+    "ResourceRecordSet": {
+      "Name": "${H}",
+      "Type": "CNAME",
+      "TTL": 300,
+      "ResourceRecords": [{"Value": "${LB_HOST}"}]
+    }
+  }]
+}
+EOF
+  aws route53 change-resource-record-sets --hosted-zone-id "$ZONE_ID" --change-batch "file:///tmp/change-${H}.json"
+done
+```
+
+!!! Note
+The installer console derives the agent (Beacon) hostname from the portal domain by default, so `sort -u` above typically yields a single record for a `core`-plus-`dbaas` install like this one. For production, set distinct portal and agent (Beacon) hostnames and create a record for each; see [DNS requirements](../../install_guide/sys_reqs#52-dns).
+!!!
+
+Confirm the hostname resolves to the load-balancer hostname, then sign in at `https://<portal_domain_name>` with the HM console admin credentials you set in Phase 4. The HM console uses a self-signed certificate by default, so accept the browser warning.
+
+* * *
+
+## Phase 6: Explore post-installation
+
+Create a single-instance Postgres cluster from the **console** or the **CLI**, then connect.
+
+The CLI path talks to your running HM control plane, so first authenticate `edbctl` to it with an **access key** you generate in the HM console — see [Access key](../../../using_hybrid_manager/interacting_programmatically/access_key):
+
+```shell
+# HM console -> your profile -> Access Keys -> Create New Key, then:
+edbctl credential import-access-key --name hm --access-key <ACCESS_KEY> --address "https://$PORTAL_DOMAIN"
+edbctl project list                       # find your project id
+edbctl config set context_credential hm
+edbctl config set context_project <PROJECT_ID>
+```
+
+Obtain an `imageId` from `edbctl image list-image-tags --location-id <location>`, then create the cluster:
+
+```shell
+cat > pg.yaml <<'EOF'
+clusterType: single
+clusterName: my-first-pg
+password: ChangeMe-12chars-min
+primaryPgName: primary-node
+imageId: <from: edbctl image list-image-tags>
+deploymentLocation: <your-location-id>
+networking: public
+instanceSize:
+  cpuCores: 2
+  memoryGi: 4
+storage:
+  databaseStorage:
+    sizeGi: 20
+    storageClass: gp3
+EOF
+
+edbctl cluster create -F pg.yaml -y
+edbctl cluster list-connection-info --id <cluster-id>
+psql "postgres://edb_admin@<rw-host>:5432/edb_admin?sslmode=require"
+```
+
+!!! Note
+HM accepts very small and very large instance sizes (fractional CPU, memory in MiB, single-gigabyte storage). The values above are a comfortable set for a test cluster; use extreme sizes only deliberately.
+!!!
+
+From here, mirror the guide's post-installation phase — see [Exploring your post-installation options](../../install_guide/post_install):
+
+- **Identity and access** — Connect an identity provider and map users to roles so access is least-privilege from the start.
+- **Advanced node placement** — Use separate node groups, with affinity and tolerations, so control-plane, Postgres, and AI workloads land on dedicated, isolated hardware.
+- **Capabilities** — Estate monitoring, analytics, and AI Factory build on this base.
+
+### Clean up (optional)
+
+Because every resource carries `$TICKET` — the cluster (name + `ticket` tag), the node groups, the bucket, the IAM roles, and the portal DNS record — you can find them all at any time, for teardown or a cost review:
+
+```shell
+eksctl get cluster --name "$CLUSTER" --region "$AWS_REGION"                          # the cluster (its node groups, LB, and PVs go with it)
+aws s3api list-buckets --query "Buckets[?starts_with(Name, '${TICKET}')].Name"        # object-storage bucket
+aws iam list-roles --query "Roles[?starts_with(RoleName, '${TICKET}')].RoleName"      # IAM roles created above
+aws route53 list-resource-record-sets --hosted-zone-id "$ZONE_ID" \
+  --query "ResourceRecordSets[?starts_with(Name, 'portal-${TICKET}')]"                # portal CNAME record
+```
+
+This quickstart lists resources but doesn't script their deletion. To tear down: empty and remove the S3 bucket, detach and delete the IAM roles and the load-balancer-controller policy, remove the Route 53 record, then `eksctl delete cluster --name "$CLUSTER" --region "$AWS_REGION"` — deleting the cluster takes its node groups, load balancer, and persistent volumes with it.
