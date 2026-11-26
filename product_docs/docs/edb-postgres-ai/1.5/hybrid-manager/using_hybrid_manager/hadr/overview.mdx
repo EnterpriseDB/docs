@@ -1,32 +1,35 @@
 ---
 title: Disaster recovery overview
 navTitle: Overview
-description: Learn about disaster recovery in HM, including supported scenarios, core components and the expected workflow.
+description: Learn about disaster recovery in HM, including recovery scenarios, core components and the recovery stages.
 ---
 
-Disaster can affect Hybrid Manager (HM) and make it unusable. For example, unavailability of the underlying Cloud Service Provider (CSP) region or an outage in a data center that makes hardware unusable can occur. 
+A disaster can make all or part of a Hybrid Manager (HM) deployment unusable. For example, the underlying Cloud Service Provider (CSP) region can become unavailable, or an outage in a data center can make hardware unusable.
 
 A disaster recovery (DR) option allows you to restore your databases to a point-in-time from your available backups. It involves recovering the **Control plane** (the HM console and HM components) and **Data plane** (your HM-managed Postgres clusters) after a catastrophic failure.
 
-Unlike High Availability (HA), which provides Postgres database real-time failover, DR is a manual restoration process initiated when the original HM environment is unrecoverable.
+Unlike High Availability (HA), which provides Postgres database real-time failover, DR is a recovery process that you start when all or part of the HM environment is lost and can't be brought back.
 
 ## Recovery scenarios
 
--   **Restore HM to the original location**: You have two data centers (DC1, DC2), and HM runs in DC1. You need to restore HM from object storage to DC1.
+The recovery procedure depends on how HM is deployed and on what you lost:
 
--   **Restore HM to an alternative location**: You have two data centers (DC1, DC2), and HM runs in DC1. You need to restore HM from object storage to DC2 (because DC1 is down for an unexpected period of time). The alternative location (DC2) must have access to the same (or replicated) object storage used by DC1.
+| Deployment | What was lost | Recovery procedure |
+|---|---|---|
+| Single installation | Everything: the control plane and the Postgres clusters | [Single-installation recovery](hadr_recovery) |
+| Multi-DC | The control plane (primary) location, and possibly data-only (secondary) locations | [Multi-DC recovery](hadr_recovery_multi_dc) |
+| Multi-DC | One or more data-only (secondary) locations | [Lost data-only location](hadr_recovery_multi_dc/data_location) |
 
-!!! Note Single installation or multi-DC?
-The recovery procedure depends on how HM is deployed. For a single HM installation, see [Disaster recovery for a single Hybrid Manager installation](hadr_recovery). For HM deployed across multiple data centers, see [Disaster recovery for a multi-DC Hybrid Manager deployment](hadr_recovery_multi_dc).
-!!!
+You can restore HM to the original location or to an alternative location. For example, if HM runs in DC1 and DC1 is down for an unexpected period of time, you can restore HM from object storage to DC2. The alternative location must have access to the same (or replicated) object storage used by the original one.
 
 ## Core components
 
-DR relies on three components:
+DR relies on these components:
 
-1.  [**Velero**](https://velero.io/) — An open-source tool included with your HM installation that backs up Kubernetes resources (Definitions, Secrets, and ConfigMaps). It captures the configuration and state of your HM installation, as well as the definition for Postgres database clusters created with it.
-2.  **Object storage** — An S3-compatible bucket (AWS S3, GCS, etc.) that holds the Velero backups for the HM installation and its Postgres database clusters.
-3.  **HM console** — Use it to re-provision Postgres database clusters and bring back their data.
+1.  [**Velero**](https://velero.io/): An open-source tool included with your HM installation that backs up Kubernetes resources (Definitions, Secrets, and ConfigMaps). It captures the configuration and state of your HM installation, as well as the definition for Postgres database clusters created with it.
+2.  **Object storage**: An S3-compatible bucket (AWS S3, GCS, etc.) that holds the Velero backups for the HM installation and its Postgres database clusters.
+3.  **HM console**: Use it to re-provision Postgres database clusters and bring back their data.
+4.  **HM operator**: From HM 2026.11, including 1.5, it can restore the control plane for you, so you don't restore it step by step with Velero. The recovery procedures say when this applies.
 
 ## Scope: the two-layer restore strategy
 
@@ -34,10 +37,12 @@ To understand DR, you must distinguish between the two layers of data being reco
 
 | Layer             | Content                                                                                     | Recovery method                                                                   |
 | ----------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| **Control plane** | HM console and its applications, general settings, user accounts, and database definitions. | Velero restore, reinstalls Kubernetes definitions into the new HM installation    |
+| **Control plane** | HM console and its applications, general settings, user accounts, and database definitions. | HM operator recovery, or a manual Velero restore that reinstalls Kubernetes definitions into the new HM installation |
 | **Data plane**    | Actual Postgres tables, rows, and indexes from database clusters created with HM.           | HM console restore, leverages Point-in-Time Recovery (PITR) to roll data forward. |
 
-The backups for both data layers are stored in an S3-compatible bucket managed with Velero. You define the location and frequency of the backups during the initial HM configuration and installation.
+The backups for both layers are stored in an S3-compatible bucket. You define the location and frequency of the backups during the initial HM configuration and installation.
+
+In a multi-DC deployment, Postgres clusters in locations that survive keep running. You recover the control plane, if it was lost, and the clusters that ran in the lost locations.
 
 ### Data recovery considerations
 
@@ -47,29 +52,37 @@ The backups for both data layers are stored in an S3-compatible bucket managed w
 
 ## Workflow: from outage to recovery
 
-When a disaster occurs, the recovery follows this sequence:
+The stages of a recovery depend on what you lost, and some don't apply to every scenario. Each recovery procedure gives the exact steps and their order.
 
-1.  **Infrastructure preparation** — Deploy a fresh Kubernetes cluster in a healthy region or data center, and deploy HM to it.
+| Stage | What happens |
+|---|---|
+| Assess | Identify what was lost: the whole installation, the control plane location, or one or more data-only locations. |
+| Prepare replacement infrastructure | Deploy a fresh Kubernetes cluster in a healthy region or data center for the new HM installation, or for the replacement location. |
+| Recover the control plane | Restore the HM console and its components from your backups, with the HM operator or manually with Velero. You skip this stage when the control plane survived. |
+| Clean up what was lost | Remove the Postgres clusters, replicas and groups that ran in the lost locations, so that you can restore them. In a multi-DC deployment, you first stop the control plane from streaming to the lost locations. |
+| Rebuild the Postgres clusters | Restore each cluster from its backups in the HM console, and create the replicas and groups you removed. |
+| Verify | Confirm that the recovered clusters are healthy, and that clusters in locations that were never lost are unaffected. |
 
-2.  **Environment restore** — Use Velero to pull the HM configuration and Postgres database cluster definitions from your bucket. This brings back the HM console and the records of your previous databases.
+!!!note Data freshness
 
-3.  **Database re-provisioning** — Log in to the restored HM console. Databases will appear as **Deleted** or **Missing**. Use the **Restore** function in the HM console to spin up new Postgres database clusters that point to the original data in object storage.
-
-    !!!note Data freshness
-
-    While Velero restores the cluster definition from the time of the last backup, the re-provisioning process uses Postgres WAL (Write Ahead Logs) to perform a Point-in-Time Recovery. This allows you to recover data that is much more recent than your last Velero snapshot.
-    !!!
+While the control plane is restored from the time of its last backup, the Postgres clusters are restored with Postgres WAL (Write Ahead Logs) to perform a Point-in-Time Recovery. This allows you to recover data that is much more recent than your last control plane backup.
+!!!
 
 ## Critical requirements for DR success
 
 For this architecture to work, the following must be true **before** a disaster:
 
 -   **Offsite backups:** Your S3-compatible bucket must be replicated to a different region or physical site. If the bucket dies with the data center, DR is impossible. See [object storage](/edb-postgres-ai/current/hybrid-manager/install/install_guide/sys_reqs/#7-object-storage) for more information.
--   **Consistent credentials:** The new HM instance must have the same IAM permissions or secret access to the original object storage bucket to "see" the old backups.
+-   **Consistent credentials:** The new HM installation must have the same IAM permissions or secret access to the original object storage bucket to read the old backups.
 
 !!!note **Recovery vs. Resilience**
 
 Remember that DR doesn't provide "zero downtime." Your RTO (how long you are offline) is largely determined by the time it takes to provision new infrastructure and the speed of your network when pulling database logs.
+!!!
+
+!!!tip DR drills
+
+If you're performing a recovery as part of a DR drill, internally document the total time to restore (TTR) to help refine your RTO.
 !!!
 
 ## Next topic

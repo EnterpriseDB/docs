@@ -1,19 +1,16 @@
 ---
-title: Operator-driven disaster recovery for Hybrid Manager
-navTitle: Operator-driven recovery
-description: Recover a Hybrid Manager installation by installing a new one with spec.recoveryFrom, so the HM operator restores the control plane from the old object storage.
+title: HM operator recovery reference
+navTitle: Operator recovery reference
+description: Reference for operator-driven Hybrid Manager recovery, covering what the operator recovers, the spec.recoveryFrom fields, the recovery stages, the preflight checks and the known limitations.
 deepToC: true
 ---
 
-From HM 2026.11, the HM operator can recover a Hybrid Manager (HM) installation for you. Instead of installing an empty HM and then restoring the control plane into it yourself with Velero, as in [Disaster recovery for a single Hybrid Manager installation](hadr_recovery) or [Disaster recovery for a multi-DC Hybrid Manager deployment](hadr_recovery_multi_dc), you install the new HM with one extra field, `spec.recoveryFrom`, in its `HybridControlPlane` resource. The operator installs it against the object storage the old HM left behind and restores the control plane from it.
+Operator-driven recovery restores the HM control plane when you install a new HM with `spec.recoveryFrom` in its `HybridControlPlane` resource. For the procedures, see:
 
-!!! Warning
-Check the [known limitations](#known-limitations) before you start. The operator recovers the control plane and the Postgres management resources, but the Postgres clusters themselves are restored from the HM console, as in [Restoring the Postgres clusters](#restoring-the-postgres-clusters). Where a limitation applies, such as recovering into an environment with its own bucket, follow the [manual procedure](hadr_recovery) instead.
-!!!
+-   [Recovering a single Hybrid Manager installation with the HM operator](hadr_recovery/operator_driven)
+-   [Recovering a lost control plane in a multi-DC deployment with the HM operator](hadr_recovery_multi_dc/control_plane_operator_driven)
 
 ## What the operator recovers
-
-The operator restores the HM control plane and the Postgres management resources from the old installation's backups. It doesn't restore your Postgres clusters. The following table shows what the operator recovers and what you still restore yourself.
 
 | What | Recovered by the operator |
 | --- | --- |
@@ -22,80 +19,19 @@ The operator restores the HM control plane and the Postgres management resources
 | Read-only access to the old Velero backups | Yes |
 | `Location` resources | Yes, with streaming disabled on the locations that [`mode`](#mode) selects |
 | Postgres management resources: what HM records about your Postgres clusters and their backups | Yes, after the `Location` resources, from the same backup |
-| Your Postgres clusters | No. Restore each one from its backups, as in [Restoring the Postgres clusters](#restoring-the-postgres-clusters) |
+| Your Postgres clusters | No. Restore each one from its backups in the HM console |
+| Custom managed storage locations | No. Restore them with Velero, as in [Restore resources](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery/manual/#restore-resources), before you restore the Postgres clusters that back up to them |
+| Identity provider (IdP) settings | No. Configure your IdP on the recovered HM again |
 
 The internal databases are what make operator-driven recovery different from the manual procedure: they bootstrap from the old backups and come up holding the old data, instead of being initialized empty and restored into afterwards.
 
 !!! Note
-A `Location` whose site is gone is restored with `spec.stream.remoteResources.disabled: true`, so the recovered control plane doesn't stream cluster resources, backups or apps to a location that will never answer. [`mode`](#mode) decides which locations that applies to. Re-enable streaming deliberately, as part of [Restoring the Postgres clusters](#restoring-the-postgres-clusters).
+A `Location` whose site is gone is restored with `spec.stream.remoteResources.disabled: true`, so the recovered control plane doesn't stream cluster resources, backups or apps to a location that will never answer. [`mode`](#mode) decides which locations that applies to. Re-enable streaming deliberately, as the recovery procedures describe.
 !!!
 
-## Prerequisites
+## The `recoveryFrom` resource
 
--   **The same HM version on both sides.** Install the new HM at the version the old one was running. The operator compares `spec.version` with the version recorded in the old backup folder and stops the installation if they differ: a recovery restores a version, it doesn't upgrade one.
-
--   **HM 2026.11 or later.** Earlier versions don't label the Postgres management resources the operator restores, so a backup taken by an earlier HM brings none of them back.
-
--   **HM operator 2.3.0 or later.** Earlier operators skip the stages that run after the installation, so a recovery can reach `Completed` without restoring the `Location` resources or the resources of your Postgres clusters. See the [operator compatibility matrix](/hm-operator/latest/compatibility_matrix/).
-
--   **Both kinds of backup in the old object storage.** See [Checking the old object storage](#checking-the-old-object-storage).
-
--   **Read access to the old bucket from the new environment.** If object storage is reached through workload identity, the identity of the new environment needs access to the old bucket as well as its own.
-
--   **The image pull secret on the new cluster**, created as for any installation. See [Preparing your environment](../../install/install_guide/environment_prep). It's environment setup, not restored state, so the recovery never restores it.
-
--   **`edbctl` version 1.11.0 or later.** See [EDB Hybrid Manager CLI](../edbctl).
-
-## Gathering the values of the old installation
-
-Collect four values that describe the installation you're recovering:
-
-```bash
-export OLD_BUCKET=<old_bucket>
-export OLD_BACKUP_ID=<old_backup_folder>
-export OLD_LOCATION_ID=<old_location_id>
-export NEW_BACKUP_ID=<new_backup_folder>
-```
-
-Where:
-
--   `OLD_BUCKET` is the object storage bucket the old HM wrote its backups to.
-
--   `OLD_BACKUP_ID` is the `spec.globalParameters.internal_backup_folder` of the old HM.
-
--   `OLD_LOCATION_ID` is the `spec.componentsParameters.upm-beacon.beacon_location_id` of the old HM. Take it from the old `HybridControlPlane` resource, for example from your GitOps repository: nothing in the bucket records it, and if the old cluster is gone you can't look it up. If you no longer have it, use `mode: full`, where `locationID` is optional. `full` disables streaming on every restored location, so re-enable it by hand on any location that survived, as in [Restoring the Postgres clusters](#restoring-the-postgres-clusters). See [`mode`](#mode).
-
--   `NEW_BACKUP_ID` is where the recovered HM writes its own backups. Use a new, unused folder name of 12 lowercase letters and digits. It must differ from `OLD_BACKUP_ID`. See [Backup folders](#backup-folders).
-
-## Checking the old object storage
-
-Confirm that the old object storage holds what the recovery needs. A recovery reads one folder of one bucket, `edb-internal-backups/${OLD_BACKUP_ID}/`:
-
-```text
-edb-internal-backups/<folder>/
-├── databases/<db>/          internal database backups: base/ and wals/
-├── velero/backups/<name>/   Velero backup of the Kubernetes state
-└── hm-metadata.json         the HM version that wrote this folder
-```
-
-Both `databases/` and `velero/backups/` must be populated: Velero holds the Kubernetes state, and the internal database backups hold the control-plane data. At least one internal database needs a base backup in `databases/<db>/base/`. The recovery stops without one, and warns, naming them, about any database that has none: the installation brings those up empty.
-
-To check that the internal databases have base backups, list their backups. This example uses the AWS CLI; use the equivalent for your object storage:
-
-```bash
-aws s3 ls --recursive s3://${OLD_BUCKET}/edb-internal-backups/${OLD_BACKUP_ID}/databases/
-```
-
-If the old HM is still reachable, take a fresh set of backups first. Take the list of internal databases to back up from the `ScheduledBackup` resources, not from the list of Postgres clusters: an internal cluster without backups configured is deliberately never backed up.
-
-```bash
-kubectl get scheduledbackup -A \
-  -o jsonpath='{range .items[*]}{.metadata.namespace}/{.spec.cluster.name}{"\n"}{end}'
-```
-
-## Writing the recovery resource
-
-Take the `HybridControlPlane` resource of the HM you're recovering, give it a new `internal_backup_folder`, and add `spec.recoveryFrom`. Edit the existing resource and substitute the values from [Gathering the values of the old installation](#gathering-the-values-of-the-old-installation):
+The `recoveryFrom` field of the `HybridControlPlane` resource drives a recovery. A typical resource looks like this:
 
 ```yaml
 apiVersion: edbpgai.edb.com/v1alpha1
@@ -105,15 +41,15 @@ metadata:
 spec:
   version: <the version of the old HM>
   globalParameters:
-    internal_backup_folder: <NEW_BACKUP_ID>
+    internal_backup_folder: <new-backup-folder>
   recoveryFrom:
     mode: full            # or primary-only: see mode
     target:
       objectStoreSecretRef:
         name: edb-object-storage
         namespace: edb-system
-      internalBackupFolder: <OLD_BACKUP_ID>
-      locationID: <OLD_LOCATION_ID>
+      internalBackupFolder: <old-backup-folder>
+      locationID: <old-location-id>
     reuse:
       objectStore: true
     preflight:
@@ -121,15 +57,17 @@ spec:
     claim: false          # true only for a real DR: see claim
 ```
 
-### Backup folders
+!!! Warning
+You can't change `spec.recoveryFrom` after the installation starts, because it drives what the installation does. Check every value before you apply the resource. If a value is wrong, rebuild the environment.
+!!!
 
-The backup folder of the recovered HM must differ from the old one. The recovered HM reads the old folder and writes its own backups to its own folder, so a `target.internalBackupFolder` equal to `globalParameters.internal_backup_folder` is rejected.
+### `spec.globalParameters.internal_backup_folder`
 
-Reusing the old folder is the most common mistake when you build the resource from the old one, because the old resource already carries the old folder in `globalParameters`. Replace that value with the new folder before you apply the resource.
+The folder where the recovered HM writes its own backups. It isn't a `recoveryFrom` field, but a recovery depends on it. Use a new, unused folder name of 12 lowercase letters and digits. It must differ from [`target.internalBackupFolder`](#target), which is the old folder the recovered HM reads: equal values are rejected.
 
 ### `mode`
 
-Set `primary-only` when only the location that hosted the control plane is gone and the other locations survive and keep running their Postgres clusters, and `full` when other locations are gone too. `primary-only` requires `target.locationID`.
+Set `primary-only` when only the location that hosted the control plane is gone and the other locations survive and keep running their Postgres clusters. Set `full` when everything was lost, as in a single installation, or when other locations were lost too. `primary-only` requires `target.locationID`.
 
 The mode decides which restored `Location` resources come back with streaming disabled:
 
@@ -138,7 +76,7 @@ The mode decides which restored `Location` resources come back with streaming di
 | `full` | Every restored location |
 | `primary-only` | Only `target.locationID` |
 
-`primary-only` leaves the surviving locations streaming, which is what lets the recovered control plane take back the Postgres clusters still running there. With `full`, re-enable streaming by hand on the locations that survived, as in [Restoring the Postgres clusters](#restoring-the-postgres-clusters). A wrong mode is recoverable but not silent: `primary-only` where other locations were lost too leaves the recovered control plane streaming to locations that are gone, until you disable it on them as in [Disable resource streaming on an affected location](hadr_recovery_multi_dc#disable-resource-streaming-on-an-affected-location).
+`primary-only` leaves the surviving locations streaming, which is what lets the recovered control plane take back the Postgres clusters still running there. With `full`, re-enable streaming by hand on the locations that survived, as in [Fix streaming on the restored locations](hadr_recovery_multi_dc/control_plane_operator_driven#7-fix-streaming-on-the-restored-locations). A wrong mode is recoverable but not silent: `primary-only` where other locations were lost too leaves the recovered control plane streaming to locations that are gone, until you disable it on them in the same step.
 
 ### `target`
 
@@ -146,9 +84,9 @@ Identify the old installation in `target`: where its backups are stored, which f
 
 -   `objectStoreSecretRef`: the secret that describes the old object storage, its provider, bucket and credentials, in the same format as the `edb-object-storage` secret of a running HM. The bucket is read in place and read-only, so read access is enough. The name and the namespace are both required.
 
--   `internalBackupFolder`: the `internal_backup_folder` of the old HM, `OLD_BACKUP_ID`.
+-   `internalBackupFolder`: the `internal_backup_folder` of the old HM. The recovered HM only reads this folder. Its own backups go to [`spec.globalParameters.internal_backup_folder`](#specglobalparametersinternal_backup_folder).
 
--   `locationID`: the location the old control plane ran in, `OLD_LOCATION_ID`. It must be a valid DNS label. It's required for `primary-only` and optional for `full`, but worth setting either way when several HM installations share a bucket.
+-   `locationID`: the location the old control plane ran in. It must be a valid DNS label. It's required for `primary-only` and optional for `full`, but worth setting either way when several HM installations share a bucket.
 
 ### `reuse.objectStore`
 
@@ -173,7 +111,7 @@ Defaults to `true`, which makes a failed preflight check stop the installation r
 
 ### `claim`
 
-Defaults to `false`. Leave it off to rehearse a recovery, and set it to `true` only for a real disaster recovery, when the old HM is gone.
+Defaults to `false`. Set it to `true` only for a real disaster recovery, when the old HM is gone.
 
 With `claim: true`, the recovery records in the old backup folder that this HM has taken it over. If the old HM comes back, it reads that record and fences itself: it pauses its backups, fences its internal databases and stops the server that manages its Postgres clusters. The claim can't be taken back.
 
@@ -185,28 +123,9 @@ Leave `claim` off for a drill. A drill recovers from the folder of an HM that's 
 
 If another HM has already claimed the same folder, the recovery fails and stays failed, and you must rebuild the environment.
 
-!!! Warning
-You can't change `spec.recoveryFrom` after the installation starts, because it drives what the installation does. Check every value before you apply the resource. If a value is wrong, rebuild the environment.
-!!!
+## Recovery stages
 
-## Installing the new Hybrid Manager
-
-Apply the resource and let the operator install the new HM. Follow [Install Hybrid Manager on Kubernetes](../../install/install_guide/install_hm), except for the step that creates the install secrets.
-
-!!! Warning
-Don't run `edbctl hybrid-manager create-install-secrets`. The recovery restores those secrets from the backup, and any that already exist are kept instead, which leaves the platform with new credentials that don't match the restored databases.
-!!!
-
-## Monitoring the recovery progress
-
-Read the current phase, stage and message from the status of the `HybridControlPlane` resource:
-
-```bash
-kubectl get hcp <name> -o jsonpath='{.status.recovery.phase}/{.status.recovery.stage}{"\n"}'
-kubectl get hcp <name> -o jsonpath='{.status.recovery.message}{"\n"}'
-```
-
-The recovery runs in stages, before and after the installation:
+The recovery runs in stages, before and after the installation. Read the current stage from `status.recovery.phase` and `status.recovery.stage` of the `HybridControlPlane` resource:
 
 | Phase | Stage | What it does |
 | --- | --- | --- |
@@ -222,29 +141,7 @@ The recovery runs in stages, before and after the installation:
 | `Restoring` | `FlipTopology` | Only with [`claim: true`](#claim): removes the old HM from the federation |
 | `Completed` | | The control plane is recovered |
 
-`Failed` isn't final. A failed stage is run again a minute later, and the installation waits meanwhile. The cause is usually outside the resource, such as object storage that isn't reachable yet, so a recovery can show `Failed` and still complete once the cause clears. Read `status.recovery.message` before treating it as the outcome.
-
-!!! Warning
-The Velero stages don't retry on their own. A Velero `Restore` keeps the result it was given, so once `RestoreLocations` or `RestorePGManagement` fails, it reports the same failure every minute, even after you fix the cause. To retry a failed stage:
-
-1.  Find out why it failed. Velero records the reason for each item that failed, so run `velero restore describe <name> --details`.
-
-2.  Fix the cause that Velero reports.
-
-3.  Delete the failed `Restore` that `status.recovery.message` names. The next pass creates a new one under the same name.
-
-```bash
-kubectl delete restore recovery-0-restorelocations -n velero
-```
-
-`RestoreLocations` creates `recovery-<epoch>-restorelocations`, and `RestorePGManagement` creates `recovery-<epoch>-pg-status`, `recovery-<epoch>-pg-management` and `recovery-<epoch>-pg-backups`, one after the other. The epoch is `0` unless the recovery sets `claim: true`.
-
-If the stage still can't complete after you delete its `Restore`, restore what it covers by hand, as in [Restore resources](hadr_recovery#restore-resources).
-!!!
-
-If the installed HM can't support `RestoreLocations` or `RestorePGManagement`, the stage is skipped rather than run, and the recovery goes on without it. The skipped stages and the reason are listed in `status.recovery.skippedStages`, and the `Completed` message names them. Restore what a skipped stage left out by hand, as in [Restore resources](hadr_recovery#restore-resources). Velero can already read the old backups through the `recovery-source` backup storage location.
-
-### Troubleshooting preflight check failures
+## Preflight checks
 
 If a check fails, `status.recovery.message` names it. If the old bucket can't be read, the checks after that one are skipped.
 
@@ -332,10 +229,4 @@ Don't re-enable streaming on a location that is still lost. HM then lets you cre
 
 ## Known limitations
 
--   Your Postgres clusters are restored by hand, one at a time, from the HM console. See [Restoring the Postgres clusters](#restoring-the-postgres-clusters).
-
--   Custom managed storage locations aren't restored. If the old HM had any, restore them as in the first step of [Restore resources](hadr_recovery#restore-resources) before you restore the Postgres clusters that back up to them.
-
--   The recovered HM keeps using the bucket of the old one. Recovering into an environment with its own bucket isn't supported: the restored resources still point at the old bucket, and the backups of your Postgres clusters stay there. Use the [manual procedure](hadr_recovery) instead.
-
--   Identity provider (IdP) settings aren't restored. Configure your IdP on the recovered HM again.
+The recovered HM keeps using the bucket of the old one. Recovering into an environment with its own bucket isn't supported: the restored resources still point at the old bucket, and the backups of your Postgres clusters stay there. Use a manual procedure instead: [single installation](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery/manual/) or [multi-DC control plane](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery_multi_dc/control_plane_manual/).
