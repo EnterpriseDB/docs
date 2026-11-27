@@ -1,0 +1,209 @@
+---
+title: Upgrading from the latest 1.4.x patch to 1.5.0
+navTitle: 1.4.x to 1.5.0
+description: Follow the step-by-step procedures for upgrading from the latest HM 1.4.x patch to HM 1.5.0.
+deepToC: true
+---
+
+Upgrade from the latest 1.4.x patch version to 1.5.0.
+
+> **Role:** Infrastructure engineer
+
+## Prerequisites
+
+- Administrative access to the Kubernetes cluster (`kubectl`, `helm`).
+- Required tools:
+    - `helm` (latest version recommended)
+    - `kubectl`
+    - [`edbctl`](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/edbctl/), the Hybrid Manager CLI, version 1.11 or later. See the [edbctl compatibility matrix](/edbctl/latest/compatibility_matrix/) for the supported version.
+- You're running the **latest available 1.4.x patch version**.
+
+!!!warning Every Postgres cluster restarts during this upgrade
+The upgrade restarts every HM-managed Postgres cluster. A cluster without replicas is unavailable while its pod restarts. Plan the upgrade for a maintenance window.
+!!!
+
+## What to expect during the upgrade
+
+### Resources move to the `edb-system` namespace
+
+Starting in 1.5, HM uses the `edb-system` namespace instead of `default`:
+
+- **Beacon server resources**: your clusters, backups, backup schedules, locations, AI pipelines, and automations, plus the secrets and certificates that Beacon creates for each cluster. A pre-upgrade job copies these to `edb-system`, and a post-upgrade job removes the old copies from `default`.
+- **Install secrets**: HM moves `edb-object-storage` for you. Create the rest in `edb-system` yourself before you upgrade. See [Create install secrets](#create-install-secrets).
+- **OSS Library app catalog**: the upgrade moves the `PackageRepository` resource to `edb-system`.
+
+If you have scripts, monitoring, or `kubectl` commands that read these resources in `default`, update them to use `edb-system`.
+
+### Database management downtime
+
+!!!important Database management is unavailable while the pre-upgrade job copies your resources
+The pre-upgrade job stops the Beacon server while it copies your resources to `edb-system`. During that time, you can't manage databases from the HM console or the API. The time depends on how many Beacon resources you have. Each backup is one resource, so a long backup history makes the copy take longer.
+!!!
+
+- **The `HybridControlPlane` stays in `deploying` until the post-upgrade job finishes.**
+- **Don't delete or restart the upgrade jobs while they run.**
+
+## Upgrade 1.4.x → 1.5.0
+
+Complete the steps in the order given:
+
+1. Review your installation scenarios.
+1. Create the install secrets.
+1. Upgrade the operator to `2.3` or later, if it isn't already.
+1. Update `spec.version` and apply the manifest.
+1. Migrate each Postgres cluster to the new operand-set.
+
+### Review your installation scenarios
+
+Several installation scenarios changed between 1.4 and 1.5. Before you continue, check your `HybridControlPlane` manifest against [Installation scenario changes when upgrading](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/upgrading_hm/scenario_changes/). All of the changes described there apply to an upgrade from 1.4.x.
+
+If `dbaas` is installed, the upgrade adds the `pgd` scenario to `spec.scenarios` for you, so that your Distributed High Availability (DHA) clusters are kept.
+
+### Create install secrets
+
+Before upgrading, use `edbctl` 1.11 or later to create the install secrets in the `edb-system` namespace:
+
+```shell
+edbctl hm create-install-secrets --version v1.5.0
+```
+
+Use the same `--scenario` options as the scenarios you list in `spec.scenarios`. For more information, see [Create component secrets](/edb-postgres-ai/current/hybrid-manager/install/install_guide/environment_prep/#create-component-secrets).
+
+`edbctl` reuses the values of the secrets that already exist in `default`, so your existing credentials carry over.
+
+For more CLI options, see [edbctl hybrid-manager](/edbctl/latest/using/edbctl_hybrid_manager/). To customize your component's secrets, see [Customizing secrets](/edb-postgres-ai/current/hybrid-manager/install/configuration/customizing_secrets/).
+
+### Upgrade the operator
+
+!!!note
+HM 1.5.0 requires operator version `2.3` or later. If your operator is already on `2.3` or later, skip this section. The pre-upgrade job fails the upgrade if the operator is earlier than `2.3`.
+!!!
+
+!!!Note Red Hat OpenShift
+On RHOS, upgrade the operator through OperatorHub (OLM). See [Upgrade the operator on Red Hat OpenShift](upgrade_operator_rhos).
+!!!
+
+The operator's namespace depends on how it was installed. Fresh operator installs use `edb-hcp-operator-system`. Installations converted from the bootstrap method usually remain in `edbpgai-bootstrap`. Set `OPERATOR_NS` to the namespace of your operator release:
+
+```shell
+OPERATOR_NS=$(helm list -A --filter '^edb-hcp-operator$' --no-headers | awk '{print $2}')
+echo "$OPERATOR_NS"
+```
+
+If `echo` prints nothing, your release isn't named `edb-hcp-operator` and `OPERATOR_NS` is empty. Run `helm list -A` to find its actual name and namespace, then set `OPERATOR_NS` to that namespace yourself.
+
+Choose one of the following methods to upgrade the `edb-hcp-operator` Helm chart.
+
+#### Using edbctl (recommended)
+
+```shell
+edbctl hm upgrade-operator \
+  --release-name edb-hcp-operator \
+  --namespace "$OPERATOR_NS" \
+  --registry-uri docker.enterprisedb.com/pgai-platform \
+  --registry-username pgai-platform \
+  --registry-password <password>
+```
+
+#### Using Helm
+
+1. Create the values file:
+
+    ```shell
+    cat <<EOF > edb-hcp-operator.values.yaml
+    controllerManager:
+      manager:
+        image:
+          repository: docker.enterprisedb.com/pgai-platform/edb-hcp-operator/manager
+          tag: <OPERATOR_VERSION>
+    imagePullSecrets:
+      - name: edb-cred
+    EOF
+    ```
+
+1. Run the upgrade:
+
+    ```shell
+    helm upgrade --install \
+      --version <OPERATOR_VERSION> \
+      --values edb-hcp-operator.values.yaml \
+      -n "$OPERATOR_NS" \
+      edb-hcp-operator enterprisedb-edbpgai/edb-hcp-operator
+    ```
+
+#### What to expect after the operator upgrade
+
+The new operator reconciles your 1.4.x installation. Wait until the `HybridControlPlane` is back in `deployed` before you continue:
+
+```shell
+kubectl get hybridcontrolplane edbpgai -w
+```
+
+### Upgrade Hybrid Manager
+
+1. In your `HybridControlPlane` manifest (`hybridmanager.yaml`), update the `spec.version` field to `v1.5.0`:
+
+    ```yaml
+    apiVersion: edbpgai.edb.com/v1alpha1
+    kind: HybridControlPlane
+    metadata:
+      name: edbpgai
+    spec:
+      version: v1.5.0 # was v1.4.x
+    ```
+
+1. Apply the updated manifest:
+
+    ```shell
+    kubectl apply -f hybridmanager.yaml
+    ```
+
+1. Monitor progress:
+
+    ```shell
+    kubectl get hybridcontrolplane edbpgai -w
+    ```
+
+    To follow the pre-upgrade and post-upgrade jobs, also run:
+
+    ```shell
+    kubectl get jobs -n "$OPERATOR_NS" -l edbpgai.edb.com/hm-upgrader=true
+    kubectl logs -f job/hm-pre-upgrader-1-4-to-1-5 -n "$OPERATOR_NS"
+    kubectl logs -f job/hm-post-upgrader-1-4-to-1-5 -n "$OPERATOR_NS"
+    ```
+
+The upgrade is complete when the `HybridControlPlane` reaches `deployed`.
+
+### Migrate each Postgres cluster to the new operand-set
+
+After the upgrade, migrate each Postgres cluster to the new operand-set. See [Migrate each Postgres cluster to the new operand-set](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/upgrading_hm/contributing_ir_upgrades/2026.9_to_2026.10.1/#migrate-each-postgres-cluster-to-the-new-operand-set).
+
+## Upgrading multi-DC deployments
+
+In a [multi-DC deployment](/edb-postgres-ai/current/hybrid-manager/install/configuration/multi_dc/), all locations must run the same HM version. Upgrade the primary location first, then upgrade each data-only secondary location to the same version immediately after. For the full procedure, see [Upgrading a multi-DC deployment](/edb-postgres-ai/current/hybrid-manager/install/configuration/multi_dc/multi-dc/#upgrading-a-multi-dc-deployment).
+
+## Troubleshooting upgrade job failures
+
+The operator creates and manages the upgrade jobs. Don't create upgrade jobs manually.
+
+To investigate a failed upgrade job:
+
+1. Check the status of the upgrade jobs:
+
+    ```shell
+    kubectl get jobs -A -l edbpgai.edb.com/hm-upgrader=true
+    ```
+
+1. Check the logs of the failed job:
+
+    ```shell
+    kubectl logs job/<job-name> -n <namespace>
+    ```
+
+1. Check the `HybridControlPlane` status and events:
+
+    ```shell
+    kubectl describe hybridcontrolplane edbpgai
+    ```
+
+If the issue persists, contact EDB Support with the job logs.
