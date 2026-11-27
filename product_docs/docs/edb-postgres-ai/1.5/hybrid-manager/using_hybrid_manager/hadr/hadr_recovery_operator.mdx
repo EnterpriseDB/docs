@@ -19,6 +19,7 @@ Operator-driven recovery restores the HM control plane when you install a new HM
 | Read-only access to the old Velero backups | Yes |
 | `Location` resources | Yes, with streaming disabled on the locations that [`mode`](#mode) selects |
 | Postgres management resources: what HM records about your Postgres clusters and their backups | Yes, after the `Location` resources, from the same backup |
+| A first backup of the recovered state | Yes, into the new backup folder, as the last stage of the recovery |
 | Your Postgres clusters | No. Restore each one from its backups in the HM console |
 | Custom managed storage locations | No. Restore them with Velero, as in [Restore resources](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery/manual/#restore-resources), before you restore the Postgres clusters that back up to them |
 | Identity provider (IdP) settings | No. Configure your IdP on the recovered HM again |
@@ -27,6 +28,8 @@ The internal databases are what make operator-driven recovery different from the
 
 !!! Note
 A `Location` whose site is gone is restored with `spec.stream.remoteResources.disabled: true`, so the recovered control plane doesn't stream cluster resources, backups or apps to a location that will never answer. [`mode`](#mode) decides which locations that applies to. Re-enable streaming deliberately, as the recovery procedures describe.
+
+A restored `Location` also keeps the status the backup recorded for it. A location that's gone never reports again, and restoring its Postgres clusters into another location needs that status.
 !!!
 
 ## The `recoveryFrom` resource
@@ -82,7 +85,7 @@ The mode decides which restored `Location` resources come back with streaming di
 
 Identify the old installation in `target`: where its backups are stored, which folder holds them, and which location the old control plane ran in. It has three fields:
 
--   `objectStoreSecretRef`: the secret that describes the old object storage, its provider, bucket and credentials, in the same format as the `edb-object-storage` secret of a running HM. The bucket is read in place and read-only, so read access is enough. The name and the namespace are both required.
+-   `objectStoreSecretRef`: the secret that describes the old object storage, its provider, bucket and credentials, in the same format as the `edb-object-storage` secret of a running HM. The recovery reads the old backups in place. With [`claim: true`](#claim), it also writes its claim into the old backup folder, so the secret needs write access to the old bucket. For a drill, with `claim: false`, read access is enough. The name and the namespace are both required.
 
 -   `internalBackupFolder`: the `internal_backup_folder` of the old HM. The recovered HM only reads this folder. Its own backups go to [`spec.globalParameters.internal_backup_folder`](#specglobalparametersinternal_backup_folder).
 
@@ -108,6 +111,12 @@ The image pull secrets are never restored. They must exist before the installati
 ### `preflight.enforce`
 
 Defaults to `true`, which makes a failed preflight check stop the installation rather than letting it build a control plane on data that can't be restored. Set it to `false` only to turn the failures into warnings, for example when the old HM ran an operator earlier than 2.2.0, whose backup folder has no `hm-metadata.json` to check the version against. Confirm the versions match yourself first. The failures it lets through are recorded in `status.recovery.ignoredPreflightFailures`.
+
+### `preflight.allowMissingScenarios`
+
+Defaults to `false`, which makes the preflight refuse a recovery when the new HM doesn't run every scenario the old one ran. The data of a missing scenario is recovered anyway, because every scenario keeps its data in the internal databases, but its features are missing until you add the scenario.
+
+The usual fix is to add the missing scenarios to `spec.scenarios`, with their install secrets: until the preflight passes, you can still change them, and the failed preflight runs again with the new list a minute later. Set `allowMissingScenarios` to `true` only to recover without them. Like the rest of `spec.recoveryFrom`, set it before you apply the resource.
 
 ### `claim`
 
@@ -139,7 +148,25 @@ The recovery runs in stages, before and after the installation. Read the current
 | `Restoring` | `RestoreLocations` | Restores the `Location` resources, with streaming disabled on the locations that `mode` selects |
 | `Restoring` | `RestorePGManagement` | Restores the Postgres management resources, from the same backup |
 | `Restoring` | `FlipTopology` | Only with [`claim: true`](#claim): removes the old HM from the federation |
+| `Restoring` | `TakeBackup` | Takes a Velero backup of the recovered state into the new backup folder, and waits for it to complete |
 | `Completed` | | The control plane is recovered |
+
+`status.recovery.sourceBackup` names the backup the recovery restored, and `status.recovery.takenBackup` the one `TakeBackup` took. `TakeBackup` uses the `velero-backup-kube-state` schedule, so while that schedule is missing the stage fails, and it's retried until the schedule is back.
+
+### Which backup is restored
+
+The recovery restores the newest completed full Velero backup in the old backup folder. HM backs up its Kubernetes state with two schedules by default:
+
+| Schedule | Runs | Kept for |
+| --- | --- | --- |
+| `velero-backup-kube-state-hourly` | Every hour, at half past | 48 hours |
+| `velero-backup-kube-state` | Every day at 23:00 | 7 days |
+
+Changes made after the newest backup aren't recovered. A full backup is one that either schedule took, or any other backup of every namespace and resource, which may leave out only events and volume snapshots. A backup that leaves out more is skipped, however recent. If the old HM is still reachable, take a fresh backup from the schedule before you recover, so it counts as a full one:
+
+```bash
+velero backup create <backup-name> --from-schedule velero-backup-kube-state -n velero
+```
 
 ## Preflight checks
 
@@ -147,12 +174,14 @@ If a check fails, `status.recovery.message` names it. If the old bucket can't be
 
 | Check | Fails when |
 | --- | --- |
-| `RecoveryTakeoverChecker` | The HM is a secondary. Only a primary or standalone HM can be recovered this way |
+| `RecoveryTakeoverChecker` | The HM is a secondary, is fenced, or is in a topology conflict. Only a primary or standalone HM can be recovered this way |
+| `RecoveryPrimaryLivenessChecker` | Never: it only warns when the HM follows a primary that isn't confirmed to be down |
 | `RecoveryBucketReachableChecker` | The old object storage can't be read with the given credentials |
-| `RecoveryPrefixesChecker` | No internal database has a base backup, or `velero/backups/` is empty under the folder |
-| `RecoveryBackupChecker` | No completed Velero backup exists |
+| `RecoveryPrefixesChecker` | No internal database has a base backup, or `velero/backups/` is empty under the folder. It also warns, naming them, about databases with no base backup: the installation brings those up empty |
+| `RecoveryBackupChecker` | No completed full Velero backup exists. See [Which backup is restored](#which-backup-is-restored) |
 | `RecoveryBackupSecretsChecker` | The backup to restore holds no secrets |
 | `RecoveryVersionChecker` | `hm-metadata.json` records a different HM version than the one being installed, or the version can't be established |
+| `RecoveryScenariosChecker` | The new HM doesn't run every scenario the old one ran. See [`preflight.allowMissingScenarios`](#preflightallowmissingscenarios) |
 | `RecoveryEpochChecker` | The takeover record in the old folder, `hm-ownership.json`, can't be read |
 
 ## Validating the recovery

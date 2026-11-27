@@ -45,11 +45,11 @@ You must constantly test and update your organization's DR procedure for it to r
 
 -   The new control plane runs HM 2026.11 or later, including 1.5, at the same version the old one was running. The operator compares `spec.version` with the version recorded in the old backup folder and stops the installation if they differ: a recovery restores a version, it doesn't upgrade one.
 
--   HM operator 2.3.0 or later. Earlier operators skip the stages that run after the installation, so a recovery can reach `Completed` without restoring the `Location` resources or the resources of your Postgres clusters. See the [operator compatibility matrix](/hm-operator/latest/compatibility_matrix/).
+-   HM operator 2.4.0 or later. Earlier operators don't restore the status of a lost location, which restoring its Postgres clusters into another location needs. They also don't take a backup of the recovered state, can restore from a backup that holds only part of the Kubernetes state, and don't refuse a recovery that's missing scenarios the old HM ran. See the [operator compatibility matrix](/hm-operator/latest/compatibility_matrix/).
 
 -   Both kinds of backup in the old object storage: the Velero backups of the Kubernetes state, and the internal database backups.
 
--   Read access to the old bucket from the new environment. If object storage is reached through workload identity, the identity of the new environment needs access to the old bucket as well as its own.
+-   Access to the old bucket from the new environment: read access for a drill, and write access as well for a real disaster recovery, with `claim: true`, because the recovery writes its claim into the old backup folder. If object storage is reached through workload identity, the identity of the new environment needs access to the old bucket as well as its own.
 
 -   The image pull secret on the new cluster, which gives the cluster access to the EDB registry to pull the images the installation needs. Create it as for any new installation: the recovery doesn't restore it from the backup, and the installation can't start without it. See [Preparing your environment](/edb-postgres-ai/current/hybrid-manager/install/install_guide/environment_prep/).
 
@@ -113,6 +113,12 @@ If the old HM is still reachable, take a fresh set of backups first. Take the li
 ```bash
 kubectl get scheduledbackup -A \
   -o jsonpath='{range .items[*]}{.metadata.namespace}/{.spec.cluster.name}{"\n"}{end}'
+```
+
+Then take a fresh Velero backup of the Kubernetes state. Create it from the `velero-backup-kube-state` schedule, so the recovery treats it as a full backup and picks it as the newest one. See [Which backup is restored](../hadr_recovery_operator#which-backup-is-restored).
+
+```bash
+velero backup create <backup-name> --from-schedule velero-backup-kube-state -n velero --wait
 ```
 
 ## 3. Write the recovery resource
@@ -217,13 +223,36 @@ Both backup storage locations should be `Available`, which means Velero reached 
 ```bash
 kubectl get backupstoragelocation -n velero \
   -o custom-columns='NAME:.metadata.name,PHASE:.status.phase,ACCESS:.spec.accessMode,PREFIX:.spec.objectStorage.prefix'
-# default          Available  ReadWrite  edb-internal-backups/<new>/velero
+# edbpgai          Available  ReadWrite  edb-internal-backups/<new>/velero
 # recovery-source  Available  ReadOnly   edb-internal-backups/<old>/velero
+```
+
+The recovery names the backup it restored and the backup it took of the recovered state. The second one is in the new backup folder:
+
+```bash
+kubectl get hcp <name> -o jsonpath='restored={.status.recovery.sourceBackup} taken={.status.recovery.takenBackup}{"\n"}'
+kubectl get backups.velero.io -n velero
 ```
 
 If the recovery reports that it kept the existing `edb-object-storage` secret, that's the expected outcome, because that secret already describes the object storage the new HM can reach.
 
-The `Location` resources of the old HM should be back too. You list them in the step that fixes streaming on the restored locations.
+The `Location` resources of the old HM should be back too. You list them in the step that fixes streaming on the restored locations. A lost location's `Location` also needs the status the backup recorded for it, because restoring its Postgres clusters into another location relies on it. Check that its capabilities are set:
+
+```bash
+kubectl get location <location-name> -n edb-system -o jsonpath='{.status.capabilities}' | head -c 20; echo
+```
+
+If the output is empty, HM refuses to restore that location's clusters into another location. Copy the status back from the backup the recovery restored:
+
+```bash
+backup=$(kubectl get hcp <name> -o jsonpath='{.status.recovery.sourceBackup}')
+velero backup download "${backup}" -n velero
+file=resources/locations.beacon.enterprisedb.com/namespaces/edb-system/<location-name>.json
+tar -xzf "${backup}-data.tar.gz" "${file}"
+jq '{status: .status}' "${file}" > status.json
+kubectl patch location <location-name> -n edb-system --subresource=status \
+  --type=merge --patch-file status.json
+```
 
 The Postgres management resources should be back as well, in the same namespace as the `Location` resources:
 
@@ -331,6 +360,6 @@ Then confirm:
     edbctl cluster list
     ```
 
--   Each restored cluster has been reviewed for stale configuration, because the recovery restores the state from the last Velero backup. Changes made after that backup produce specific symptoms: a cluster you deleted is recreated, a cluster you created isn't manageable through the control plane, a scaling operation is reversed, a replica you added is removed, and a replica you removed is added back.
+-   Each restored cluster has been reviewed for stale configuration, because the recovery restores the state from the backup that `status.recovery.sourceBackup` names, normally at most an hour old. Changes made after that backup produce specific symptoms: a cluster you deleted is recreated, a cluster you created isn't manageable through the control plane, a scaling operation is reversed, a replica you added is removed, and a replica you removed is added back.
 
 -   Clusters in locations that never went down show no restart and no data loss.
