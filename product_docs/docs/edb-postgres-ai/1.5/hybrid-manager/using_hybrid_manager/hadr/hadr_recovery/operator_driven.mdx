@@ -44,9 +44,9 @@ You must constantly test and update your organization's DR procedure for it to r
 
 -   The new installation uses the same object storage bucket as the old one, and can read it. The recovered HM keeps using that bucket. For a real disaster recovery, with `claim: true`, it also needs write access to the old backup folder, because the recovery writes its claim there. If object storage is reached through workload identity, the identity of the new environment needs access to the old bucket as well as its own.
 
--   The image pull secret on the new cluster, which gives the cluster access to the EDB registry to pull the images the installation needs. Create it as for any new installation: the recovery doesn't restore it from the backup, and the installation can't start without it. See [Preparing your environment](/edb-postgres-ai/current/hybrid-manager/install/install_guide/environment_prep/).
+-   The image pull secret and the `edb-object-storage` secret on the new cluster. The image pull secret gives the cluster access to the EDB registry to pull the images the installation needs. The operator reads the old folder through the `edb-object-storage` secret that `target.objectStoreSecretRef` names, so it must exist before you apply the recovery resource. Create both as for any new installation: the recovery doesn't restore the image pull secret from the backup, and the installation can't start without it. See [Preparing your environment](/edb-postgres-ai/current/hybrid-manager/install/install_guide/environment_prep/).
 
--   edbctl 1.11.0 or later. See [EDB Hybrid Manager CLI](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/edbctl/).
+-   edbctl 1.11.0 or later, with organization-level permission: changing the streaming of a location affects every project. See [EDB Hybrid Manager CLI](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/edbctl/).
 
 -   The `kubectl` and Velero CLIs, which the monitoring and troubleshooting steps use.
 
@@ -139,7 +139,7 @@ Set these fields before you apply the resource:
 | `spec.recoveryFrom.target.internalBackupFolder` | `OLD_BACKUP_ID` | The old folder, which the recovered HM only reads. |
 | `spec.recoveryFrom.mode` | `full` | A single installation has one location, and all of it was lost. |
 | `spec.recoveryFrom.target.locationID` | `OLD_LOCATION_ID` | The location the old installation ran in. Optional for `full`, but worth setting when several HM installations share a bucket. |
-| `spec.recoveryFrom.reuse.objectStore` | `true` | Restores the object storage credentials from the backup, so the recovered HM keeps using the same bucket as the old one. The default, `false`, is for recovering into a bucket of its own, which isn't supported. |
+| `spec.recoveryFrom.reuse.objectStore` | `true` | Restores the object storage credentials from the backup, so the recovered HM keeps using the same bucket as the old one. It also brings back the per-project object storage secrets and the record of which project uses which storage, so each project stays on the same bucket. The `edb-object-storage` secret that `target.objectStoreSecretRef` names must exist before you apply the resource. The default, `false`, is for recovering into a bucket of its own, which isn't supported. |
 | `spec.recoveryFrom.claim` | `false` to rehearse, `true` for a real disaster recovery | With `true`, the recovery records in the old backup folder that this HM has taken it over, and if the old HM comes back, it fences itself. The claim can't be taken back. Leave it `false` for a drill, when the old HM is still running. |
 
 For every field in detail, see the [HM operator recovery reference](../hadr_recovery_operator).
@@ -150,7 +150,13 @@ You can't change `spec.recoveryFrom` after the installation starts, because it d
 
 ## 4. Install the new Hybrid Manager
 
-Install the new HM as in [Install Hybrid Manager on Kubernetes](/edb-postgres-ai/current/hybrid-manager/install/install_guide/install_hm/), except for the step that creates the install secrets. Where that topic applies the HM manifest in [Apply the HM resource](/edb-postgres-ai/current/hybrid-manager/install/install_guide/install_hm/#apply-the-hm-resource), apply the recovery resource you wrote instead, and let the operator install the new HM.
+Prepare the environment and install the new HM as for any new installation, with these differences:
+
+-   In [Preparing your environment](/edb-postgres-ai/current/hybrid-manager/install/install_guide/environment_prep/), skip only [Create component secrets](/edb-postgres-ai/current/hybrid-manager/install/install_guide/environment_prep/#create-component-secrets), which is where `edbctl hybrid-manager create-install-secrets` runs. Still create the image pull secret and the object storage secret: the recovery reads the old bucket through the latter.
+
+-   Install the HM operator first, as in [Install Hybrid Manager on Kubernetes](/edb-postgres-ai/current/hybrid-manager/install/install_guide/install_hm/), because the operator runs the recovery.
+
+-   Where that topic applies the HM manifest in [Apply the HM resource](/edb-postgres-ai/current/hybrid-manager/install/install_guide/install_hm/#apply-the-hm-resource), apply the recovery resource you wrote instead, and let the operator install the new HM.
 
 !!! Warning
 Don't run `edbctl hybrid-manager create-install-secrets`. The recovery restores those secrets from the backup, and any that already exist are kept instead, which leaves the platform with new credentials that don't match the restored databases.
@@ -240,13 +246,15 @@ Keep streaming disabled until you've deleted them all. If you re-enable it first
 
 ## 8. Re-enable streaming
 
-Once you've deleted every cluster, re-enable streaming on the location:
+If the new HM keeps the old location ID, as the recovery resource step does, re-enable streaming on the location once you've deleted every cluster:
 
 ```bash
 edbctl dr set-location-streaming --id <location-id> --enable
 ```
 
 Where `<location-id>` is the ID of the location, as shown in the Location ID column of `edbctl location list`. Run `edbctl location list` again and check the Streaming column to confirm it took effect.
+
+If the new HM uses a different location ID, skip this step. The new HM registers its own `Location` with streaming enabled, so there's nothing to re-enable. The old `Location` comes back with streaming disabled, and the old clusters stay recorded on it. That's why you delete them, before you restore them into the new location.
 
 ## 9. Restore custom managed storage locations
 
@@ -255,6 +263,12 @@ The operator doesn't restore custom managed storage locations. If the old HM had
 ## 10. Restore the Postgres clusters
 
 Restore each cluster you deleted from its most recent backup. See [Restoring clusters](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/cluster_management/manage-clusters/restore-clusters/).
+
+If the new HM uses a different location ID, delete the old `Location` once the clusters are restored:
+
+```bash
+kubectl delete location <old-location-name> -n edb-system
+```
 
 ## 11. Finish the recovery
 

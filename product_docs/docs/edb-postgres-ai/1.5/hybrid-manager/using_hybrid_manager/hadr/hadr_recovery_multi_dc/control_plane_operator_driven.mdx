@@ -43,6 +43,8 @@ You must constantly test and update your organization's DR procedure for it to r
 
 -   Every surviving location runs HM 2026.10 or later (Innovation Release), or HM 1.5 or later (LTS).
 
+-   The new control plane is recovered at the same `portal_domain_name` as the one you lost, with that name pointing at the new Kubernetes cluster. The surviving locations know the control plane by that name, so keeping it means they reconnect, and pick up its new trust bundle from the shared bucket, on their own. With a different domain, each surviving location has to be reconfigured. The new cluster must be reachable at that name and serve a certificate valid for it.
+
 -   The new control plane runs HM 2026.11 or later, including 1.5, at the same version the old one was running. The operator compares `spec.version` with the version recorded in the old backup folder and stops the installation if they differ: a recovery restores a version, it doesn't upgrade one.
 
 -   HM operator 2.4.0 or later. Earlier operators don't restore the status of a lost location, which restoring its Postgres clusters into another location needs. They also don't take a backup of the recovered state, can restore from a backup that holds only part of the Kubernetes state, and don't refuse a recovery that's missing scenarios the old HM ran. See the [operator compatibility matrix](/hm-operator/latest/compatibility_matrix/).
@@ -51,9 +53,9 @@ You must constantly test and update your organization's DR procedure for it to r
 
 -   Access to the old bucket from the new environment: read access for a drill, and write access as well for a real disaster recovery, with `claim: true`, because the recovery writes its claim into the old backup folder. If object storage is reached through workload identity, the identity of the new environment needs access to the old bucket as well as its own.
 
--   The image pull secret on the new cluster, which gives the cluster access to the EDB registry to pull the images the installation needs. Create it as for any new installation: the recovery doesn't restore it from the backup, and the installation can't start without it. See [Preparing your environment](/edb-postgres-ai/current/hybrid-manager/install/install_guide/environment_prep/).
+-   The image pull secret and the `edb-object-storage` secret on the new cluster. The image pull secret gives the cluster access to the EDB registry to pull the images the installation needs. The operator reads the old folder through the `edb-object-storage` secret that `target.objectStoreSecretRef` names, so it must exist before you apply the recovery resource. Create both as for any new installation: the recovery doesn't restore the image pull secret from the backup, and the installation can't start without it. See [Preparing your environment](/edb-postgres-ai/current/hybrid-manager/install/install_guide/environment_prep/).
 
--   edbctl 1.11.0 or later. See [EDB Hybrid Manager CLI](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/edbctl/).
+-   edbctl 1.11.0 or later, with organization-level permission: changing the streaming of a location affects every project. See [EDB Hybrid Manager CLI](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/edbctl/).
 
 -   The `kubectl` and Velero CLIs, which the monitoring and troubleshooting steps use.
 
@@ -157,7 +159,7 @@ Set these fields before you apply the resource:
 | `spec.recoveryFrom.target.internalBackupFolder` | `OLD_BACKUP_ID` | The old folder, which the recovered HM only reads. |
 | `spec.recoveryFrom.mode` | `primary-only` or `full` | As in [Choose the mode](#choose-the-mode). |
 | `spec.recoveryFrom.target.locationID` | `OLD_LOCATION_ID` | The location the old control plane ran in. Required for `primary-only`, optional for `full`. |
-| `spec.recoveryFrom.reuse.objectStore` | `true` | Restores the object storage credentials from the backup, so the recovered HM keeps using the same bucket as the old one, which every location in a multi-DC deployment shares. The default, `false`, is for recovering into a bucket of its own, which isn't supported. |
+| `spec.recoveryFrom.reuse.objectStore` | `true` | Restores the object storage credentials from the backup, so the recovered HM keeps using the same bucket as the old one, which every location in a multi-DC deployment shares. It also brings back the per-project object storage secrets and the record of which project uses which storage, so each project stays on the same bucket. The `edb-object-storage` secret that `target.objectStoreSecretRef` names must exist before you apply the resource. The default, `false`, is for recovering into a bucket of its own, which isn't supported. |
 | `spec.recoveryFrom.claim` | `false` to rehearse, `true` for a real disaster recovery | With `true`, the recovery records in the old backup folder that this HM has taken it over, and if the old HM comes back, it fences itself. The claim can't be taken back. Leave it `false` for a drill, when the old HM is still running. |
 
 For every field in detail, see the [HM operator recovery reference](../hadr_recovery_operator).
@@ -168,7 +170,13 @@ You can't change `spec.recoveryFrom` after the installation starts, because it d
 
 ## 4. Install the new Hybrid Manager
 
-Install the new HM as in [Install Hybrid Manager on Kubernetes](/edb-postgres-ai/current/hybrid-manager/install/install_guide/install_hm/), except for the step that creates the install secrets. Where that topic applies the HM manifest in [Apply the HM resource](/edb-postgres-ai/current/hybrid-manager/install/install_guide/install_hm/#apply-the-hm-resource), apply the recovery resource you wrote instead, and let the operator install the new HM.
+Prepare the environment and install the new HM as for any new installation, with these differences:
+
+-   In [Preparing your environment](/edb-postgres-ai/current/hybrid-manager/install/install_guide/environment_prep/), skip only [Create component secrets](/edb-postgres-ai/current/hybrid-manager/install/install_guide/environment_prep/#create-component-secrets), which is where `edbctl hybrid-manager create-install-secrets` runs. Still create the image pull secret and the object storage secret: the recovery reads the old bucket through the latter.
+
+-   Install the HM operator first, as in [Install Hybrid Manager on Kubernetes](/edb-postgres-ai/current/hybrid-manager/install/install_guide/install_hm/), because the operator runs the recovery.
+
+-   Where that topic applies the HM manifest in [Apply the HM resource](/edb-postgres-ai/current/hybrid-manager/install/install_guide/install_hm/#apply-the-hm-resource), apply the recovery resource you wrote instead, and let the operator install the new HM.
 
 !!! Warning
 Don't run `edbctl hybrid-manager create-install-secrets`. The recovery restores those secrets from the backup, and any that already exist are kept instead, which leaves the platform with new credentials that don't match the restored databases.
@@ -204,10 +212,10 @@ kubectl delete restore recovery-0-restorelocations -n velero
 
 `RestoreLocations` creates `recovery-<epoch>-restorelocations`, and `RestorePGManagement` creates `recovery-<epoch>-pg-status`, `recovery-<epoch>-pg-management` and `recovery-<epoch>-pg-backups`, one after the other. The epoch is `0` unless the recovery sets `claim: true`.
 
-If the stage still can't complete after you delete its `Restore`, restore what it covers by hand, as in [Recovering a lost control plane in a multi-DC deployment manually](control_plane_manual).
+If the stage still can't complete after you delete its `Restore`, restore what it covers by hand. `RestoreLocations` covers the `Location` resources, as in [Restore the `Location` resources](control_plane_manual#4-restore-the-location-resources). `RestorePGManagement` covers the Postgres management resources, as in [Restore the control-plane resources](control_plane_manual#6-restore-the-control-plane-resources). Set `BACKUP_NAME` in those steps to the newest completed backup of the old folder, which Velero lists through the `recovery-source` backup storage location.
 !!!
 
-If the installed HM can't support `RestoreLocations` or `RestorePGManagement`, the stage is skipped rather than run, and the recovery goes on without it. The skipped stages and the reason are listed in `status.recovery.skippedStages`, and the `Completed` message names them. To restore what a skipped stage left out, follow the step that restores the control-plane resources in [Recovering a lost control plane in a multi-DC deployment manually](control_plane_manual).
+If the installed HM can't support `RestoreLocations` or `RestorePGManagement`, the stage is skipped rather than run, and the recovery goes on without it. The skipped stages and the reason are listed in `status.recovery.skippedStages`, and the `Completed` message names them. To restore what a skipped stage left out, follow the matching step of the manual procedure: [Restore the `Location` resources](control_plane_manual#4-restore-the-location-resources) for `RestoreLocations`, or [Restore the control-plane resources](control_plane_manual#6-restore-the-control-plane-resources) for `RestorePGManagement`.
 
 ## 6. Validate the recovery
 
