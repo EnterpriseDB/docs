@@ -47,4 +47,7 @@ open(os.path.join(dist, 'index.html'), 'w', encoding='utf-8').write(out)
 for f in ['backend.js', 'supabase.js', 'gate.css', 'manifest.webmanifest', 'icon.svg', '_headers', 'vercel.json']:
     p = os.path.join(here, f)
     if os.path.exists(p): shutil.copy(p, os.path.join(dist, f))
+kd=os.path.join(here,'..','kohler')
+if os.path.isdir(kd):
+    shutil.copytree(kd, os.path.join(dist,'kohler'), dirs_exist_ok=True)
 print('built', os.path.join(dist, 'index.html'), len(out), 'bytes')
