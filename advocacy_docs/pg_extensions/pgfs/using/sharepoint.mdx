@@ -29,12 +29,12 @@ When you sign in as a user and set neither option, the storage location is the u
 
 ## Signing in
 
-You can sign in in two ways:
+Choose how PGFS authenticates:
 
-| Way         | Options                                                                | Notes                                                                                                                                                                                      |
+| Method      | Options                                                                | Notes                                                                                                                                                                                      |
 |-------------|------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | As the app  | `client_id`, `client_secret`, `tenant`, plus `site_id` or `drive_id`   | Needs Microsoft Graph application permissions with admin consent. Application permissions reach every site they're granted on, so prefer `Sites.Selected` with a grant on a single site.     |
-| As a user   | `client_id`, `tenant`, plus `site_id` or `drive_id`                    | Reaches only what the user can reach. PGFS stores the token the sign-in produces. A renewed refresh token is kept in memory only.                                                          |
+| As a user   | `client_id`, `tenant`, plus `site_id` or `drive_id`                    | Reaches only what the user can reach. PGFS stores the token the sign-in produces. A renewed refresh token is kept in memory only, so after a restart PGFS uses the token saved at sign-in.                                                          |
 
 !!!note
 Put `client_secret` in `credentials` so it's hidden from users who query the extension. Options such as `client_id`, `tenant`, and `site_id` are visible to anyone who can list storage locations.
@@ -42,7 +42,7 @@ Put `client_secret` in `credentials` so it's hidden from users who query the ext
 
 ### Signing in as the app
 
-Signing in as the app needs no user and no browser, so it suits servers and background pipelines. Set it up in Microsoft 365 first:
+Signing in as the app requires no user or browser, so it suits servers and background pipelines. Before you create the storage location, set up the app in Microsoft Entra ID:
 
 1. **Register an app.** In the Azure portal, go to **Microsoft Entra ID > App registrations > New registration**. A single-tenant app is enough. Note the **Application (client) ID** and the **Directory (tenant) ID**. The tenant ID is required for app sign-in. `common` doesn't work.
 2. **Create a client secret.** Under **Certificates & secrets**, create a secret and copy its value immediately. A client secret expires after 24 months at most, so plan to rotate it: create a new secret and run `pgfs.update_storage_location()` with the new value before the old one expires.
@@ -51,9 +51,9 @@ Signing in as the app needs no user and no browser, so it suits servers and back
    - `Files.ReadWrite.All`. The app can reach every site and library in the tenant.
 
    Then select **Grant admin consent**. This needs a Global Administrator or Privileged Role Administrator, so ask your Microsoft 365 administrator early.
-4. **Grant the app access to a site** (for `Sites.Selected` only). An administrator calls Microsoft Graph with a token that has `Sites.FullControl.All`, for example from Graph Explorer:
+4. **Grant the app access to a site** (for `Sites.Selected` only). Have an administrator call Microsoft Graph with a token that has `Sites.FullControl.All`, for example from Graph Explorer:
 
-   ```
+   ```http
    POST https://graph.microsoft.com/v1.0/sites/{site-id}/permissions
 
    {"roles": ["write"],
@@ -62,25 +62,24 @@ Signing in as the app needs no user and no browser, so it suits servers and back
 
    Use `"read"` instead of `"write"` for a read-only app. AIDB pipelines only read, so `read` is enough to ingest files. Use `write` if you also write files through the volume.
 5. **Find the IDs.** Get the site ID with `GET https://graph.microsoft.com/v1.0/sites/{hostname}:/sites/{site-name}`. It looks like `contoso.sharepoint.com,<guid>,<guid>`. To use a library other than the site's default, list them with `GET /sites/{site-id}/drives` and use the library's `id` (`b!...`) as `drive_id`.
+6. **Create the storage location.** Use the app's credentials:
 
-Then create the storage location with the app's credentials:
-
-```sql
-SELECT pgfs.create_storage_location(
-    'team_docs',
-    'sharepoint://Reports/2025',
-    options     => '{"tenant": "<tenant id>", "client_id": "<app id>", "site_id": "<site id>"}',
-    credentials => '{"client_secret": "<secret>"}'
-);
-```
+   ```sql
+   SELECT pgfs.create_storage_location(
+       'team_docs',
+       'sharepoint://Reports/2025',
+       options     => '{"tenant": "<tenant id>", "client_id": "<app id>", "site_id": "<site id>"}',
+       credentials => '{"client_secret": "<secret>"}'
+   );
+   ```
 
 ### Signing in as a user
 
-To act as a user, PGFS uses the OAuth device code flow, which needs no browser on the database server.
+To sign in as a user, use the OAuth device code flow, which requires no browser on the database server.
 
 1. Register an app in Microsoft Entra ID and turn on **Allow public client flows**.
 2. Give the app the delegated Microsoft Graph permissions `Files.ReadWrite.All`, `Sites.ReadWrite.All`, and `offline_access`.
-3. Create the storage location with the app's `client_id` and `tenant`. Leave out `client_secret` (a public client must not send one) and leave `credentials` empty:
+3. Create the storage location with the app's `client_id` and `tenant`. Omit `client_secret` (a public client must not send one) and pass an empty `credentials` object:
 
    ```sql
    SELECT pgfs.create_storage_location(
@@ -112,12 +111,16 @@ To act as a user, PGFS uses the OAuth device code flow, which needs no browser o
     authorized
    ```
 
-Once the poll returns `authorized`, PGFS stores the token in the storage location's user mapping, and the storage location works. The token is masked by `pgfs.list_storage_locations()`.
+Once the poll returns `authorized`, PGFS stores the token in the user mapping of the storage location's owner, or in the `PUBLIC` mapping if the owner has no mapping of their own. The storage location then works. The token is masked by `pgfs.list_storage_locations()`.
+
+!!!warning
+If the token is stored in the `PUBLIC` mapping, every user who can use the storage location and has no mapping of their own reads files as the person who signed in. To keep the token private to the owner, create a user mapping for the owner before you sign in.
+!!!
 
 - Only the owner of the storage location, a member of the owning role that inherits its privileges, or a superuser can sign in for it.
 - The storage location needs a user mapping, which is why the example passes `credentials => '{}'`.
 - If the code expires or is declined, start again with `pgfs.oauth_device_start()`.
-- The refresh token lasts 90 days. After that, sign in again.
+- The refresh token lasts 90 days. PGFS doesn't write a renewed refresh token back to the storage location. After a restart, PGFS uses the token saved when you signed in, so sign in again after 90 days, or sooner if Microsoft has revoked the older token.
 
 See [`pgfs.oauth_device_start`](../reference#pgfsoauth_device_start) and [`pgfs.oauth_device_poll`](../reference#pgfsoauth_device_poll) for the full result columns and values.
 
@@ -132,7 +135,7 @@ See [`pgfs.oauth_device_start`](../reference#pgfsoauth_device_start) and [`pgfs.
 
 ## Behavior and limits
 
-- Files over 4 MiB are uploaded in pieces. An interrupted upload carries on from where the server stopped.
+- Files over 4 MiB are uploaded in pieces. An interrupted upload resumes from where the server stopped.
 - Copy and rename aren't supported.
 - SharePoint doesn't allow `"`, `*`, `:`, `<`, `>`, `?`, `\`, or `|` in names, and refuses control characters and a trailing dot or space. PGFS refuses these names with an error.
 - Names are case-insensitive.
@@ -151,19 +154,6 @@ If you restrict outbound traffic with the [egress allowlist](../configuring#netw
 
 Microsoft Graph answers file reads with a redirect to a short-lived download URL on another host, and large uploads go to an upload URL on another host. PGFS checks those hosts against the allowlist too, so your allowlist must include the hosts Microsoft returns for your tenant. PGFS never sends the access token to those hosts.
 
-## Example: Office files for AIDB
+## Using SharePoint files with AIDB
 
-Create a storage location for a library, and expose it to AIDB as a volume so a pipeline can parse the Word, PowerPoint, and Excel files in it:
-
-```sql
-SELECT pgfs.create_storage_location(
-    'policies',
-    'sharepoint://Policies',
-    options     => '{"tenant": "<tenant id>", "client_id": "<app id>", "site_id": "<site id>"}',
-    credentials => '{"client_secret": "<secret>"}'
-);
-
-SELECT aidb.create_volume('policy_files', 'policies', '/', 'Pdf');
-```
-
-See [Reading Office documents from SharePoint](/aidb/latest/external-data-sources#reading-office-documents-from-sharepoint).
+To parse the Word, PowerPoint, and Excel files in a library with an AIDB pipeline, see [Reading Office documents from SharePoint](/aidb/latest/external-data-sources#reading-office-documents-from-sharepoint).
