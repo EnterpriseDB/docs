@@ -19,15 +19,16 @@ Operator-driven recovery restores the HM control plane when you install a new HM
 | Read-only access to the old Velero backups | Yes |
 | `Location` resources | Yes, with streaming disabled on the locations that [`mode`](#mode) selects |
 | Postgres management resources: what HM records about your Postgres clusters and their backups | Yes, after the `Location` resources, from the same backup |
-| A first backup of the recovered state | Yes, into the new backup folder, as the last stage of the recovery |
 | Your Postgres clusters | No. Restore each one from its backups in the HM console |
 | Custom managed storage locations | No. Restore them with Velero, as in [Restore resources](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery/manual/#restore-resources), before you restore the Postgres clusters that back up to them |
 | Identity provider (IdP) settings | No. Configure your IdP on the recovered HM again |
 
+As its last stage, the recovery also takes a first backup of the recovered state into the new backup folder.
+
 The internal databases are what make operator-driven recovery different from restoring the control plane manually with Velero: they bootstrap from the old backups and come up holding the old data, instead of being initialized empty and restored into afterwards.
 
 !!! Note
-A `Location` whose site is gone is restored with `spec.stream.remoteResources.disabled: true`, so the recovered control plane doesn't stream cluster resources, backups or apps to a location that will never answer. [`mode`](#mode) decides which locations that applies to. Re-enable streaming deliberately, as the recovery procedures describe.
+A `Location` whose site is gone is restored with `spec.stream.remoteResources.disabled: true`, so the recovered control plane doesn't stream cluster resources, backups or apps to a location that will never answer. [`mode`](#mode) decides which locations that applies to, so set it to match what you lost. Re-enable streaming deliberately, as the recovery procedures describe.
 
 A restored `Location` also keeps the status the backup recorded for it. A location that's gone never reports again, and restoring its Postgres clusters into another location needs that status.
 !!!
@@ -79,7 +80,13 @@ The mode decides which restored `Location` resources come back with streaming di
 | `full` | Every restored location |
 | `primary-only` | Only `target.locationID` |
 
-`primary-only` leaves the surviving locations streaming, which is what lets the recovered control plane take back the Postgres clusters still running there. With `full`, re-enable streaming manually on the locations that survived, as in [Fix streaming on the restored locations](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery_multi_dc/control_plane_operator_driven/#7-fix-streaming-on-the-restored-locations). A wrong mode is recoverable but not silent: `primary-only` where other locations were lost too leaves the recovered control plane streaming to locations that are gone, until you disable it on them in the same step.
+`primary-only` leaves the surviving locations streaming, which is what lets the recovered control plane take back the Postgres clusters still running there.
+
+!!! Warning
+With `full`, a surviving location also comes back with streaming disabled, and the HM console doesn't let you edit a cluster, or add a replica to it, while any part of the cluster is in such a location. If you set `full` but some locations weren't lost, re-enable streaming on them before you remove lost Postgres clusters, replicas or groups, as in [Fix streaming on the restored locations](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery_multi_dc/control_plane_operator_driven/#7-fix-streaming-on-the-restored-locations).
+!!!
+
+A wrong mode is recoverable but not silent: `primary-only` where other locations were lost too leaves the recovered control plane streaming to locations that are gone, until you disable it on them in the same step.
 
 ### `target`
 
@@ -114,7 +121,7 @@ Defaults to `true`, which makes a failed preflight check stop the installation r
 
 ### `preflight.allowMissingScenarios`
 
-Defaults to `false`, which makes the preflight refuse a recovery when the new HM doesn't run every scenario the old one ran. The data of a missing scenario is recovered anyway, because every scenario keeps its data in the internal databases, but its features are missing until you add the scenario.
+Defaults to `false`, which makes the preflight refuse a recovery when the new HM doesn't run every scenario the old one ran. The data of a missing scenario is recovered anyway, but its features are missing until you add the scenario.
 
 The usual fix is to add the missing scenarios to `spec.scenarios`, with their install secrets: until the preflight passes, you can still change them, and the failed preflight runs again with the new list a minute later. Set `allowMissingScenarios` to `true` only to recover without them. Like the rest of `spec.recoveryFrom`, set it before you apply the resource.
 
@@ -177,11 +184,10 @@ If a check fails, `status.recovery.message` names it. If the old bucket can't be
 
 ## Restore resources manually
 
-The Velero stages don't retry on their own, and a stage can also be skipped. If a stage can't complete, restore the resources it covers with Velero yourself. `RestoreLocations` covers the `Location` resources, and `RestorePGManagement` covers the Postgres management resources. Set `BACKUP_NAME` to the newest completed backup of the old folder, which Velero lists through the `recovery-source` backup storage location:
+The Velero stages don't retry on their own, and a stage can also be skipped. If a stage can't complete, restore the resources it covers with Velero yourself. `RestoreLocations` covers the `Location` resources, and `RestorePGManagement` covers the Postgres management resources. Set `BACKUP_NAME` to the backup the recovery restored, so that every resource comes from the same point in time:
 
 ```bash
-velero get backups --selector velero.io/storage-location=recovery-source
-export BACKUP_NAME=<selected-name>
+export BACKUP_NAME=$(kubectl get hcp <name> -o jsonpath='{.status.recovery.sourceBackup}')
 ```
 
 These manifests restore the resources from the `edb-system` namespace, where HM 2026.11 and later store them.
@@ -201,13 +207,20 @@ spec:
   includedNamespaces: [ "edb-system" ]
   includedResources:
     - locations.beacon.enterprisedb.com
+  restoreStatus:
+    includedResources:
+      - locations.beacon.enterprisedb.com
 EOF
 ```
+
+The `restoreStatus` section keeps a lost location's capabilities, so its clusters can be restored into another location.
+
+A `Location` restored this way comes back with streaming enabled, and HM would try to manage the lost location's clusters again. Before you restore the Postgres management resources, disable streaming on the lost locations, as in [Fix streaming on the restored locations](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery_multi_dc/control_plane_operator_driven/#7-fix-streaming-on-the-restored-locations).
 
 ### Restore the Postgres management resources
 
 !!! Warning
-Before restoring, confirm that the `velero` ConfigMap doesn't exist in the `velero` namespace, or that `drMode` is set to `false` in it. Otherwise the restore can bring down a running database in a surviving location.
+Before restoring, confirm that the `velero` ConfigMap doesn't exist in the `velero` namespace, or that `drMode` is set to `false` in it. Otherwise the restore can bring down a running database in a surviving location. If you ran a manual recovery on this cluster before, delete the ConfigMap or set `drMode` to `false`.
 !!!
 
 Restore the three groups of resources in this order, and monitor each restore before you start the next. `BackupWrapper` resources restored before the `ClusterWrapper` resources they belong to are deleted again by the control plane.

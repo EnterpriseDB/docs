@@ -4,7 +4,7 @@ navTitle: Configuring backups
 description: Learn about backup requirements and understand what RTO and RPO times to expect when restoring your HM instance and Postgres clusters.
 ---
 
-A successful disaster recovery (DR) outcome is directly tied to a robust backup strategy. While HM provides a default backup configuration, you should evaluate and implement supplemental schedules to ensure the environment aligns with your specific recovery time objective (RTO) and recovery point objective (RPO) requirements. HM backups are handled with [Velero](https://velero.io/).
+A successful disaster recovery (DR) outcome is directly tied to a robust backup strategy. While HM provides a default backup configuration, you should evaluate and implement supplemental schedules to ensure the environment aligns with your specific recovery time objective (RTO) and recovery point objective (RPO) requirements. Control plane state backups are handled with [Velero](https://velero.io/).
 
 !!! Note
 This page applies to both single-installation and multi-DC deployments. The recovery procedure differs: see [single-installation recovery](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery/) and [multi-DC recovery](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery_multi_dc/).
@@ -16,7 +16,7 @@ The ability to do any restore, and the associated RTO and RPO depend on the freq
 
 -   The **RTO** will be determined by the time it takes to deploy a new HM instance and restore the HM control plane and data plane (Postgres database clusters) from the available backups. The RTO will be affected by the size of the Postgres clusters, the number of Postgres clusters, and the size of the HM control plane data.
 
--   The **RPO** will be determined by the frequency of the backups and the backup lifecycle policies. Critical data, such as the definition of the Postgres clusters, is stored as Kubernetes objects and included in the Velero backup. By default, this backup runs daily at 23:00, as defined by the default `velero-backup-kube-state` schedule. If your RPO requires more frequent backups, either [change the default schedule](#changing-the-default-backup-schedule) or complement it with an [additional custom backup schedule](#adding-a-custom-backup-schedule).
+-   The **RPO** will be determined by the frequency of the backups and the backup lifecycle policies. Critical data, such as the definition of the Postgres clusters, is stored as Kubernetes objects and included in the Velero backups. By default, HM takes two: every hour at half past, kept for 48 hours (`velero-backup-kube-state-hourly`), and every day at 23:00, kept for 7 days (`velero-backup-kube-state`). If your RPO requires more frequent backups, either [change the default schedule](#changing-the-default-backup-schedule) or complement it with an [additional custom backup schedule](#adding-a-custom-backup-schedule).
 
 !!!note
 
@@ -29,8 +29,6 @@ During installation, you configure an [S3-compatible storage](/edb-postgres-ai/c
 
 -   Internal backups (HM control plane data)
 -   Postgres backups (Postgres database backups or data plane data)
-
-There is a default storage location in your bucket for these backups. However, HM supports storing backup data into a custom storage location (**Managed Storage Locations** ) in the same bucket. If you use custom storage locations, ensure these directories are included in your cross-region replication strategy to remain available during a regional outage.
 
 All of this data needs to be available after a disaster. Depending on the criticality of the data and the level of disaster that you want to be able to recover from, you’ll need to replicate this data outside of the CSP region or physical data center where the HM instance resides.
 
@@ -63,7 +61,7 @@ The `velero-backup-kube-state` schedule is rendered by the `upm-velero-config` c
 
 Starting in HM 2026.9, the Velero configuration (the backup storage location, the volume snapshot location, and the backup schedule) moves out of the Velero installation into the `upm-velero-config` component.
 
-To change a schedule, set `schedule` or `hourly_schedule` under `spec.componentsParameters.upm-velero-config` in your `HybridControlPlane` custom resource. For example, to run `velero-backup-kube-state` every six hours:
+To change a schedule, set `schedule` or `hourly_schedule` under `spec.componentsParameters.upm-velero-config` in your `HybridControlPlane` custom resource. For example, to run `velero-backup-kube-state` every six hours and `velero-backup-kube-state-hourly` every hour at quarter past:
 
 ```yaml
 apiVersion: edbpgai.edb.com/v1alpha1
@@ -74,6 +72,7 @@ spec:
   componentsParameters:
     upm-velero-config:
       schedule: "0 */6 * * *"
+      hourly_schedule: "15 * * * *"
     # ... your other componentsParameters
 ```
 
@@ -83,19 +82,20 @@ Apply the updated custom resource:
 kubectl apply -f hybridmanager.yaml
 ```
 
-Confirm the new value has been applied:
+Confirm the new values have been applied:
 
 ```shell
 velero get schedules velero-backup-kube-state -o yaml | yq .spec.schedule
+velero get schedules velero-backup-kube-state-hourly -o yaml | yq .spec.schedule
 ```
 
 !!!warning Upgrading to 2026.9 with a customized schedule
-In HM versions before 2026.9, if you set `schedule` under `spec.componentsParameters.upm-velero`, move that value to `upm-velero-config` as part of the upgrade. Starting in HM 2026.9, Velero no longer reads a value left under `upm-velero`, and the schedule reverts to the default of `0 23 * * *`.
+In HM 1.4.2 and earlier, and in innovation releases before 2026.9, if you set `schedule` under `spec.componentsParameters.upm-velero`, move that value to `upm-velero-config` as part of the upgrade. Starting in HM 2026.9, Velero no longer reads a value left under `upm-velero`, and the schedule reverts to the default of `0 23 * * *`.
 !!!
 
 ### Adding a custom backup schedule
 
-The following command creates a supplemental backup schedule that runs every 6 hours in addition to the default system backups. This ensures more frequent snapshots of your metadata without interfering with the built-in `velero-backup-kube-state` schedule. Note that `--snapshot-volumes=false` is used because the actual Postgres data is already protected by the continuous backup stream in your object storage.
+The following command creates a supplemental backup schedule that runs every 6 hours in addition to the default system backups. This ensures more frequent snapshots of your metadata without interfering with the built-in `velero-backup-kube-state` and `velero-backup-kube-state-hourly` schedules. Note that `--snapshot-volumes=false` is used because the actual Postgres data is already protected by the continuous backup stream in your object storage.
 
 ```shell
 velero create schedule <backup-name> --schedule="0 */6 * * *" --include-namespaces='*' --include-resources='*' --snapshot-volumes=false --ttl=168h --skip-immediately=false
