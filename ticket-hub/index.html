@@ -2495,7 +2495,75 @@ function rateCardForm(){
    <div class="sub" style="font-size:12px">Paid and locked invoices never change. Each ticket is charged by its emirate: a service job, a spare-part collection, or both, plus waiting time per started 30 minutes. Set the charge type and waiting time on the ticket's invoice step.</div>
    <button class="btn primary" type="submit">Save rate card</button></div></form>`;
 }
+/* customer account statement: one line per ticket, like the office's own statement sheet */
 async function statementPdf(m,asBlob){
+  const x=statements[m]; if(!x||!canPdf()) return;
+  const {jsPDF}=window.jspdf; const doc=new jsPDF({unit:'pt',format:'a4',orientation:'landscape'}); const W=841.89,H=595.28,M=34,CW=W-2*M;
+  const c=CO(), s=FS(), BLUE=[31,73,125], INK=[20,24,32], GRID=[150,150,150], LIGHT=[240,244,250];
+  const MONS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const dL=d=>{ if(!d) return '—'; const [y,mo,dd]=d.slice(0,10).split('-'); return dd+'-'+MONS[+mo-1]+'-'+y; };
+  const a2=n=>Math.abs(r2(n))<0.005?'-':(n<0?'-':'')+Math.abs(r2(n)).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+  const T=(t,xx,yy,o={})=>{ doc.setFont('helvetica',o.b?'bold':'normal'); doc.setFontSize(o.s||7.4); doc.setTextColor(...(o.c||INK)); doc.text(String(t??''),xx,yy,o.a?{align:o.a}:undefined); };
+  const fit=(t,w,sz)=>{ doc.setFontSize(sz); let u=String(t??''); while(u.length>1&&doc.getTextWidth(u)>w) u=u.slice(0,-2)+'…'; return u; };
+  // ---- rows: every ticket on each invoice in the period, then credit notes and payments ----
+  const rows=[]; const invNos=[];
+  if(Math.abs(+x.opening||0)>0.005) rows.push({date:x.start,type:'B/F',z:'',ticket:'',cust:'Balance brought forward',loc:'',net:0,vat:0,debit:+x.opening>0?+x.opening:0,credit:+x.opening<0?-x.opening:0});
+  (x.lines||[]).forEach(l=>{
+    const inv=Object.values(invoices).find(i=>invKey(i.invoiceNo)===invKey(l.ref));
+    if(l.type==='Invoice'&&inv){ invNos.push(inv.invoiceNo);
+      let tl=(inv.lines||[]).filter(r=>r.ticket&&visits[r.ticket]).map(r=>({v:visits[r.ticket],net:+r.net||0}));
+      if(!tl.length) tl=ticketsForInv(inv).map(v=>({v,net:ticketCharge(v).net}));
+      if(!tl.length||Math.abs(tl.reduce((a,r)=>a+r.net,0)-(+inv.net||0))>0.01&&!(inv.lines||[]).length){ rows.push({date:inv.date,type:'Invoice',z:inv.invoiceNo,ticket:'—',cust:inv.notes||inv.customer||'',loc:'',net:+inv.net||0,vat:+inv.vat||0,debit:invGross(inv),credit:0}); return; }
+      tl.sort((a,b)=>ticketDate(a.v).localeCompare(ticketDate(b.v))||a.v.id.localeCompare(b.v.id));
+      let vatLeft=r2(+inv.vat||0);
+      tl.forEach((r,k)=>{ const vat=k===tl.length-1?vatLeft:r2(r.net*VAT_RATE); vatLeft=r2(vatLeft-vat); rows.push({date:ticketDate(r.v)||inv.date,type:'Invoice',z:inv.invoiceNo,ticket:tref(r.v),cust:(r.v.site||'').trim()||'—',loc:r.v.region||'',net:r.net,vat,debit:r2(r.net+vat),credit:0}); });
+    } else if(l.type==='Credit note'){ rows.push({date:l.date,type:'Credit',z:l.ref,ticket:'—',cust:l.desc||'Credit note',loc:'',net:0,vat:0,debit:0,credit:+l.credit||0}); }
+    else if(l.type==='Payment'){ rows.push({date:l.date,type:'Payment',z:l.ref,ticket:'—',cust:'Payment received',loc:'',net:0,vat:0,debit:0,credit:+l.credit||0}); }
+    else if(l.type==='Invoice'){ rows.push({date:l.date,type:'Invoice',z:l.ref,ticket:'—',cust:l.desc||'',loc:'',net:0,vat:0,debit:+l.debit||0,credit:0}); }
+  });
+  let bal=0; rows.forEach(r=>{ bal=r2(bal+r.debit-r.credit); r.bal=bal; });
+  const sum=k=>r2(rows.reduce((a,r)=>a+(+r[k]||0),0));
+  const totDebit=r2(rows.filter(r=>r.type!=='B/F').reduce((a,r)=>a+(+r.debit||0),0)), outstanding=r2(bal), invList=[...new Set(invNos)];
+  const lastInv=invList.length?Object.values(invoices).find(i=>invKey(i.invoiceNo)===invKey(invList[invList.length-1])):null;
+  const due=lastInv&&lastInv.dueDate?lastInv.dueDate:addDays(x.end,+s.terms||0);
+  // ---- header block ----
+  let y=M;
+  const box=(x0,y0,w,h,fill)=>{ if(fill){ doc.setFillColor(...fill); doc.rect(x0,y0,w,h,'F'); } doc.setDrawColor(...GRID); doc.setLineWidth(.6); doc.rect(x0,y0,w,h); };
+  const LW=118; box(M,y,LW,58);
+  if(c.logo&&/^data:image\/(png|jpe?g);base64,/.test(c.logo)){ try{ const pr=doc.getImageProperties(c.logo); let w=LW-14, h=w*pr.height/pr.width; if(h>48){ h=48; w=h*pr.width/pr.height; } doc.addImage(c.logo,/png/.test(c.logo)?'PNG':'JPEG',M+(LW-w)/2,y+(58-h)/2,w,h); }catch(e){} }
+  else { const word=String(c.logoText||(c.legalName||c.tradeName||'').split(' ')[0]||'').toUpperCase(); doc.setDrawColor(30,36,48); doc.setLineWidth(.9); [0,4.5,9].forEach(dx=>doc.line(M+10+dx,y+37,M+20+dx,y+23)); doc.line(M+12,y+24,M+29,y+36); doc.setFont('helvetica','bold'); doc.setFontSize(17); doc.setTextColor(30,36,48); doc.text(fit(word,LW-46,17),M+36,y+36,{charSpace:1}); }
+  box(M+LW,y,CW-LW,30); T(String(c.legalName||'').toUpperCase(),M+LW+(CW-LW)/2,y+19,{b:true,s:12.5,a:'center'});
+  box(M+LW,y+30,CW-LW,28); T('CUSTOMER ACCOUNT STATEMENT',M+LW+(CW-LW)/2,y+47,{b:true,s:9.5,a:'center'});
+  y+=58;
+  const g=[['CUSTOMER NAME',x.customer||s.customer,'CUSTOMER ID',s.custId||'—'],['STATEMENT FROM',dL(x.start),'STATEMENT TO',dL(x.end)],['PREPARED DATE',dL(todayDxb()),'CREDIT DAYS',String(+s.terms||0)],['INVOICE NO.',invList.join(', ')||'—','CURRENCY','AED']];
+  const c1=M,c2=M+140,c3=M+CW*0.645,c4=M+CW*0.79, rh=13;
+  g.forEach(r=>{ box(c1,y,c2-c1,rh); box(c2,y,c3-c2,rh); box(c3,y,c4-c3,rh); box(c4,y,M+CW-c4,rh); T(r[0],(c1+c2)/2,y+9.3,{b:true,a:'center'}); T(fit(r[1],c3-c2-8,7.4),(c2+c3)/2,y+9.3,{b:/INVOICE/.test(r[0]),a:'center'}); T(r[2],(c3+c4)/2,y+9.3,{b:true,a:'center'}); T(r[3],(c4+M+CW)/2,y+9.3,{a:'center'}); y+=rh; });
+  box(c1,y,c2-c1,rh); box(c2,y,M+CW-c2,rh); T('PREPARED BY',(c1+c2)/2,y+9.3,{b:true,a:'center'}); T('ACCOUNTS DEPT / '+String(c.legalName||'').toUpperCase(),(c2+M+CW)/2,y+9.3,{a:'center'}); y+=rh;
+  box(M,y,CW,22); doc.setFont('helvetica','italic'); doc.setFontSize(7); doc.setTextColor(...INK); doc.text('Note: Statement period is '+dL(x.start)+' to '+dL(x.end)+'.'+(invList.length?' Invoice reference: '+invList.join(', ')+'.':''),M+CW/2,y+13,{align:'center'}); y+=22;
+  doc.setFillColor(...BLUE); doc.rect(M,y,CW,14,'F'); T('TOTAL DEBIT / INVOICE:  AED '+a2(totDebit),M+CW*0.25,y+10,{b:true,s:8.5,c:[255,255,255],a:'center'}); T('CUSTOMER OUTSTANDING:  AED '+(Math.abs(outstanding)<0.005?'0.00':a2(outstanding)),M+CW*0.75,y+10,{b:true,s:8.5,c:[255,255,255],a:'center'}); y+=14;
+  box(M,y,CW,10); y+=14;
+  // ---- table ----
+  const cols=[['SL\nNO',22,'c'],['DATE',54,'c'],['TYPE',40,'c'],['Z-NVOICE\nNO',52,'c'],['TICKET NO',118,'c'],['CUSTOMER - NAME',166,'c'],['LOCATION',52,'c'],['NET\nAMOUNT',52,'r'],['VAT',42,'r'],['DEBIT',54,'r'],['CREDIT',50,'r'],['RUNNING\nBALANCE',0,'r']];
+  const used=cols.reduce((a,cc)=>a+cc[1],0); cols[cols.length-1][1]=CW-used;
+  const xs=[]; let cx=M; cols.forEach(cc=>{ xs.push(cx); cx+=cc[1]; });
+  const thead=()=>{ doc.setFillColor(...BLUE); doc.rect(M,y,CW,28,'F'); cols.forEach((cc,i)=>{ const lines=cc[0].split('\n'); lines.forEach((t,k)=>T(t,xs[i]+cc[1]/2,y+(lines.length>1?12+k*9:17),{b:true,s:7.2,c:[255,255,255],a:'center'})); doc.setDrawColor(255,255,255); if(i) doc.line(xs[i],y,xs[i],y+28); }); y+=28; };
+  const rowH=12.4; thead();
+  const cell=(i,t,o={})=>{ const cc=cols[i]; const tx=fit(t,cc[1]-6,o.s||7.2); if(cc[2]==='r') T(tx,xs[i]+cc[1]-4,y+8.8,Object.assign({a:'right'},o)); else T(tx,xs[i]+cc[1]/2,y+8.8,Object.assign({a:'center'},o)); };
+  rows.forEach((r,i)=>{ if(y>H-60){ doc.addPage(); y=M; thead(); }
+    if(i%2) { doc.setFillColor(...LIGHT); doc.rect(M,y,CW,rowH,'F'); }
+    doc.setDrawColor(210,214,222); doc.setLineWidth(.4); doc.line(M,y+rowH,M+CW,y+rowH); cols.forEach((cc,k)=>{ doc.line(xs[k],y,xs[k],y+rowH); }); doc.line(M+CW,y,M+CW,y+rowH);
+    cell(0,String(i+1)); cell(1,dL(r.date)); cell(2,r.type); cell(3,r.z); cell(4,r.ticket); cell(5,r.cust); cell(6,r.loc); cell(7,r.net?a2(r.net):'-'); cell(8,r.vat?a2(r.vat):'-'); cell(9,r.debit?a2(r.debit):'-'); cell(10,r.credit?a2(r.credit):'-'); cell(11,Math.abs(r.bal)<0.005?'0.00':a2(r.bal));
+    y+=rowH; });
+  if(!rows.length){ T('No invoices or payments in this period.',M+CW/2,y+12,{a:'center'}); y+=18; }
+  doc.setDrawColor(...INK); doc.setLineWidth(.9); doc.line(M,y,M+CW,y); y+=1;
+  T('TOTAL',xs[4]+cols[4][1]/2-40,y+10,{b:true,s:7.6,a:'center'}); [[7,sum('net')],[8,sum('vat')],[9,totDebit],[10,sum('credit')],[11,outstanding]].forEach(([i,v])=>T(Math.abs(v)<0.005?'0.00':a2(v),xs[i]+cols[i][1]-4,y+10,{b:true,s:7.6,a:'right'})); y+=14;
+  box(M,y,CW,12); doc.setFont('helvetica','italic'); doc.setFontSize(6.8); doc.setTextColor(...INK); doc.text('Payment due within '+(+s.terms||0)+' days – due date '+dL(due)+'.'+(c.bankName&&c.iban?'   Pay to: '+(c.accountName||c.legalName)+' · '+c.bankName+' · IBAN '+c.iban:''),M+CW/2,y+8.5,{align:'center'});
+  const pages=doc.getNumberOfPages(); for(let i=1;i<=pages;i++){ doc.setPage(i); T('Page '+i+' of '+pages,W-M,H-16,{s:6.5,c:[120,128,140],a:'right'}); T(String(c.legalName||'')+(c.trn?' · TRN '+c.trn:''),M,H-16,{s:6.5,c:[120,128,140]}); }
+  const name='Statement-'+String(x.customer||'customer').replace(/[^A-Za-z0-9]+/g,'-')+'-'+x.start+'-to-'+x.end+'.pdf';
+  if(asBlob) return doc.output('blob');
+  try{ await downloadsApi.save({filename:name,data:doc.output('blob')}); toast('Statement saved'); logAction('Downloaded statement',{detail:stLabel(m)}); }catch(err){ if(!(err&&err.code==='declined')) toast('Could not save the statement.'); }
+}
+async function statementPdfClassic(m,asBlob){
   const x=statements[m]; if(!x||!canPdf()) return;
   const {jsPDF}=window.jspdf; const doc=new jsPDF({unit:'pt',format:'a4'}); const W=595.28,H=841.89,M=42; let y; const ink=[13,27,62], muted=[103,114,140];
   const fd=d=>d?d.split('-').reverse().join('/'):'—', amt=n=>(n<0?'-':'')+Math.abs(r2(n)).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
