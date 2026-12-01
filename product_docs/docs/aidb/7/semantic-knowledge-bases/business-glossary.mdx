@@ -1,7 +1,7 @@
 ---
 title: Business glossary
 navTitle: Business glossary
-description: Import a business glossary or ontology into a semantic KB with aidb.semantic_kb_import_concepts(), so that aidb.semantic_kb_search() finds tables and columns by business terms.
+description: Import a business glossary or ontology into a semantic KB, from a JSON document with aidb.semantic_kb_import_concepts() or from OpenMetadata, so that aidb.semantic_kb_search() finds tables and columns by business terms.
 deepToC: true
 ---
 
@@ -10,7 +10,7 @@ A semantic KB finds tables and columns by their names and comments, but people o
 You write the glossary, or ontology, as one JSON document and import it with `aidb.semantic_kb_import_concepts()`. The semantic KB keeps a copy of the glossary, and `aidb.semantic_kb_search()` uses it as one of its sources, so your search calls don't change.
 
 !!!note
-In AIDB 7.10.0, you build the glossary document yourself in the format that [Writing the glossary document](#writing-the-glossary-document) describes. Alternatively, write a script that converts an export from your data catalog, and then [import the result](#importing-a-glossary). AIDB doesn't provide a converter and doesn't fetch a glossary from a catalog.
+In AIDB 7.11.0 and later, you can [import glossaries from OpenMetadata](#importing-from-openmetadata) without writing a document. For any other data catalog, you build the glossary document yourself in the format that [Writing the glossary document](#writing-the-glossary-document) describes. Alternatively, write a script that converts an export from your data catalog, and then [import the result](#importing-a-glossary). AIDB doesn't provide a converter for other catalogs.
 !!!
 
 ## Glossary workflow
@@ -25,19 +25,21 @@ A glossary goes from a JSON document to search results in four steps:
 
 4. When the glossary changes, you [import the whole document again](#updating-the-glossary).
 
+If you use OpenMetadata, steps 1 and 2 become [attach, fetch, and import](#importing-from-openmetadata), and AIDB builds the document for you.
+
 ## Prerequisites
 
 Confirm the following before you import a glossary. The glossary needs no setup of its own, because `aidb.create_semantic_kb()` creates the term store and `aidb.semantic_kb_search()` uses the glossary by default. You need:
 
-- AIDB 7.10.0 or later, where a semantic KB that existed before the upgrade gets its term store when you upgrade.
+- AIDB 7.10.0 or later, where a semantic KB that existed before the upgrade gets its term store when you upgrade. To import from OpenMetadata, you need AIDB 7.11.0 or later.
 
 - A semantic KB, which you create as described in [Getting started](./#getting-started).
 
 - An embedding model that you registered, such as `bert` in the example (see [Integrating models](../integrating-models)), and `USAGE` on the credential of that model. The import embeds the terms with the model of the semantic KB.
 
-- Membership in the `aidb_users` role.
+- Membership in the `aidb_users` role, and in the owner role of the semantic KB. If you don't know the owner role, ask your administrator.
 
-- A glossary document in the format that [Writing the glossary document](#writing-the-glossary-document) describes.
+- A glossary document in the format that [Writing the glossary document](#writing-the-glossary-document) describes, or an OpenMetadata server and the [setup that Connecting to OpenMetadata describes](#connecting-to-openmetadata).
 
 ## Writing the glossary document
 
@@ -187,7 +189,7 @@ A glossary document must follow these rules:
 
 Follow this example to import a glossary into a semantic KB over a solar farm, where the schemas `telemetry` and `maintenance` hold the tables `panel_readings`, `inspections`, `cleaning_log`, and `work_orders`. The example creates a semantic KB over the two schemas and imports a glossary. [Searching with the glossary](#searching-with-the-glossary) then searches it.
 
-The outputs on this page come from a run on AIDB 7.10.0 with PostgreSQL 18 and the `bert` model (all-MiniLM-L6-v2). Ranks and scores change with other data or another model.
+The outputs on this page come from a run on AIDB 7.10.0 with PostgreSQL 18 and the `bert` model (all-MiniLM-L6-v2). Ranks and scores change with other data or another model. The fetch outputs in [Importing from OpenMetadata](#importing-from-openmetadata) come from a run on AIDB 7.11.0 with OpenMetadata 2.0.5.
 
 ### Creating the sample tables
 
@@ -282,6 +284,197 @@ ERROR:  Invalid parameters: invalid vocabulary document: bindings[0].concept: un
 ```
 
 The error message says `vocabulary document` for what this page calls the glossary document.
+
+## Importing from OpenMetadata
+
+If your data catalog is OpenMetadata, AIDB can read your glossaries directly, so you don't write a glossary document. You do three things: attach the semantic KB to an OpenMetadata server, fetch the glossaries, and import them.
+
+| Function                                 | What it does                                                                                                                                         |
+|------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `aidb.semantic_kb_attach_openmetadata()` | Records which server and glossaries the semantic KB takes its terms from.                                                                            |
+| `aidb.semantic_kb_fetch_openmetadata()`  | Reads the glossaries, their terms, and the tables that have those terms as tags. It keeps the answers unchanged and only reads from OpenMetadata.    |
+| `aidb.semantic_kb_import_openmetadata()` | Converts the last complete fetch to a glossary document and imports it. It makes no call to OpenMetadata.                                            |
+| `aidb.semantic_kb_detach_openmetadata()` | Removes the source and the fetched data. It keeps the glossary in the semantic KB.                                                                   |
+
+For the arguments and results of each function, see the [reference](../reference/semantic-knowledge-bases#managing-a-business-glossary).
+
+!!!note
+AIDB 7.11.0 is tested with OpenMetadata 2.0.5. AIDB reads the OpenMetadata MCP tools `search_metadata` and `get_entity_details`.
+!!!
+
+An import from OpenMetadata replaces the whole glossary of the semantic KB, as every import does. That includes a glossary that you imported earlier from a document.
+
+### Connecting to OpenMetadata
+
+An administrator does this once for each database.
+
+1. Create a bot in OpenMetadata, and put its token in an environment variable of the database server. The value is a JSON object with the `Authorization` header. Don't set an `Accept` header, because AIDB sets it.
+
+   ```json
+   {"Authorization": "Bearer <token>"}
+   ```
+
+2. Allow the OpenMetadata host in `aidb.egress_allowlist`. Use HTTPS. Use `aidb.allow_insecure_egress` only for local development. See [Network egress](../install/configure#network-egress).
+
+3. Register the OpenMetadata MCP server, and import only the two tools that AIDB needs:
+
+   ```sql
+   SELECT aidb.import_mcp_tools(
+     name        => 'openmetadata',
+     url         => 'https://<host>/mcp',
+     headers_env => 'AIDB_OM_HEADERS',
+     tool_filter => ARRAY['search_metadata', 'get_entity_details']);
+   ```
+
+   `headers_env` is the name of the environment variable from step 1. For the other ways to register a server, see [MCP tools](../tools/mcp-tools) and the [`aidb.import_mcp_tools` reference](../reference/tools#aidbimport_mcp_tools).
+
+A database can have one OpenMetadata server, because MCP tool names are global in a database.
+
+### Attaching a semantic KB
+
+Attach the semantic KB to the server and name the glossaries to read. Glossary names are the names that OpenMetadata shows. The example uses a glossary named `Solar Operations`, which holds the solar farm terms.
+
+```sql
+SELECT aidb.semantic_kb_attach_openmetadata(
+  server_name  => 'openmetadata',
+  glossaries   => ARRAY['Solar Operations'],
+  kb_name      => 'ops_kb',
+  database_fqn => 'solar.ops');
+```
+
+`database_fqn` is the OpenMetadata name of the database, as `<service>.<database>`. Search finds only the tables of this database, so the import skips a tag on a table of another database. If you leave `database_fqn` out, any OpenMetadata service matches. The database is always the current database.
+
+Attach reads the cached tool list of the server and doesn't call the server. It refuses:
+
+- A semantic KB that already has a source. A semantic KB takes its glossary from one source.
+- A server that isn't registered.
+- A server that doesn't have both tools in its tool list.
+- A blank server name, an empty, blank, padded, or repeated glossary name, and a blank `database_fqn`.
+
+### Fetching the glossaries
+
+Fetch reads from OpenMetadata and stores the answers in the database. It doesn't change the glossary of the semantic KB.
+
+```sql
+SELECT * FROM aidb.semantic_kb_fetch_openmetadata('ops_kb');
+__OUTPUT__
+ fetch_id | glossary_terms | tables | payloads_written | payloads_unchanged | complete | errors
+----------+----------------+--------+------------------+--------------------+----------+--------
+        1 |              4 |      4 |                9 |                  0 | t        | []
+(1 row)
+```
+
+The function returns one row:
+
+| Column               | Description                                                                                             |
+|----------------------|---------------------------------------------------------------------------------------------------------|
+| `fetch_id`           | The number of this fetch for the semantic KB. It starts at 1.                                           |
+| `glossary_terms`     | The number of glossary terms that the fetch read.                                                       |
+| `tables`             | The number of tables that the fetch read. A table counts once, also when it has terms of two glossaries. |
+| `payloads_written`   | The number of new or changed answers that the fetch stored.                                             |
+| `payloads_unchanged` | The number of answers that were the same as in an earlier fetch.                                        |
+| `complete`           | `true` if every call worked and OpenMetadata returned every entity.                                     |
+| `errors`             | The calls that failed, as a JSON array. Each item has `tool`, `request`, and `message`.                 |
+
+For each glossary, the fetch reads the glossary, its terms, and the tables that have one of its terms as a tag, on the table or on one of its columns. It reads every page of the answers.
+
+Fetch is safe to run again. AIDB identifies each answer by a hash of its content. If nothing changed in OpenMetadata, a second fetch stores nothing, and `payloads_unchanged` shows the number of answers:
+
+```sql
+SELECT * FROM aidb.semantic_kb_fetch_openmetadata('ops_kb');
+__OUTPUT__
+ fetch_id | glossary_terms | tables | payloads_written | payloads_unchanged | complete | errors
+----------+----------------+--------+------------------+--------------------+----------+--------
+        2 |              4 |      4 |                0 |                  9 | t        | []
+(1 row)
+```
+
+The import reads only the answers of the last fetch. For this reason, a fetch deletes the older answers of each entity that it read again. A complete fetch also deletes the answers of an entity that OpenMetadata no longer has.
+
+When a fetch isn't complete:
+
+- The first failed call stops the fetch. A server that is down would otherwise make every call wait for its timeout.
+- An error for one entity, such as an entity that OpenMetadata can't return, is recorded, and the fetch continues.
+- The fetch stores what it read, and records `complete = false` and the errors. The import refuses an incomplete fetch. Fix the cause and fetch again.
+
+!!!note
+The tool list of the server is cached for 60 minutes. If the cache of one of the two tools has expired, the fetch first runs `aidb.refresh_mcp_tools()`. That refresh locks the server until the transaction of the fetch ends, so other fetches from the same server wait. To prevent this, call `aidb.refresh_mcp_tools('openmetadata')` before the fetch. A refresh that fails stops the fetch before it writes. Run the fetch in the default `READ COMMITTED` isolation level.
+!!!
+
+### Importing the fetched glossaries
+
+Import converts the last complete fetch to a glossary document and imports it:
+
+```sql
+SELECT * FROM aidb.semantic_kb_import_openmetadata('ops_kb');
+```
+
+The function returns one row with `fetch_id` (the fetch that it imported), the nine counts that [`aidb.semantic_kb_import_concepts()`](../reference/semantic-knowledge-bases#aidbsemantic_kb_import_concepts) returns, and `report`. The `report` column is a JSON object that lists what the conversion left out: skipped tags, skipped links, and custom relation types. Read it after each import.
+
+The import is a snapshot, like every glossary import. It marks every concept that the fetch didn't return as deleted. For this reason, the import refuses to run if:
+
+- The semantic KB has no source.
+- The semantic KB hasn't fetched yet.
+- The last fetch is incomplete. The message names the first three errors, and tells you to fetch again.
+
+The import doesn't call OpenMetadata. If you import again without a new fetch, it imports the same fetch and changes nothing. A fetch that runs at the same time waits for the import, and a second import into the same semantic KB fails at once, as [Fixing import errors](#fixing-import-errors) describes.
+
+The import uses the model of the semantic KB, so you need `USAGE` on the credential of that model. [Embedding and the vector index](#embedding-and-the-vector-index) describes the rest. Like the document import, each run writes one audit row. For the operations that the audit log records, see [Auditing](auditing).
+
+### What the import takes from OpenMetadata
+
+| OpenMetadata                                                          | Glossary                                                                                                                                                                                                                                                            |
+|-----------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| A glossary term                                                       | A concept. The name is `pref_label`, the synonyms are `alt_labels`, and the description is `definition`. The full name, the status, and the owners are stored, and search doesn't use them.                                                                         |
+| A term that someone deleted (soft delete)                             | Left out.                                                                                                                                                                                                                                                           |
+| The parent of a term                                                  | A `skos:broader` relation.                                                                                                                                                                                                                                          |
+| A related term                                                        | A relation. The relation type of OpenMetadata gives the predicate. A type that has a SKOS predicate uses the built-in predicate. Any other type becomes the `associative` predicate `om:<name>`, and appears in `report`. A link that both terms state is stored once. |
+| A glossary tag on a table or a column of this database                | A binding with the origin `catalog_tag` and the status `approved`.                                                                                                                                                                                                  |
+| A tag on a table of another database, on a deleted table, or for a deleted or unknown term | Skipped, and in `report`.                                                                                                                                                                                                                    |
+| A link to a term that the fetch doesn't have                          | Left out, and in `report`. It doesn't stop the import.                                                                                                                                                                                                              |
+
+OpenMetadata versions before 2.0 send a related term as a plain reference with no relation type. AIDB stores it as the predicate `relatedTo`.
+
+If AIDB can't read an answer, the error names the type of the entity, its position, its ID, and the field, for example `relatedTerms[0].term.id`.
+
+Search then returns the imported concepts as it returns any other. A concept that the import bound to a table or column shows in `aidb.semantic_kb_search()` through the concept source, with `components->>'provenance'` set to `concept:<pref_label>`. For the results and how to read them, see [Searching with the glossary](#searching-with-the-glossary).
+
+### Updating from OpenMetadata
+
+When a glossary changes in OpenMetadata, fetch and import again. The import marks a term that OpenMetadata removed as deleted, and removes a binding for a tag that someone removed. If you rename a table or a column in the database, fetch and import again too, because a binding names its table and column.
+
+AIDB has no built-in schedule for the fetch and the import. You run the two calls by hand, in this order:
+
+```sql
+SELECT * FROM aidb.semantic_kb_fetch_openmetadata('ops_kb');
+SELECT * FROM aidb.semantic_kb_import_openmetadata('ops_kb');
+```
+
+To run them on a schedule, use your own scheduler, such as the `pg_cron` extension. This job runs both calls every night at 02:00:
+
+```sql
+SELECT cron.schedule(
+  'ops-kb-glossary-sync',
+  '0 2 * * *',
+  $$
+    SELECT * FROM aidb.semantic_kb_fetch_openmetadata('ops_kb');
+    SELECT * FROM aidb.semantic_kb_import_openmetadata('ops_kb');
+  $$);
+```
+
+The job runs as the role that scheduled it. That role needs the permissions that [Controlling access](#controlling-access) lists for the fetch and the import. If a fetch isn't complete, the import refuses to run, so a failed fetch never removes terms.
+
+### Detaching from OpenMetadata
+
+Detach removes the source and the fetched data:
+
+```sql
+SELECT aidb.semantic_kb_detach_openmetadata('ops_kb');
+```
+
+Detach keeps the concepts, relations, and bindings that the semantic KB already has. To remove them, import an empty document, `'{}'`, as [Updating the glossary](#updating-the-glossary) describes. An import of an empty document keeps inferred bindings.
+
+Deleting a semantic KB with `aidb.delete_semantic_kb()` also removes its source and fetched data.
 
 ## Searching with the glossary
 
@@ -393,7 +586,9 @@ When the glossary changes in your catalog, import the whole document again. The 
 
 - The import removes a relation or a binding that isn't in the document.
 
-An import replaces the glossary and doesn't add to it, so a semantic KB takes its glossary from one source. An import of an empty document, `'{}'`, marks every term as deleted and removes every relation and binding.
+An import replaces the glossary and doesn't add to it, so a semantic KB takes its glossary from one source. An import of an empty document, `'{}'`, marks every term as deleted and removes every relation and every `catalog_tag` binding.
+
+If the glossary comes from OpenMetadata, [fetch and import again](#updating-from-openmetadata) instead of writing a new document.
 
 !!!note
 A binding names its table and column. If you rename a table or a column, search doesn't use its binding until you import a document with the new name.
@@ -473,9 +668,21 @@ If you pass `vector_index` to `aidb.create_semantic_kb()`, the semantic KB also 
 
 ## Controlling access
 
-Control who can import a glossary and what search returns from it. Every member of `aidb_users` can import a glossary into every semantic KB. The import calls the model of the semantic KB as you, so you need `USAGE` on the credential of that model. To limit who can import, revoke `EXECUTE` on `aidb.semantic_kb_import_concepts(JSONB, TEXT)` from `aidb_users`, and grant it to the roles that maintain the glossary.
+Control who can change the glossary and what search returns from it. In AIDB 7.11.0 and later, only members of the owner role of the semantic KB can import a glossary or change its source. Other members of `aidb_users` get a `permission denied` error with SQLSTATE `42501`. Ask an administrator to grant the owner role to a user who needs to import.
 
-The import writes bindings as `approved`, and search uses them at once. For this reason, the import isn't an agent tool. An agent can search with the glossary, but can't import one.
+| Action                                                           | Who can do it                                                                                                                                                             |
+|------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Import a document with `aidb.semantic_kb_import_concepts()`      | A member of `aidb_users` with `EXECUTE` on the function, who is also a member of the owner role. You also need `USAGE` on the credential of the model of the semantic KB. |
+| Attach or detach with the OpenMetadata functions                 | A member of `aidb_users` with `EXECUTE` on the function, who is also a member of the owner role.                                                                          |
+| Fetch with `aidb.semantic_kb_fetch_openmetadata()`               | The same as attach, and also a member of the role that registered the MCP server. The check runs before any call to OpenMetadata.                                         |
+| Import with `aidb.semantic_kb_import_openmetadata()`             | The same as the document import.                                                                                                                                          |
+| Search                                                           | Any role that can search the semantic KB. The glossary needs no grant.                                                                                                    |
+
+The import calls the model of the semantic KB as you. The source and the fetched data have no grants, so you can't read them directly. The OpenMetadata functions use them for you and write your role to the audit row.
+
+To limit who can run a function at all, revoke `EXECUTE` on it from `aidb_users`, and grant it to the roles that maintain the glossary. For example, revoke `EXECUTE` on `aidb.semantic_kb_import_concepts(JSONB, TEXT)`.
+
+The import writes bindings as `approved`, and search uses them at once. For this reason, none of the import, attach, detach, and fetch functions is an agent tool. An agent can search with the glossary, but can't import one or change its source.
 
 You need no grant on the term store. Search returns a table or column from the glossary only if you can read it. You need `USAGE` on its schema, and `SELECT` on the table for a table binding or on the column for a column binding. Search checks the current role, so the check also applies to a role that you set with `SET ROLE` and to an agent with its own role.
 
@@ -508,16 +715,37 @@ Use this table to fix the errors that you can get when you import a glossary:
 | `role lacks USAGE on credential ...`                                  | You can't use the model of the semantic KB.                                                                            | Ask the owner of the credential to grant you `USAGE`.                                      |
 | `another concept import is already running for knowledge base '<kb>'` | Another session imports into the same semantic KB.                                                                     | Wait until that import ends, and run yours again.                                          |
 | `knowledge base '<kb>' has no term store`                             | The upgrade to 7.10.0 couldn't create the term store of this semantic KB. It logged a `WARNING` that gives the reason. | Create the semantic KB again, or follow the command in the message.                        |
+| `permission denied to write the concepts of semantic knowledge base ...` | You aren't a member of the owner role of the semantic KB.                                                           | Ask an administrator to grant you the owner role of the semantic KB.                       |
+| `knowledge base '<kb>' has no OpenMetadata source ...`                | You didn't attach the semantic KB.                                                                                     | Call `aidb.semantic_kb_attach_openmetadata()`, and then fetch.                             |
+| `knowledge base '<kb>' has not fetched from OpenMetadata yet ...`     | You called the import before the first fetch.                                                                          | Call `aidb.semantic_kb_fetch_openmetadata()`, and import again when it returns `complete = true`. |
+| `the last OpenMetadata fetch of knowledge base '<kb>' (fetch <n>) is incomplete ...` | A call of the fetch failed. The message names the first three errors. The import would mark the terms that the fetch missed as deleted. | Fix the cause that the message names, fetch again, and import again when `complete` is `true`. |
+| `... has two payloads of <type> '<entity>' for fetch <n> ...`         | An entity changed in OpenMetadata while the fetch ran.                                                                 | Fetch again, and import again when `complete` is `true`.                                   |
 
 !!!note
 Run the import in the default `READ COMMITTED` isolation level. In `REPEATABLE READ`, an import can fail with a duplicate-key or serialization error when another session imported into the same semantic KB.
 !!!
 
+### Fixing fetch errors
+
+The fetch stops at the first failed call, and stores the failure in `errors`. Use this table to fix the common causes:
+
+| Check                                                                                        | What to do                                                                                                           |
+|----------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------|
+| The server is registered, and its tool list has `search_metadata` and `get_entity_details`.  | Call `aidb.refresh_mcp_tools('openmetadata')`, and check the tool list. Attach also refuses a server without both tools. |
+| You are a member of the role that registered the server.                                     | Ask an administrator, or run the fetch as the role that registered the server.                                       |
+| The OpenMetadata host is in `aidb.egress_allowlist`.                                         | Add the host. An entry takes no port. See [Network egress](../install/configure#network-egress).                     |
+| The bot token is valid and can read the glossaries.                                          | Check the environment variable that `headers_env` names.                                                             |
+| The glossary name is the name that OpenMetadata shows.                                       | Fix the name. To change the glossaries of a semantic KB, detach and attach again.                                    |
+
 ## Limitations
 
-Be aware of these limitations in AIDB 7.10.0:
+Be aware of these limitations in AIDB 7.11.0:
 
 - A model that you replace under the same name isn't detected. The import embeds concepts again only when the name of the model changes.
-- There's no access check for each semantic KB. Every member of `aidb_users` can import into every semantic KB.
+- A database can have one OpenMetadata server.
+- A semantic KB takes its glossary from one source. OpenMetadata is the only catalog that AIDB can fetch from.
+- The fetch and the import are manual calls. AIDB doesn't run them on a schedule.
+- A binding names its table and column. After you rename one in the database, fetch and import again.
+- AIDB 7.11.0 is tested with OpenMetadata 2.0.5. The read of related terms from OpenMetadata versions before 2.0 is tested with recorded answers only.
 - A table or column that only the concept source returned doesn't update `last_referenced` in `aidb.semantic_kb_orphan_relationships`.
 - WarehousePG replicates the tables of the term store, and the database doesn't enforce the foreign keys between them.

@@ -409,7 +409,7 @@ Writes a business glossary document into the term store of a KB and embeds its n
 
 The import checks the whole document before it writes. If the document has a problem, the import raises an error that names each field at fault, and it writes nothing.
 
-Every member of `aidb_users` can run it. You need `USAGE` on the credential of the KB's model. It isn't a [native tool](../tools/native-tools), because it writes bindings as `approved`.
+You must be a member of `aidb_users` with `EXECUTE` on the function and a member of the KB's owner role. Otherwise the function raises SQLSTATE `42501`. You also need `USAGE` on the credential of the KB's model. It isn't a [native tool](../tools/native-tools), because it writes bindings as `approved`.
 
 #### Parameters
 
@@ -447,6 +447,147 @@ SELECT * FROM aidb.semantic_kb_import_concepts('{
     {"concept": "c-soiling", "schema": "telemetry", "relation": "panel_readings", "column": "amb"}
   ]
 }', 'ops_kb');
+```
+
+---
+
+### `aidb.semantic_kb_attach_openmetadata`
+
+Records the OpenMetadata server and glossaries that a KB takes its glossary from. For the steps, see [Importing from OpenMetadata](../semantic-knowledge-bases/business-glossary#importing-from-openmetadata).
+
+You must be a member of `aidb_users` with `EXECUTE` on the function and a member of the KB's owner role. Otherwise the function raises SQLSTATE `42501`. It isn't a [native tool](../tools/native-tools).
+
+Attach reads the cached tool list of the server and doesn't call the server. It refuses a KB that already has a source, a server that isn't in `aidb.mcp_registry`, and a server whose tool list lacks `search_metadata` or `get_entity_details`. It also refuses a blank server name, an empty, blank, padded, or repeated glossary name, and a blank `database_fqn`.
+
+#### Parameters
+
+| Parameter      | Type   | Default  | Description                                                                                                                  |
+| -------------- | ------ | -------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `server_name`  | TEXT   | Required | The name of the OpenMetadata MCP server, as registered with [`aidb.import_mcp_tools`](tools#aidbimport_mcp_tools).            |
+| `glossaries`   | TEXT[] | Required | The names of the OpenMetadata glossaries to read.                                                                            |
+| `kb_name`      | TEXT   | `NULL`   | The KB to attach. Omit to target the single KB when only one exists.                                                         |
+| `database_fqn` | TEXT   | `NULL`   | The OpenMetadata name of this database, as `<service>.<database>`. If `NULL`, any service matches. The database is always the current database. |
+
+#### Returns
+
+`VOID`. Each call also writes one row to the [audit log](../semantic-knowledge-bases/auditing), with `op` `admin` and `func` `semantic_kb_attach_openmetadata`.
+
+#### Example
+
+```sql
+SELECT aidb.semantic_kb_attach_openmetadata(
+  server_name  => 'openmetadata',
+  glossaries   => ARRAY['Solar Operations'],
+  kb_name      => 'ops_kb',
+  database_fqn => 'solar.ops');
+```
+
+---
+
+### `aidb.semantic_kb_detach_openmetadata`
+
+Removes the OpenMetadata source of a KB and the data that the fetch stored. It keeps the concepts, relations, and bindings that the KB already has. To remove them, import an empty document with [`aidb.semantic_kb_import_concepts`](#aidbsemantic_kb_import_concepts).
+
+You must be a member of `aidb_users` with `EXECUTE` on the function and a member of the KB's owner role. Otherwise the function raises SQLSTATE `42501`. It isn't a [native tool](../tools/native-tools).
+
+#### Parameters
+
+| Parameter | Type | Default | Description                                                                |
+| --------- | ---- | ------- | -------------------------------------------------------------------------- |
+| `kb_name` | TEXT | `NULL`  | The KB to detach. Omit to target the single KB when only one exists.       |
+
+#### Returns
+
+`VOID`. Each call also writes one row to the [audit log](../semantic-knowledge-bases/auditing), with `op` `admin` and `func` `semantic_kb_detach_openmetadata`.
+
+#### Example
+
+```sql
+SELECT aidb.semantic_kb_detach_openmetadata('ops_kb');
+```
+
+---
+
+### `aidb.semantic_kb_fetch_openmetadata`
+
+Reads the glossaries of the KB's source, their terms, and the tables that have those terms as tags, and stores each answer unchanged. It only reads from OpenMetadata, and it doesn't change the glossary of the KB. Run [`aidb.semantic_kb_import_openmetadata`](#aidbsemantic_kb_import_openmetadata) afterwards to import the result.
+
+The function calls the MCP tools `search_metadata` (in pages of 50) and `get_entity_details` (10 entities for each call) through `aidb.run_tool` as you, so the argument checks and the egress policy apply. You must be a member of `aidb_users` with `EXECUTE` on the function, a member of the KB's owner role, and a member of the role that registered the MCP server. The function checks this before it calls OpenMetadata, and raises SQLSTATE `42501` otherwise. It isn't a [native tool](../tools/native-tools).
+
+The tool list of the server is cached for 60 minutes. If the cache of one of the two tools has expired, the function runs [`aidb.refresh_mcp_tools`](tools#aidbrefresh_mcp_tools) first. That refresh locks the server until the transaction of the fetch ends, so other fetches from the same server wait. To prevent this, call `aidb.refresh_mcp_tools` before the fetch.
+
+#### Parameters
+
+| Parameter | Type | Default | Description                                                              |
+| --------- | ---- | ------- | ------------------------------------------------------------------------ |
+| `kb_name` | TEXT | `NULL`  | The KB to fetch for. Omit to target the single KB when only one exists.  |
+
+#### Returns
+
+One row:
+
+| Column               | Type    | Description                                                                                          |
+| -------------------- | ------- | ---------------------------------------------------------------------------------------------------- |
+| `fetch_id`           | BIGINT  | The number of this fetch for the KB. It starts at 1.                                                 |
+| `glossary_terms`     | BIGINT  | The glossary terms that the fetch read.                                                              |
+| `tables`             | BIGINT  | The tables that the fetch read. A table counts once, also when it has terms of two glossaries.       |
+| `payloads_written`   | BIGINT  | The new or changed answers that the fetch stored.                                                    |
+| `payloads_unchanged` | BIGINT  | The answers that were the same as in an earlier fetch.                                               |
+| `complete`           | BOOLEAN | `true` if every call worked and OpenMetadata returned every entity.                                  |
+| `errors`             | JSONB   | The failed calls, as an array. Each item has `tool`, `request`, and `message`.                       |
+
+The first failed call stops the fetch. An error for one entity is recorded and the fetch continues. In both cases the fetch stores what it read and records `complete = false` with the errors. [`aidb.semantic_kb_import_openmetadata`](#aidbsemantic_kb_import_openmetadata) refuses an incomplete fetch.
+
+A fetch is safe to run again. Each answer is identified by a hash of its content, so a fetch of unchanged data stores nothing. The import reads only the answers of the last fetch, so the fetch deletes the older answers of each entity that it read again. A complete fetch also deletes the answers of an entity that OpenMetadata no longer has. The function refuses a source that changed while it ran.
+
+Each call also writes one row to the [audit log](../semantic-knowledge-bases/auditing), with `op` `write` and `func` `semantic_kb_fetch_openmetadata`.
+
+#### Example
+
+```sql
+SELECT * FROM aidb.semantic_kb_fetch_openmetadata('ops_kb');
+```
+
+---
+
+### `aidb.semantic_kb_import_openmetadata`
+
+Converts the last complete fetch to a glossary document and imports it into the term store of a KB. It makes no call to OpenMetadata.
+
+The function behaves like [`aidb.semantic_kb_import_concepts`](#aidbsemantic_kb_import_concepts): the import replaces the whole glossary, one import runs at a time for each KB, and an import writes a row only when a value changed. It marks every concept that the fetch didn't return as deleted. For this reason, it refuses a KB with no source, a KB that hasn't fetched, and a KB whose last fetch is incomplete. For an incomplete fetch, the message quotes the first three fetch errors.
+
+You must be a member of `aidb_users` with `EXECUTE` on the function and a member of the KB's owner role. Otherwise the function raises SQLSTATE `42501`. You also need `USAGE` on the credential of the KB's model. It isn't a [native tool](../tools/native-tools), because it writes bindings as `approved`.
+
+#### Parameters
+
+| Parameter | Type | Default | Description                                                              |
+| --------- | ---- | ------- | ------------------------------------------------------------------------ |
+| `kb_name` | TEXT | `NULL`  | The KB to import into. Omit to target the single KB when only one exists. |
+
+#### Returns
+
+One row. The columns from `concepts_added` to `bindings_removed` are the counts that [`aidb.semantic_kb_import_concepts`](#aidbsemantic_kb_import_concepts) returns.
+
+| Column               | Type   | Description                                                                                                  |
+| -------------------- | ------ | ------------------------------------------------------------------------------------------------------------ |
+| `fetch_id`           | BIGINT | The fetch that the import used.                                                                              |
+| `concepts_added`     | BIGINT | Concepts that the KB didn't store before.                                                                    |
+| `concepts_updated`   | BIGINT | Stored concepts whose values changed.                                                                        |
+| `concepts_unchanged` | BIGINT | Stored concepts that the fetch returned with the same values.                                                |
+| `concepts_deleted`   | BIGINT | Concepts that the import marked as deleted.                                                                  |
+| `concepts_embedded`  | BIGINT | Concepts that the import embedded with the model of the KB.                                                  |
+| `relations_written`  | BIGINT | Relations that the import added or changed.                                                                  |
+| `relations_removed`  | BIGINT | Stored relations that the fetch doesn't state.                                                               |
+| `bindings_written`   | BIGINT | Bindings that the import added or changed.                                                                   |
+| `bindings_removed`   | BIGINT | Stored `catalog_tag` bindings that the fetch doesn't state.                                                  |
+| `report`             | JSONB  | What the conversion left out: skipped tags, skipped links, and custom relation types.                         |
+
+Each call also writes one row to the [audit log](../semantic-knowledge-bases/auditing), with `op` `write`, `func` `semantic_kb_import_openmetadata`, and the counts, the `fetch_id`, and the size of each `report` list in `detail`.
+
+#### Example
+
+```sql
+SELECT * FROM aidb.semantic_kb_import_openmetadata('ops_kb');
 ```
 
 ---
