@@ -77,29 +77,6 @@ SELECT * FROM pgaa.lakehouse_table_stats('table_name'::regclass);
 | `latest_snapshot_size` | `BIGINT` | The size in bytes of the latest active snapshot of the table.                                                                                     |
 | `total_size`           | `BIGINT` | The total size in bytes of all files associated with the table in object storage, including metadata, transaction logs, and historical snapshots. |
 
-### pgaa.lakehouse_table_stats_uncached()
-
-Returns the same storage statistics as [`pgaa.lakehouse_table_stats()`](#pgaalakehouse_table_stats), but always queries object storage directly instead of returning a cached result. Use this function when you need the current state and can't wait for [`pgaa.lakehouse_table_stats_cache_ttl_s`](configuration_parameters#pgaalakehouse_table_stats_cache_ttl_s) to expire.
-
-**Synopsis**
-
-```sql
-SELECT * FROM pgaa.lakehouse_table_stats_uncached('table_name'::regclass);
-```
-
-**Parameters**
-
-| Parameter  | Type       | Description                                             |
-| ---------- | ---------- | ------------------------------------------------------- |
-| `relation` | `REGCLASS` | The name or OID of the analytical table to investigate. |
-
-**Returns**
-
-| Column                 | Type     | Description                                                                                                                                       |
-| ---------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `latest_snapshot_size` | `BIGINT` | The size in bytes of the latest active snapshot of the table.                                                                                     |
-| `total_size`           | `BIGINT` | The total size in bytes of all files associated with the table in object storage, including metadata, transaction logs, and historical snapshots. |
-
 ### pgaa.test_storage_location()
 
 Tests the connectivity and configuration of a defined storage location, and verifies read or write permissions.
@@ -451,11 +428,32 @@ SELECT pgaa.test_catalog('catalog_name', test_writes:=true);
 | Parameter     | Type      | Description                                                                                                                                             |
 | ------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`        | `TEXT`    | The name of the registered catalog to test.                                                                                                             |
-| `text_writes` | `BOOLEAN` | If `true`, the function attempts a write operation to the catalog metadata service to verify permissions. If `false`, only read permissions are tested. |
+| `test_writes` | `BOOLEAN` | If `true`, the function attempts a write operation to the catalog metadata service to verify permissions. If `false`, only read permissions are tested. |
 
 **Returns**
 
 Returns `NULL` if the test is successful. Returns a descriptive error message if the test fails.
+
+### pgaa.validate_catalog_connection()
+
+Tests the connection to an Iceberg catalog using a catalog type and configuration you provide, without registering the catalog. Use this function to check a configuration before calling [`pgaa.add_catalog()`](#pgaaadd_catalog). To test a catalog that's already registered, use [`pgaa.test_catalog()`](#pgaatest_catalog).
+
+**Synopsis**
+
+```sql
+SELECT pgaa.validate_catalog_connection('catalog_type', 'catalog_options'::json);
+```
+
+**Parameters**
+
+| Parameter         | Type      | Description                                                                                                                                                 |
+| ----------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `catalog_type`    | `VARCHAR` | The catalog type. Supported values are `iceberg-rest` (Iceberg REST catalog), and `iceberg-s3tables` (AWS S3 Tables).                                        |
+| `catalog_options` | `JSON`    | The connection configuration for the catalog. See [`pgaa.add_catalog()`](#pgaaadd_catalog) for the JSON structure for each catalog type.                    |
+
+**Returns**
+
+Returns `NULL` if the connection succeeds. Returns a descriptive error message if the connection fails.
 
 ### pgaa.list_catalog_tables()
 
@@ -599,7 +597,7 @@ Schedules a background maintenance task for an analytical Delta or Iceberg table
 
 !!! Note
 
-    While Delta Lake supports all available task types, Iceberg tables currently only support the `compaction` operation. Furthermore, Iceberg compaction does not support the granular configuration keys available for Delta Lake, except for `dry_run`.
+    While Delta Lake supports all available task types, Iceberg tables support only the `compaction` and `purge` task types. The `zorder` and `vacuum` task types are Delta only. Furthermore, Iceberg compaction does not support the granular configuration keys available for Delta Lake, except for `dry_run`.
 
 !!! Note
 On WarehousePG, background maintenance workers run on the coordinator only and do not run on segment hosts. Additionally, this function requires the `pgcrypto` extension on the coordinator, as it uses `gen_random_uuid()` internally. Before calling this function, run `CREATE EXTENSION IF NOT EXISTS pgcrypto;` on the coordinator.
@@ -707,6 +705,10 @@ The values for the JSONB `task_options` depend on each `task_type`. All options 
 A unique task ID for the task.
 
 You can check the task status by querying the `pgaa.background_task` table and the provided task ID.
+
+The maintenance worker processes the task. If the worker isn't running, the task stays in `pending` status. See [`pgaa.enable_maintenance_worker`](configuration_parameters#pgaaenable_maintenance_worker).
+
+A table can have only one pending task of each type. If you launch a second task of the same type for the same table before the first one starts, the call fails with a unique constraint error on `one_pending_task_per_type_per_table`.
 
 **Examples**
 
@@ -895,41 +897,6 @@ To enable replication for a heap table, you can also run an `ALTER TABLE` comman
 !!! Note
 When using Barman to back up a PGD cluster with HTAP tables, a point-in-time recovery (PITR) with a target time that falls during this operation can leave the deployment in a partially recovered state. See [Known limitation: PITR restore after enabling analytics replication](../backup_restore#known-limitation-pitr-restore-after-enabling-analytics-replication) for details.
 !!!
-
-### pgaa.htap_table_stats_uncached()
-
-Returns statistics for HTAP tables in PGD environments.
-
-**Synopsis**
-
-```sql
-SELECT * FROM pgaa.htap_table_stats_uncached(
-    htap_catalog text,
-    htap_catalog_namespace text,
-    htap_catalog_table text,
-    htap_storage_location text,
-    htap_storage_path text,
-    htap_format text
-);
-```
-
-**Parameters**
-
-| Parameter                | Type   | Description                                                       |
-| ------------------------ | ------ | ----------------------------------------------------------------- |
-| `htap_catalog`           | `TEXT` | The name of the HTAP catalog.                                     |
-| `htap_catalog_namespace` | `TEXT` | The namespace/schema within the HTAP catalog.                     |
-| `htap_catalog_table`     | `TEXT` | The specific table name in the HTAP catalog.                      |
-| `htap_storage_location`  | `TEXT` | The URI or identifier for the object storage location.            |
-| `htap_storage_path`      | `TEXT` | The specific path within the storage location where data resides. |
-| `htap_format`            | `TEXT` | The data format used in storage.                                  |
-
-**Returns**
-
-| Column                 | Type     | Description                                                               |
-| ---------------------- | -------- | ------------------------------------------------------------------------- |
-| `latest_snapshot_size` | `BIGINT` | The size of the most recent data snapshot in bytes.                       |
-| `total_size`           | `BIGINT` | The total cumulative size of all data associated with the table in bytes. |
 
 ### pgaa.list_tiered_tables()
 
