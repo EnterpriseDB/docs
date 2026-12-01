@@ -2661,7 +2661,12 @@ function invoiceState(i){ if(isCredit(i)) return i.status==='void'?{k:'void',lab
 const acctTx=id=>Object.values(bankTx).filter(t=>t.account===id);
 const acctBal=(a,upto)=>r2((+a.opening||0)+acctTx(a.id).filter(t=>!upto||t.date<=upto).reduce((s,t)=>s+(+t.amount||0),0));
 const ticketsForInv=i=>Object.values(visits).filter(v=>v.billingRef&&invKey(v.billingRef)===invKey(i.invoiceNo)).sort((a,b)=>a.id.localeCompare(b.id));
-const quarterOf=d=>{ const m=+d.slice(5,7); return d.slice(0,4)+'-Q'+Math.ceil(m/3); };
+/* FTA tax periods (certificate): Mar–May, Jun–Aug, Sep–Nov, Dec–Feb; key = first month of the period */
+const quarterOf=d=>{ const y=+d.slice(0,4), m=+d.slice(5,7); const sm=m>=12?12:m>=9?9:m>=6?6:m>=3?3:12, sy=m<3?y-1:y; return sy+'-'+String(sm).padStart(2,'0'); };
+const MONS3=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const vatEnd=k=>{ const y=+k.slice(0,4), m=+k.slice(5,7), em=m+2>12?m+2-12:m+2, ey=m+2>12?y+1:y; return ey+'-'+String(em).padStart(2,'0')+'-'+String(new Date(Date.UTC(ey,em,0)).getUTCDate()).padStart(2,'0'); };
+const vatLabel=k=>{ const y=+k.slice(0,4), m=+k.slice(5,7), e=vatEnd(k); return MONS3[m-1]+(m===12?' '+y:'')+'–'+MONS3[+e.slice(5,7)-1]+' '+e.slice(0,4); };
+const vatDue=k=>addDays(vatEnd(k),28);
 function finTotals(){
   const tx=BTX(), inv=Object.values(invoices).filter(i=>!['draft','void'].includes(i.status));
   const cash=BACC().reduce((s,a)=>s+acctBal(a),0);
@@ -2669,9 +2674,9 @@ function finTotals(){
   const yr=String(new Date().getFullYear());
   const rev=inv.filter(i=>(i.date||'').startsWith(yr)).reduce((s,i)=>s+(+i.net||0),0);
   const exp=tx.filter(t=>+t.amount<0&&(t.date||'').startsWith(yr)&&!NON_PL.includes(t.category)).reduce((s,t)=>s-(+t.amount)+0,0)-tx.filter(t=>+t.amount<0&&(t.date||'').startsWith(yr)&&!NON_PL.includes(t.category)).reduce((s,t)=>s+(+t.vat||0),0);
-  const q=quarterOf(new Date(Date.now()+4*3600000).toISOString().slice(0,10));
+  const today=new Date(Date.now()+4*3600000).toISOString().slice(0,10), cur=quarterOf(today), prev=quarterOf(addDays(cur+'-01',-1)), q=(prev>=VAT_FROM.slice(0,7)&&vatDue(prev)>=today)?prev:cur;
   const outV=inv.filter(i=>i.date&&quarterOf(i.date)===q).reduce((s,i)=>s+(+i.vat||0),0), inV=tx.filter(t=>t.date&&quarterOf(t.date)===q).reduce((s,t)=>s+(+t.vat||0),0);
-  return {cash:r2(cash),recv:r2(recv),rev:r2(rev),exp:r2(exp),profit:r2(rev-exp),vatQ:q,vat:r2(outV-inV),uncat:tx.filter(t=>!t.category||t.category==='Uncategorised').length};
+  return {cash:r2(cash),recv:r2(recv),rev:r2(rev),exp:r2(exp),profit:r2(rev-exp),vatQ:q,vatDone:q!==cur,vat:r2(outV-inV),uncat:tx.filter(t=>!t.category||t.category==='Uncategorised').length};
 }
 function financeView(){
   const T=finTotals(), main=[['overview','Home'],['invoices','Invoices'],['quotes','Quotations'],['bills','Bills'],['bank','Bank'],['gl','Accounts'],['statements','Statements & rates']], extra=[['recon','Reconciliation'],['vat','VAT'],['partners','Partner capital'],['controls','Checks']];
@@ -2725,7 +2730,7 @@ function finTodo(){
   if(QF.accepted.length) todo.push(['warn',QF.accepted.length+' accepted quotation'+(QF.accepted.length>1?'s':'')+' to invoice',QF.accepted.slice(0,4).map(q=>q.quoteNo+' '+money(qGross(q))).join(' · ')+'. One tap makes the tax invoice.',`<button class="btn primary" data-gofin="quotes">Make invoice</button>`]);
   if(QF.follow.length) todo.push(['warn',QF.follow.length+' quotation'+(QF.follow.length>1?'s':'')+' waiting for an answer',QF.follow.slice(0,4).map(q=>q.quoteNo+' · '+q.customer).join(' · ')+'. Sent more than '+QS().follow+' days ago.',`<span style="display:inline-flex;gap:6px"><a class="btn icobtn" target="_blank" rel="noopener" href="${esc(quoteWa(QF.follow[0]))}" title="WhatsApp follow-up" aria-label="WhatsApp follow-up">${ico('wa',18)}</a><button class="btn" data-gofin="quotes">See quotes</button></span>`]);
   if(QF.expiring.length) todo.push(['plain',QF.expiring.length+' quotation'+(QF.expiring.length>1?'s expire':' expires')+' within 3 days',QF.expiring.slice(0,4).map(q=>q.quoteNo+' · valid until '+fdx(q.validUntil)).join(' · '),`<button class="btn" data-gofin="quotes">See quotes</button>`]);
-  if(T.vat>0) todo.push(['plain','VAT to pay for '+T.vatQ.replace('-',' '),money(T.vat)+' so far this quarter.',`<button class="btn" data-gofin="vat">See VAT</button>`]);
+  if(T.vat>0) todo.push(['plain','VAT return '+vatLabel(T.vatQ),money(T.vat)+(T.vatDone?' to pay · return due '+dmy(vatDue(T.vatQ)+'T08:00:00Z'):' so far this period')+'.',`<button class="btn" data-gofin="vat">See VAT</button>`]);
   return todo;
 }
 /* payment follow-up: ageing + WhatsApp reminders */
@@ -2756,7 +2761,7 @@ function finOverview(){
   const cats={}; tx.filter(t=>+t.amount<0&&!NON_PL.includes(t.category)).forEach(t=>{ const k=t.category||'Uncategorised'; cats[k]=(cats[k]||0)-(+t.amount); });
   const catRows=Object.entries(cats).map(([label,n])=>({label,n:Math.round(n)})).sort((a,b)=>b.n-a.n).slice(0,8);
   const empty=!Object.keys(bankAccounts).length&&!Object.keys(invoices).length;
-  return `<div class="kpis" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">${big('Money in the bank',money(T.cash),(()=>{ const n=BACC().length, sp=Object.values(bankAccounts).length-n; return (n?n+' account'+(n>1?'s':''):'add your business bank account')+(sp?' · '+sp+' separate not counted':''); })(),'hero')}${big(esc(FS().customer)+' owes you',money(T.recv),overdue?money(overdue)+' overdue':'nothing overdue',overdue?'alert':'')}${big('Profit this year',money(T.profit),'invoiced minus spent, before VAT',T.profit<0?'alert':'')}${big('VAT to pay',money(T.vat),T.vatQ.replace('-',' ')+' so far')}</div>
+  return `<div class="kpis" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">${big('Money in the bank',money(T.cash),(()=>{ const n=BACC().length, sp=Object.values(bankAccounts).length-n; return (n?n+' account'+(n>1?'s':''):'add your business bank account')+(sp?' · '+sp+' separate not counted':''); })(),'hero')}${big(esc(FS().customer)+' owes you',money(T.recv),overdue?money(overdue)+' overdue':'nothing overdue',overdue?'alert':'')}${big('Profit this year',money(T.profit),'invoiced minus spent, before VAT',T.profit<0?'alert':'')}${big('VAT to pay',money(T.vat),vatLabel(T.vatQ)+(T.vatDone?' · due '+dmy(vatDue(T.vatQ)+'T08:00:00Z'):' so far'))}</div>
     <div class="card"><div class="card-h"><h3>To do</h3><span class="sub">${todo.filter(t=>t[0]!=='ok'&&t[0]!=='plain').length?'Work through these from the top':'All up to date'}</span></div>
     <div>${todo.length?todo.map(([k,t,d,btn])=>`<div class="ctl"><span class="ic ${k==='ok'?'ok':k==='bad'?'bad':k==='plain'?'ok':'warn'}">${k==='ok'||k==='plain'?'✓':'!'}</span><div><div style="font-weight:600">${esc(t)}</div><div class="sub">${esc(d)}</div></div><div style="margin-left:auto">${btn}</div></div>`).join(''):'<div class="empty">Nothing to do. Invoices are raised from tickets and statements are prepared automatically.</div>'}</div></div>
     ${followUpCard()}
@@ -2922,12 +2927,12 @@ function finRecon(){
   </div>`;
 }
 function finVat(){
-  const qs=new Set(); Object.values(invoices).forEach(i=>i.date&&qs.add(quarterOf(i.date))); BTX().forEach(t=>t.date&&qs.add(quarterOf(t.date)));
+  const qs=new Set(); Object.values(invoices).forEach(i=>i.date&&i.date>=VAT_FROM&&qs.add(quarterOf(i.date))); BTX().forEach(t=>t.date&&t.date>=VAT_FROM&&qs.add(quarterOf(t.date)));
   const rows=[...qs].sort().reverse().map(q=>{ const inv=Object.values(invoices).filter(i=>i.date&&quarterOf(i.date)===q&&!['draft','void'].includes(i.status)); const tx=BTX().filter(t=>t.date&&quarterOf(t.date)===q);
     const sales=inv.reduce((s,i)=>s+(+i.net||0),0), out=inv.reduce((s,i)=>s+(+i.vat||0),0), inp=tx.reduce((s,t)=>s+(+t.vat||0),0), paid=-tx.filter(t=>t.category==='VAT payment').reduce((s,t)=>s+(+t.amount||0),0);
     return {q,sales,out,inp,net:out-inp,paid}; });
-  return `<div class="notice">VAT at 5%. Output VAT comes from issued invoices by invoice date; input VAT from the amounts you enter on bank payments. Quarters here are calendar quarters; check them against your FTA return periods before filing.</div>
-  <div class="card"><div class="card-h"><h3>VAT by quarter</h3></div>${rows.length?`<div class="tblwrap"><table class="tbl"><thead><tr><th>Quarter</th><th class="amt">Taxable sales</th><th class="amt">Output VAT</th><th class="amt">Input VAT</th><th class="amt">Net VAT due</th><th class="amt">VAT paid (bank)</th></tr></thead><tbody>${rows.map(r=>`<tr><td><b>${esc(r.q.replace('-',' '))}</b></td><td class="amt">${esc(money(r.sales))}</td><td class="amt">${esc(money(r.out))}</td><td class="amt">${esc(money(r.inp))}</td><td class="amt"><b>${esc(money(r.net))}</b></td><td class="amt">${esc(money(r.paid))}</td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">No invoices or bank transactions yet.</div>'}</div>`;
+  return `<div class="notice">VAT at 5%. Output VAT comes from issued invoices by invoice date; input VAT from the amounts you enter on bank payments. VAT registered from 1 Sep 2026 (TRN 105518800500003). Periods follow the FTA certificate: Mar–May, Jun–Aug, Sep–Nov, Dec–Feb; each return is due 28 days after the period ends.</div>
+  <div class="card"><div class="card-h"><h3>VAT by return period</h3></div>${rows.length?`<div class="tblwrap"><table class="tbl"><thead><tr><th>Period</th><th class="amt">Taxable sales</th><th class="amt">Output VAT</th><th class="amt">Input VAT</th><th class="amt">Net VAT due</th><th class="amt">VAT paid (bank)</th></tr></thead><tbody>${rows.map(r=>`<tr><td><b>${esc(vatLabel(r.q))}</b><div class="sub">Return due ${esc(dmy(vatDue(r.q)+'T08:00:00Z'))}</div></td><td class="amt">${esc(money(r.sales))}</td><td class="amt">${esc(money(r.out))}</td><td class="amt">${esc(money(r.inp))}</td><td class="amt"><b>${esc(money(r.net))}</b></td><td class="amt">${esc(money(r.paid))}</td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">No invoices or bank transactions yet.</div>'}</div>`;
 }
 function finPartners(){
   const xs=Object.values(partnerTx).sort((a,b)=>(b.date||'').localeCompare(a.date||''));
