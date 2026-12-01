@@ -22,9 +22,9 @@ export const updates = [
     icon: IconNames.MODULE,
     description:
       "This Innovation Release of EDB Postgres® AI Hybrid Manager adds project-level resource quotas, control plane recovery, backup-failure alerts that cover AWS RDS, and a ClickHouse-backed metrics and alerting backend.",
-    url: "/edb-postgres-ai/innovation-release/hybrid-manager/",
+    url: "/edb-postgres-ai/latest/hybrid-manager/",
     moreUrl:
-      "/edb-postgres-ai/innovation-release/hybrid-manager/release_notes/hm_2026.11.0_rel_notes/",
+      "/edb-postgres-ai/latest/hybrid-manager/release_notes/hm_2026.11.0_rel_notes/",
   },
   {
     title:
