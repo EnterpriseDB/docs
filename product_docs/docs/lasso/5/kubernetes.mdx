@@ -1,12 +1,12 @@
 ---
 title: "Lasso on Kubernetes"
 navTitle: "Kubernetes"
-description: "Install Lasso in a Kubernetes cluster with the edb-lasso Helm chart, enrol database clusters, and request scans."
+description: "Install Lasso in a Kubernetes cluster with the edb-lasso Helm chart, enroll database clusters, and request scans."
 ---
 
 In Kubernetes, Lasso runs as a read-only pod installed with the `edb-lasso` Helm chart, for
 database clusters managed by **CloudNativePG**, **EDB Postgres for Kubernetes** (PG4K) or **EDB
-Postgres Distributed for Kubernetes** (PGD), including on **Hybrid Manager**. It scans on request
+Postgres Distributed for Kubernetes** (PGD), including on **Hybrid Manager (HM)**. It scans on request
 and, optionally, monitors continuously, and sends what it collects to Systems Insights. The chart
 and the image (`docker.enterprisedb.com/pgai-platform/lasso5`) are published to EDB's
 `pgai-platform` repository. To run Lasso on a server or VM instead, see
@@ -17,8 +17,8 @@ You don't write a configuration file: the chart generates it from its values (se
 [Helm chart values](helm-chart-values).
 
 Contents: [How it works](#how-it-works) · [Requirements](#requirements) ·
-[Install](#install) · [Enrol](#enrol-a-database-cluster) ·
-[Unenrol](#unenrol) · [Scans](#scans) · [Monitoring](#continuous-monitoring) ·
+[Install](#install) · [Enroll](#enroll-a-database-cluster) ·
+[Unenroll](#unenroll) · [Scans](#scans) · [Monitoring](#continuous-monitoring) ·
 [Scope and credentials](#scope-and-credentials) · [Permissions](#permissions) · [Upgrade and uninstall](#upgrade-and-uninstall) ·
 [Air-gapped and GitOps](#air-gapped-and-gitops) ·
 [Troubleshooting](#troubleshooting) · [Known limits](#known-limits)
@@ -33,8 +33,8 @@ Contents: [How it works](#how-it-works) · [Requirements](#requirements) ·
   nodes and operators.
 - **Read-only:** Kubernetes through the API; databases as a `lasso` role in
   `pg_monitor` (and `bdr_monitor` for PGD), over TLS, verifying the server.
-- **Enrolment** gives lasso a database login per cluster, using your access.
-  Without it, lasso collects only the cluster's Kubernetes objects.
+- **Enrollment** gives Lasso a database login per cluster, using your access.
+  Without it, Lasso collects only the cluster's Kubernetes objects.
 - **Results** go to Systems Insights with your company token, or are kept for
   download where there's no internet access.
 
@@ -42,12 +42,12 @@ Contents: [How it works](#how-it-works) · [Requirements](#requirements) ·
 
 | | |
 |---|---|
-| Kubernetes | Tested on 1.34–1.36 (kind, EKS) and Hybrid Manager 2026.5. OpenShift is untested. |
+| Kubernetes | Tested on 1.34–1.36 in kind and Amazon Elastic Kubernetes Service (EKS), and on HM 2026.5. OpenShift is untested. |
 | Helm | 3.14 or later (or [render it](#air-gapped-and-gitops)). |
-| Access | Cluster admin for the install: it creates a CRD and a ClusterRole. See [Permissions](#permissions) for enrolling and scanning. |
-| Tokens | Your **EDB subscription token** (chart and image) and **company token** (**Set up lasso**, in the **Collections** tab of your company's page in Systems Insights). |
-| Tools | `kubectl`, `helm`, and `openssl` to make enrolment passwords. |
-| Network, from lasso's pod | The Kubernetes API; database pods on 5432; operators' metrics on 8080; Systems Insights over HTTPS, unless air-gapped. The chart adds NetworkPolicies where namespaces restrict ingress; on EKS they apply only with the VPC CNI's network policy agent on. |
+| Access | Cluster admin for the install: it creates a custom resource definition (CRD) and a ClusterRole. See [Permissions](#permissions) for enrolling and scanning. |
+| Tokens | Your **EDB subscription token** (chart and image) and **company token** (**Set up Lasso**, in the **Collections** tab of your company's page in Systems Insights). |
+| Tools | `kubectl`, `helm`, and `openssl` to make enrollment passwords. |
+| Network, from Lasso's pod | The Kubernetes API; database pods on 5432; operators' metrics on 8080; Systems Insights over HTTPS, unless air-gapped. The chart adds NetworkPolicies where namespaces restrict ingress; on EKS they apply only with the Amazon VPC CNI network policy agent on. |
 
 ## Install
 
@@ -73,17 +73,19 @@ kubectl -n lasso-system rollout status deployment/lasso
 kubectl -n lasso-system exec deploy/lasso -- lasso5 --version
 ```
 
+Note the following about the install command:
+
 - Your own Secrets keep tokens out of Helm values and Git; or pass
   `--set companyToken=... --set registryToken=...` and the chart creates them
   as `lasso-token` and `lasso-registry`: don't give your own those names.
 - `tags: {env: prod}` tags the Kubernetes cluster in Systems Insights. Lasso
-  adds `provider`, `distribution` and `platform` (`hybrid-manager`) itself.
+  adds `provider`, `distribution`, and `platform` (`hybrid-manager`) itself.
 
-Then [enrol the database clusters](#enrol-a-database-cluster) to collect
+Then [enroll the database clusters](#enroll-a-database-cluster) to collect
 from, and [request a scan](#scans) or
 [turn on monitoring](#continuous-monitoring).
 
-## Enrol a database cluster
+## Enroll a database cluster
 
 1. **List it** in a values file and upgrade. With `passwordSecret: generate`
    the chart also makes the password for Lasso's role, a Secret
@@ -104,7 +106,7 @@ from, and [request a scan](#scans) or
    helm upgrade lasso enterprisedb-edbpgai/edb-lasso -n lasso-system --reuse-values -f enroll.yaml
    ```
 
-   Enrol a cluster once it's running: its CA is copied at this upgrade.
+   Enroll a cluster once it's running: its certificate authority (CA) is copied at this upgrade.
    `enroll.defaults.passwordSecret: generate` applies it to every cluster.
 
 2. **Only if you manage the Secret yourself**, without
@@ -123,7 +125,7 @@ from, and [request a scan](#scans) or
    To change it, delete the Secret and create it again.
 
 3. **Only where the operator has no `DatabaseRole`** (PGD, PG4K before
-   1.30, Hybrid Manager, and CloudNativePG without that API): add the role to
+   1.30, HM, and CloudNativePG without that API): add the role to
    the cluster's manifest, as the install notes also show. Its
    `passwordSecret` is the Secret from step 1 or 2, always named
    `lasso-<cluster>`: here, `lasso-shop-db`.
@@ -151,16 +153,16 @@ The chart detects the operator and `DatabaseRole` support; override with
 **The CA certificate is copied once**, when the chart is installed or
 upgraded. Lasso trusts the CA's key, not that copy's dates: the operators
 renew their CA on the same key, so renewals need nothing. Upgrade the release
-again only when the cluster gets a new CA, e.g. it or its CA Secret was
+again only when the cluster gets a new CA, for example, it or its CA Secret was
 recreated, or it moved to a CA of your own.
 
 **Options per cluster:**
 
-- `auth: certificate`: the operator issues lasso a client certificate; no
+- `auth: certificate`: the operator issues Lasso a client certificate; no
   password. Needs `DatabaseRole` and `hostssl all lasso all cert` in the
   Cluster's `spec.postgresql.pg_hba`.
 - **Teams enrolling their own clusters** without cluster-wide rights use an
-  enrolment-only release in their namespace, with a values file listing their
+  enrollment-only release in their namespace, with a values file listing their
   own clusters:
 
   ```yaml
@@ -178,17 +180,17 @@ recreated, or it moved to a CA of your own.
   helm install lasso-enroll enterprisedb-edbpgai/edb-lasso -n billing -f billing-enroll.yaml
   ```
 
-**Replica clusters** (a CNPG cluster replicating from another) take their
+**Replica clusters** (a CloudNativePG (CNPG) cluster replicating from another) take their
 roles from their source, so a role made for the replica is never created.
-Enrol the source first, then the replica with `role: manifest` and no manifest
+Enroll the source first, then the replica with `role: manifest` and no manifest
 change, and give the replica's Secret `lasso-<replica>` the source's `lasso`
 password.
 
-**On Hybrid Manager**, editing a database in the portal removes lasso's role
+**On HM**, editing a database in the portal removes Lasso's role
 from its manifest. The role stays in the database and collection continues,
 but password changes no longer apply: add the role back after changing it.
 
-## Unenrol
+## Unenroll
 
 1. Remove the cluster from `enroll.clusters`, and from `monitor.clusters` if
    you set it, then `helm upgrade`.
@@ -196,10 +198,10 @@ but password changes no longer apply: add the role back after changing it.
    - If it was the last one and monitoring is on, also set
      `monitor.enabled=false`: monitoring needs a cluster.
 2. Drop the role:
-   - with `DatabaseRole`: the operator drops it;
-   - in the manifest: set the role's `ensure: absent`, wait until it's
-     dropped, then remove it;
-   - on Hybrid Manager, if the portal already removed it from the manifest:
+   - With `DatabaseRole`: the operator drops it.
+   - In the manifest: set the role's `ensure: absent`, wait until it's
+     dropped, then remove it.
+   - On HM, if the portal already removed it from the manifest:
      `DROP ROLE lasso;` as a superuser.
 3. Delete the password Secret: `kubectl -n shop delete secret lasso-shop-db`.
    With `passwordSecret: generate`, the upgrade already did.
@@ -241,14 +243,14 @@ scan-7qk2f   ["shop/shop-db"]   deep    upload   Succeeded   0          3m
 | Field | Description |
 |---|---|
 | `spec.clusters` | Required. Database clusters to scan, as `namespace/name` of Clusters or PGD groups. |
-| `spec.depth` | `deep` (default, full catalogs) or `shallow`. See [Data Collection Depths](data-collection). |
+| `spec.depth` | `deep` (default, full catalogs) or `shallow`. See [Data collection depths](data-collection). |
 | `spec.output` | `upload` (default) sends the result to Systems Insights. `file` keeps it in Lasso, to [download](#download-a-scans-result). |
 
 The status has:
 
-- `phase`: `Pending`, `Running`, `Succeeded` or `Failed`;
-- `collectionId`, as Systems Insights shows it;
-- `warnings`: parts lasso couldn't collect (its log in Systems Insights says why);
+- `phase`: `Pending`, `Running`, `Succeeded`, or `Failed`.
+- `collectionId`, as Systems Insights shows it.
+- `warnings`: parts Lasso couldn't collect (its log in Systems Insights says why).
 - `message`: why it failed, that it succeeded with warnings, or that a
   restart interrupted it.
 
@@ -273,7 +275,7 @@ kill $forward
 Upload the file from your company's page in Systems Insights, or read it
 locally (see [Collection payload](payload)). Results are kept for a
 week (`results.retention`, default `168h`) in the pod's temporary storage, so
-they are lost if the pod is replaced: download them promptly.
+they're lost if the pod is replaced: download them promptly.
 
 ## Continuous monitoring
 
@@ -281,12 +283,14 @@ they are lost if the pod is replaced: download them promptly.
 helm upgrade lasso enterprisedb-edbpgai/edb-lasso -n lasso-system --reuse-values --set monitor.enabled=true
 ```
 
+When monitoring is on:
+
 - Enrolled clusters get telemetry every minute and a deep scan every night
   (`monitor.schedule.telemetry`, `monitor.schedule.deep_scan`, cron). Each
-  change restarts lasso.
+  change restarts Lasso.
 - A database not answering within `concurrency.telemetryTimeout` (50s) is
   left out of that minute.
-- To monitor only some clusters, another release's enrolments, or a cluster's
+- To monitor only some clusters, another release's enrollments, or a cluster's
   Kubernetes objects without enrolling it, list them:
   `--set 'monitor.clusters={shop/shop-db}'`.
 
@@ -301,7 +305,7 @@ helm upgrade lasso enterprisedb-edbpgai/edb-lasso -n lasso-system --reuse-values
 In Kubernetes, Lasso discovers what to collect from the cluster it runs in, rather than from
 listed services. The chart writes its configuration (`environment.type: kubernetes`); the keys
 below are what the chart's `clusterName`, `credentialsSecretPattern`, `tags` and
-`monitor.clusters` settings become; `monitor.clusters` defaults to the clusters the release enrols.
+`monitor.clusters` settings become; `monitor.clusters` defaults to the clusters the release enrolls.
 
 ```yaml
 environment:
@@ -339,7 +343,7 @@ level only, and listed as such in the cluster's `database_clusters`.
 
 | Where | What |
 |---|---|
-| Cluster-wide | get/list/watch namespaces, pods, nodes, services, endpoints, events, volumes and claims, storage classes, workloads, webhook configurations, cluster roles and bindings, CNPG / PG4K / PGD resources; get/list Hybrid Manager's `hybridcontrolplanes`; get `nodes/proxy`, `pods/proxy` (pod usage from the kubelet, operator metrics) |
+| Cluster-wide | get/list/watch namespaces, pods, nodes, services, endpoints, events, volumes and claims, storage classes, workloads, webhook configurations, cluster roles and bindings, and CNPG / PG4K / PGD resources; get/list `hybridcontrolplanes` in HM; get `nodes/proxy`, `pods/proxy` (pod usage from the kubelet, operator metrics) |
 | `lasso-system` | ScanRequests: read, update status |
 | Each enrolled namespace | Its own Secret `lasso-<cluster>` (or `-client-cert`) and ConfigMaps |
 
@@ -349,8 +353,8 @@ No other Secrets, no pod logs, no writes.
 
 | Who | Needs |
 |---|---|
-| Installs lasso | Cluster admin: it creates a CRD and a ClusterRole, and with `operatorNetworkPolicy: auto` lists Deployments cluster-wide and creates NetworkPolicies in operators' namespaces. |
-| Enrols a cluster | In its namespace: create the objects above (including `DatabaseRole`s and NetworkPolicies) and the Secret; list NetworkPolicies; read the CA Secret and the Cluster or PGDGroup; with `role: manifest`, edit it. |
+| Installs Lasso | Cluster admin: it creates a CRD and a ClusterRole, and with `operatorNetworkPolicy: auto` lists Deployments cluster-wide and creates NetworkPolicies in operators' namespaces. |
+| Enrolls a cluster | In its namespace: create the objects above (including `DatabaseRole`s and NetworkPolicies) and the Secret; list NetworkPolicies; read the CA Secret and the Cluster or PGDGroup; with `role: manifest`, edit it. |
 | Starts scans | Role `lasso-scan-requester` in `lasso-system`. |
 | Downloads kept results | Role `lasso-result-reader` in `lasso-system`. |
 
@@ -364,20 +368,22 @@ helm repo update
 helm upgrade lasso enterprisedb-edbpgai/edb-lasso -n lasso-system --reuse-values
 ```
 
+When you upgrade, note the following:
+
 - `--reuse-values` skips new settings' defaults: `--set` them, or use
   `--reset-then-reuse-values`.
 - **From 0.5 or earlier** (chart-generated passwords): keep each Secret, then
   upgrade with `--reset-then-reuse-values`:
   `kubectl -n shop annotate secret lasso-shop-db helm.sh/resource-policy=keep`.
 
-`helm uninstall lasso -n lasso-system` removes lasso and its enrolments, with
+`helm uninstall lasso -n lasso-system` removes Lasso and its enrollments, with
 their `DatabaseRole` roles, and keeps:
 
-- the ScanRequest CRD (`kubectl delete crd scanrequests.lasso.enterprisedb.com`);
-- the `lasso-system` namespace, with the Secrets you created there;
-- the password Secrets you created;
-- other teams' enrolment releases;
-- roles in manifests ([Unenrol](#unenrol)).
+- The ScanRequest CRD (`kubectl delete crd scanrequests.lasso.enterprisedb.com`).
+- The `lasso-system` namespace, with the Secrets you created there.
+- The password Secrets you created.
+- Other teams' enrollment releases.
+- Roles in manifests ([Unenroll](#unenroll)).
 
 ## Air-gapped and GitOps
 
@@ -392,14 +398,14 @@ their `DatabaseRole` roles, and keeps:
    [download their results](#download-a-scans-result).
 4. Upload the `.json.gz` files from your company's page in Systems Insights.
 
-**Rendered (`helm template`, Argo CD):** the chart can't look anything up.
+**Rendered (`helm template`, Argo CD):** the chart can't look anything up:
 
 - Per cluster, set `operator`, `role`, `networkPolicy` (`true`/`false`) and
   `serverCA`, its CA certificate:
   `kubectl -n shop get secret shop-db-ca -o jsonpath='{.data.ca\.crt}' | base64 -d`.
 - Keep the default `passwordSecret: existing`.
 - Operator metrics policies aren't rendered: where an operator's namespace
-  restricts ingress, allow lasso's pod to its port 8080 yourself.
+  restricts ingress, allow Lasso's pod to its port 8080 yourself.
 - `existingTokenSecret` and `imagePullSecrets` keep tokens out of Git.
 
 ## Troubleshooting
@@ -409,21 +415,23 @@ their `DatabaseRole` roles, and keeps:
 | ScanRequest stays `Pending` | Lasso isn't running, or is busy with an earlier one: `kubectl -n lasso-system logs deploy/lasso`. |
 | ScanRequest `Failed`, about uploading | Wrong `uploadUrl` or company token, or Systems Insights unreachable. |
 | Systems Insights shows a cluster not enrolled | Not in `enroll.clusters`, its Secret is missing, or (manifest roles) the role isn't in the manifest. |
-| Instances down: *connection timeout* | A NetworkPolicy or service mesh blocks 5432: set `networkPolicy: true`, or admit lasso to the mesh. |
+| Instances down: *connection timeout* | A NetworkPolicy or service mesh blocks 5432: set `networkPolicy: true`, or admit Lasso to the mesh. |
 | Instances down: *no credentials* | The Secret `lasso-<cluster>` is missing: create it again. |
-| Instances down: *password authentication failed* | The operator didn't apply the Secret's password: on Hybrid Manager, add the role to the manifest again. |
+| Instances down: *password authentication failed* | The operator didn't apply the Secret's password: on HM, add the role to the manifest again. |
 | Warning: *operator metrics endpoint … deadline exceeded* | A NetworkPolicy blocks the operator's metrics port: upgrade with `operatorNetworkPolicy: auto`, or allow it yourself. |
-| Log: *connected without verifying the server* | No CA ConfigMap, e.g. rendered without `serverCA`. |
+| Log: *connected without verifying the server* | No CA ConfigMap, for example, rendered without `serverCA`. |
 | Instances down: *not signed by the enrolled CA's key* | The cluster has a new CA: upgrade the release (rendered: update `serverCA`). |
 | Log: *permission denied* on some catalogs | Expected; see below. |
 
 ## Known limits
 
+Lasso has these limits:
+
 - Not collected: catalogs needing more than `pg_monitor` (`pg_authid`,
   `pg_hba_file_rules`, `pg_file_settings`, `pg_config`, `pg_subscription`...)
   and file-based sections (configuration files, `pg_controldata`, server logs).
 - Kept results live in the pod's temporary storage.
-- Strict-mTLS service meshes can block lasso's database connections.
+- Strict-mTLS service meshes can block Lasso's database connections.
 - Certificate logins need `DatabaseRole`.
-- On Hybrid Manager, lasso's role leaves the manifest when the portal changes
-  the database ([above](#enrol-a-database-cluster)).
+- On HM, Lasso's role leaves the manifest when the portal changes
+  the database ([above](#enroll-a-database-cluster)).
