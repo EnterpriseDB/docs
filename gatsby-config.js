@@ -92,6 +92,10 @@ const sourceToPluginConfig = {
     name: "edb_plugin_for_cnpg",
     path: "product_docs/docs/edb_plugin_for_cnpg",
   },
+  "migration-studio": {
+    name: "migration-studio",
+    path: "product_docs/docs/migration-studio",
+  },
   efm: { name: "efm", path: "product_docs/docs/efm" },
   epas: { name: "epas", path: "product_docs/docs/epas" },
   pgd: { name: "pgd", path: "product_docs/docs/pgd" },

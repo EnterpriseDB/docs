@@ -56,6 +56,11 @@ const products = {
     shortName: "Vector Plus",
     iconName: IconNames.EDB_POSTGRES_AI_LOOP_BLACK,
   },
+  "migration-studio": {
+    name: "EDB Migration Studio",
+    shortName: "Migration Studio",
+    iconName: IconNames.EDB_MIGRATION_PORTAL,
+  },
   pgd: {
     name: "EDB Postgres® AI Distributed",
     shortName: "PG AI Distributed",
