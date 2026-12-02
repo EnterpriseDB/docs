@@ -196,6 +196,11 @@ const products = {
     shortName: "WHPG Copy",
     iconName: IconNames.WHPG,
   },
+  "whpg-support": {
+    name: "WarehousePG Support",
+    shortName: "WHPG Support",
+    iconName: IconNames.WHPG,
+  },
   clickhouse: {
     name: "EDB Postgres AI for ClickHouse® Server Builds",
     shortName: "Server Builds",
