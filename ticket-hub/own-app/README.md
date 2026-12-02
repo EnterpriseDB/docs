@@ -51,6 +51,22 @@ The 223 tickets are already in Supabase. To bring over everything else (invoices
 3. Tick **"Also replace the records that differ"**, then choose *Restore* and *Confirm*.
 4. Check the totals in Finance against the old hub.
 
+## Connect Airtable (read only, same as the claude.ai hub)
+
+The hub reads your Airtable tickets through Airtable's own MCP service, the same route Claude uses,
+so interface-only access works. The function `airtable` (already deployed) allows only the read tools
+`list_bases`, `list_tables_for_base`, `list_records_for_table`, `list_records_for_page` and
+`list_pages_for_base`. It cannot change anything in Airtable. Only Admin and Office logins can use it.
+
+1. In Airtable: go to airtable.com/create/tokens → **Create token**. Scopes: `data.records:read` and
+   `schema.bases:read` only. Access: add **Kohler UAE Service Ticket Manager**. Copy the token.
+2. In Supabase: **Edge Functions → Secrets → Add new secret**. Name `AIRTABLE_TOKEN`, value: the token.
+   Never paste the token into a chat.
+3. In the new site, go to **Administration → Integrations → Airtable → Sync now**.
+
+If Airtable does not list the base when you create the token (this can happen with interface-only access),
+ask the base owner to give your Airtable account read access to the base, then create the token again.
+
 ## Adding staff
 
 1. Staff open the site and choose **New staff? Create a login**, then confirm their email.
@@ -65,5 +81,6 @@ The 223 tickets are already in Supabase. To bring over everything else (invoices
 | Logins | Email + password, plus the hub's own PIN (no device approval needed: the email login already protects each account) |
 | Photos | Stored privately in Supabase Storage (bucket `evidence`) |
 | "Draft note with Claude" button | Hidden (needs an Anthropic API key) |
-| Airtable / Xero live connection | Not connected. Use *Import tickets from a file* (CSV/Excel) and *Send invoices to Xero* (CSV export) |
+| Airtable | **Same as the claude.ai hub**, read only, through the Supabase function `airtable` (see *Connect Airtable* below) |
+| Xero live check | Only in the claude.ai hub. *Send invoices to Xero* (CSV export) works the same |
 | Phone reminders on the 1st and 16th | A billing-day banner on the Dashboard for 5 days after each cycle closes; not pushed to the phone |

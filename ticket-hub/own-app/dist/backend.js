@@ -190,7 +190,21 @@ const downloads = {
   }
 };
 
-window.claude = { use: n => ({ db, user, assets, downloads }[n] || null) };
+// Connectors: Airtable goes through the read-only Supabase function "airtable" (same tools and
+// results as the claude.ai connector). Other connectors are not available on the own website.
+const mcp = {
+  async callTool(server, tool, input){
+    if (server !== 'Airtable'){ const e = new Error(server + ' is only connected in the claude.ai hub.'); e.code = 'server_not_connected'; throw e; }
+    const { data, error } = await sb.functions.invoke('airtable', { body: { tool, input: input || {} } });
+    if (error){
+      let msg = error.message || 'Airtable is not reachable';
+      try { const b = error.context && await error.context.json(); if (b && b.message) msg = b.message; } catch (_) {}
+      const e = new Error(msg); e.code = 'tool_error'; throw e;
+    }
+    return { payload: (data && data.payload) || {} };
+  }
+};
+window.claude = { use: n => ({ db, user, assets, downloads, mcp }[n] || null) };
 
 /* ---------- sign-in screen ---------- */
 const $ = s => document.querySelector(s);
