@@ -1112,7 +1112,7 @@ function fails(){ let f={id:uid(),count:0,until:0}; try{ const x=JSON.parse(loca
 function setFails(f){ try{ localStorage.setItem(FAIL_KEY,JSON.stringify(f)); }catch(e){}
   if(db&&uid()&&pinDoc&&pinDoc.hash){ const cur=pinDoc.fails||{}; if((+cur.count||0)===(+f.count||0)&&(+cur.until||0)===(+f.until||0)) return; pinDoc=Object.assign({},pinDoc,{fails:{count:f.count,until:f.until}}); db.doc('pins/'+uid()).set(pinDoc).catch(()=>{}); } }
 async function loadPin(){ if(!uid()){ pinDoc=null; return render(); } try{ const sn=await db.doc('pins/'+uid()).get(); pinDoc=sn.exists?sn.data():null; }catch(e){ pinDoc=null; } render(); }
-function startSession(keep){ unlock={id:uid(),until:Date.now()+SESSION_MS}; lastAct=Date.now(); for(const st of stores2()){ try{ st.removeItem(UNLOCK_KEY); }catch(e){} } try{ (keep?localStorage:sessionStorage).setItem(UNLOCK_KEY,JSON.stringify(unlock)); }catch(e){} }
+function startSession(keep){ unlock={id:uid(),until:Date.now()+SESSION_MS}; lastAct=Date.now(); setTimeout(()=>{ try{ scheduleFinAuto(); }catch(e){} },800); for(const st of stores2()){ try{ st.removeItem(UNLOCK_KEY); }catch(e){} } try{ (keep?localStorage:sessionStorage).setItem(UNLOCK_KEY,JSON.stringify(unlock)); }catch(e){} }
 function signOut(reason){ if(signedIn()) logAction('Signed out',reason?{detail:reason}:{}); unlock=null; signStep='pin'; pendSecret=''; for(const st of stores2()){ try{ st.removeItem(UNLOCK_KEY); }catch(e){} } signErr=reason||''; pinDoc=undefined; modal=null; render(); }
 /* ---------- approved devices (replaces the authenticator app) ----------
    Each phone/computer has a random device key kept in this browser. Only its SHA-256 hash is stored:
@@ -2087,7 +2087,7 @@ function quickStmtCard(){ if(!can('finance')||!canPdf()) return '';
     <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn primary" data-qspdf="${qsSel}">${svg('doc',16)}Statement PDF</button><button class="btn icobtn" data-qswa="${qsSel}" title="Send statement on WhatsApp" aria-label="Send statement on WhatsApp">${ico('wa',18)}</button></div></div></div>`; }
 function nextInvHtml(){
   if(!can('finance')) return '';
-  const mode=FS().autoNumber==='half'?'half':FS().autoNumber==='ticket'?'month':'month', p=periodOf(todayDxb(),mode==='ticket'?'month':mode), no=nextInvoiceNo();
+  const mode=FS().autoNumber==='half'?'half':FS().autoNumber==='ticket'?'month':'month', p=periodOf(todayDxb(),mode==='ticket'?'month':mode), no=(cycleInv(todayDxb())||{}).invoiceNo||nextInvoiceNo();
   const ready=unbilled().filter(v=>ticketDate(v)<=p.end), lines=ready.map(v=>({v,c:ticketCharge(v)})), net=r2(lines.reduce((a,x)=>a+x.c.net,0)), vat=r2(net*0.05);
   const waiting=[]; // every ticket created in the cycle is billed, completed or not
   const miss=lines.filter(x=>x.c.missing);
@@ -2756,10 +2756,12 @@ function financeView(){
 }
 const CAT_RULES=[[/adnoc|enoc|eppco|emarat|petrol|fuel|salik|parking|rta|careem|uber|taxi/,'Transport & fuel'],[/salary|salaries|wps|payroll|wages/,'Salaries & wages'],[/charge|fee|commission|vat on fee|service chg/,'Bank charges'],[/dewa|sewa|addc|fewa|rent|ejari/,'Rent & utilities'],[/etisalat|\bdu\b|e&|internet|mobile/,'Telephone & internet'],[/visa|immigration|gdrfa|amer|tasheel|mohre|labour|tawjeeh|emirates id|license|licence|ded\b/,'Government, visa & licence'],[/fta|vat return|vat payment/,'VAT payment'],[/transfer to own|own account|internal transfer|trf to|transfer from/,'Transfer between accounts'],[/hardware|ace |danube|plumbing|electrical|spare|material/,'Parts & materials']];
 const descKey=d=>String(d||'').toLowerCase().replace(/[0-9]+/g,' ').replace(/[^a-z ]/g,' ').split(/\s+/).filter(Boolean).slice(0,3).join(' ');
+// a receipt is already accounted for when an invoice was marked paid by hand ("paid other") for the same amount within a few days
+function rcptCovered(t){ if(!(+t.amount>0)||t.invoiceNo) return false; if(t.covers||t.paysOutside) return true; const dt=new Date((t.date||'')+'T00:00:00Z').getTime(); return Object.values(invoices).some(i=>!isCredit(i)&&Math.abs((+i.paidOther||0)-(+t.amount))<1.005&&i.paidDate&&Math.abs(new Date(i.paidDate+'T00:00:00Z').getTime()-dt)<=6*864e5); }
 function guessTx(t){
   const d=String(t.desc||'').toLowerCase(), out={};
   if(+t.amount>0){
-    const m=String(t.desc+' '+(t.ref||'')).toUpperCase().match(/Z?RA[\s\-_]?\d{3,5}/g)||[]; const hit=m.map(x=>Object.values(invoices).find(i=>invKey(i.invoiceNo)===invKey(x))).find(Boolean);
+    const m=String(t.desc+' '+(t.ref||'')).toUpperCase().match(/Z?RA[\s\-_]?\d{3,5}/g)||[]; const hit=m.map(x=>Object.values(invoices).find(i=>invKey(i.invoiceNo)===invKey(x)&&invGross(i)-invPaid(i)>=(+t.amount)-0.01)).find(Boolean); /* never link to an invoice that is already paid: that would count the payment twice */
     const open=Object.values(invoices).filter(i=>['open','overdue'].includes(invoiceState(i).k)&&Math.abs(invGross(i)-invPaid(i)-(+t.amount))<0.01);
     const inv=hit||(open.length===1?open[0]:null);
     if(inv){ out.invoiceNo=inv.invoiceNo; out.category='Customer receipt'; return out; }
@@ -2772,14 +2774,14 @@ function guessTx(t){
   return out;
 }
 async function autoSort(){
-  let n=0, m=0; for(const t of BTX()){ const need=!t.category||t.category==='Uncategorised'||(+t.amount<0&&t.category==='Supplier bill payment'&&!t.billNo)||(+t.amount>0&&['Customer receipt','Kohler service income'].includes(t.category)&&!t.invoiceNo); if(!need) continue;
+  let n=0, m=0; for(const t of BTX()){ const need=!t.category||t.category==='Uncategorised'||(+t.amount<0&&t.category==='Supplier bill payment'&&!t.billNo)||(+t.amount>0&&['Customer receipt','Kohler service income'].includes(t.category)&&!t.invoiceNo&&!rcptCovered(t)); if(!need) continue;
     const g=guessTx(t); if(t.category&&t.category!=='Uncategorised') delete g.category; if(!Object.keys(g).length) continue; const d=Object.assign({},t,g,{autoSorted:true}); delete d.id; await saveDoc('bankTx',t.id,d,bankTx); bankTx[t.id]=Object.assign({id:t.id},d); n++; if(g.invoiceNo) m++; }
   logAction('Sorted bank lines automatically',{detail:n+' lines, '+m+' matched to invoices'}); toast(n?n+' line'+(n>1?'s':'')+' sorted'+(m?', '+m+' matched to invoices':''):'Nothing more could be sorted automatically — pick a category on the remaining lines once and the hub will learn it.');
 }
 function finTodo(){
   const T=finTotals(), inv=Object.values(invoices).filter(i=>!['draft','void'].includes(i.status)), st=inv.map(i=>[i,invoiceState(i)]);
   const over=st.filter(([,x])=>x.k==='overdue'), noamt=st.filter(([,x])=>x.k==='noamt'), tx=BTX();
-  const unsorted=tx.filter(t=>!t.category||t.category==='Uncategorised'), unmatched=tx.filter(t=>+t.amount>0&&['Customer receipt','Kohler service income'].includes(t.category)&&!t.invoiceNo);
+  const unsorted=tx.filter(t=>!t.category||t.category==='Uncategorised'), unmatched=tx.filter(t=>+t.amount>0&&['Customer receipt','Kohler service income'].includes(t.category)&&!t.invoiceNo&&!rcptCovered(t));
   const lastSt=Object.values(statements).sort((a,b)=>b.month.localeCompare(a.month))[0];
   const noRate=Object.values(visits).filter(v=>v.billingRef&&rateRows()&&ticketCharge(v).missing);
   const todo=[];
@@ -2787,7 +2789,7 @@ function finTodo(){
   if(over.length) todo.push(['bad',over.length+' invoice'+(over.length>1?'s':'')+' overdue',money(over.reduce((a,[i])=>a+invGross(i)-invPaid(i),0))+' to collect. When money arrives, press Mark paid.',`<button class="btn" data-gofin="invoices:overdue">See them</button>`]);
   const drafts=Object.values(invoices).filter(i=>i.status==='draft'&&!isCredit(i)); if(drafts.length) todo.push(['warn',drafts.length+' draft invoice'+(drafts.length>1?'s':'')+' to check',drafts.slice(0,4).map(i=>i.invoiceNo+' '+money(invGross(i))).join(' · ')+'. Press Issue when it is right.',`<button class="btn primary" data-gofin="invoices:draft">Check &amp; issue</button>`]);
   const bd=openBills().filter(b=>(b.dueDate||'')<=addDays(todayDxb(),7)); if(bd.length) todo.push([bd.some(b=>billState(b).k==='overdue')?'bad':'warn',bd.length+' supplier bill'+(bd.length>1?'s':'')+' due within 7 days',money(bd.reduce((s,b)=>s+billTotal(b)-billPaid(b),0))+' to pay.',`<button class="btn" data-gofin="bills">See bills</button>`]);
-  const ub=unbilled(); if(ub.length) todo.push(['warn',ub.length+' completed ticket'+(ub.length>1?'s':'')+' not invoiced',(pricingOn()?money(ub.reduce((a,v)=>a+ticketCharge(v).net,0))+' + VAT · ':'')+(autoNumOn()?'They get an invoice number automatically.':'Create the invoice with the next number in one click.'),`<button class="btn" data-gofin="invoices">Invoice now</button>`]);
+  const ub=unbilled(); if(ub.length) todo.push(['warn',ub.length+' ticket'+(ub.length>1?'s':'')+' not invoiced yet',(pricingOn()?money(ub.reduce((a,v)=>a+ticketCharge(v).net,0))+' + VAT · ':'')+(autoNumOn()?'They get an invoice number automatically.':'Create the invoice with the next number in one click.'),`<button class="btn" data-gofin="invoices">Invoice now</button>`]);
   if(noamt.length) todo.push(['warn',noamt.length+' invoice'+(noamt.length>1?'s have':' has')+' no amount',rateRows()?'Their tickets have no emirate on the rate card.':'Fill in the rate card so amounts come in automatically.',`<button class="btn" data-gofin="${rateRows()?'invoices:noamt':'statements'}">Fix</button>`]);
   if(noRate.length) todo.push(['warn',noRate.length+' ticket'+(noRate.length>1?'s':'')+' without an emirate','Set the emirate on '+noRate.slice(0,4).map(v=>tref(v)).join(', ')+' so it can be priced.',`<button class="btn" data-open="${esc(noRate[0].id)}">Open #${esc(noRate[0].id)}</button>`]);
   if(!Object.keys(bankAccounts).length) todo.push(['warn','Add your bank account','Then upload the bank statement (Excel or CSV) each month.',`<button class="btn" data-gofin="bank:newacct">Add account</button>`]);
@@ -2854,8 +2856,8 @@ function cnForm(){
 function unbilledCard(){
   const xs=unbilled(); if(!xs.length) return ''; const sel=fui.ub||(fui.ub=new Set(xs.map(v=>v.id))); const pick=xs.filter(v=>sel.has(v.id));
   const tot=r2(pick.reduce((a,v)=>a+ticketCharge(v).net,0));
-  return `<div class="card"><div class="card-h"><div><h3>Completed work not invoiced</h3><div class="sub">${xs.length} ticket${xs.length>1?'s':''} without a Z invoice number${autoNumOn()?' · numbered automatically ('+esc(FS().autoNumber==='ticket'?'per ticket':FS().autoNumber==='weekly'?'weekly':FS().autoNumber==='half'?'1–15 and 16–end':'monthly')+')':''}</div></div>
-   <button class="btn primary" data-act="billnow" ${pick.length?'':'disabled'}>Create invoice ${esc(nextInvoiceNo())} · ${pick.length} ticket${pick.length===1?'':'s'}${pricingOn()?' · '+esc(money(tot))+' + VAT':''}</button></div>
+  return `<div class="card"><div class="card-h"><div><h3>Tickets not invoiced yet</h3><div class="sub">${xs.length} ticket${xs.length>1?'s':''} without a Z invoice number${autoNumOn()?' · numbered automatically ('+esc(FS().autoNumber==='ticket'?'per ticket':FS().autoNumber==='weekly'?'weekly':FS().autoNumber==='half'?'1–15 and 16–end':'monthly')+')':''}</div></div>
+   <button class="btn primary" data-act="billnow" ${pick.length?'':'disabled'}>${(()=>{ const ex=pick.length?cycleInv(ticketDate(pick[0])||todayDxb()):null; return ex&&pick.every(v=>cycleInv(ticketDate(v)||todayDxb())===ex)?'Add to '+esc(ex.invoiceNo):'Create invoice '+esc(nextInvoiceNo()); })()} · ${pick.length} ticket${pick.length===1?'':'s'}${pricingOn()?' · '+esc(money(tot))+' + VAT':''}</button></div>
    <div class="tblwrap"><table class="tbl"><thead><tr><th style="width:36px"><input type="checkbox" data-uball ${pick.length===xs.length?'checked':''} aria-label="Select all"></th><th>Ticket</th><th>Date</th><th>Site</th><th>Emirate</th><th class="amt">Charge</th></tr></thead><tbody>
    ${xs.map(v=>{ const c=ticketCharge(v); return `<tr><td><input type="checkbox" data-ub="${esc(v.id)}" ${sel.has(v.id)?'checked':''} aria-label="Include ${esc(tref(v))}"></td><td><button class="linkbtn" data-open="${esc(v.id)}">${esc(tref(v))}</button></td><td class="num">${esc(ticketDate(v).split('-').reverse().join('/'))}</td><td>${esc(siteOf(v))}</td><td>${esc(v.region||'—')}</td><td class="amt">${c.missing?'<span class="chip sla-risk">No rate</span>':esc(money(c.net))}</td></tr>`; }).join('')}</tbody></table></div></div>`;
 }
@@ -3197,6 +3199,8 @@ function nextInvoiceNo(skip=0){
   return (s.invPrefix||'ZRA ')+Math.max(mx+1,+s.nextNo||0)+'';
 }
 /* invoice number for a ticket: its own Z invoice number, or the next number it will get when its billing cycle closes */
+function cycleInv(d){ const mode=FS().autoNumber; if(!mode||mode==='off'||mode==='ticket') return null; const m=mode==='half'?'half':mode==='weekly'?'weekly':'month', p=periodOf(d,m);
+  return Object.values(invoices).find(i=>!isCredit(i)&&['draft','issued'].includes(i.status)&&!invLocked(i)&&!(+i.paidOther>0)&&(i.period===p.label||(!i.period&&i.auto&&i.date&&periodOf(i.date,m).key===p.key)))||null; }
 function invFor(v){
   if((v.billingRef||'').trim()) return {no:v.billingRef.trim(),planned:false};
   if(v.status==='cancelled'||billKindOf(v)==='none') return null;
@@ -3204,6 +3208,7 @@ function invFor(v){
   const t=todayDxb(), d=ticketDate(v)||t, m=mode==='half'?'half':mode==='weekly'?'weekly':'month';
   if(mode==='ticket') return {no:nextInvoiceNo(),planned:true,on:'when completed'};
   const p=periodOf(d,m), cur=periodOf(t,m); if(p.key>cur.key) return {no:'',planned:true,on:p.end};
+  const ex=cycleInv(d); if(ex) return {no:ex.invoiceNo,planned:true,on:p.end};
   return {no:nextInvoiceNo(),planned:true,on:cur.end};
 }
 const invOf=no=>{ const k=invKey(no); return Object.values(invoices).find(x=>!isCredit(x)&&invKey(x.invoiceNo)===k)||null; };
@@ -3235,7 +3240,7 @@ async function autoNumberRun(){
   xs.forEach(v=>{ const k=per(ticketDate(v)); if(k.key<cur.key) (groups[k.key]=groups[k.key]||{p:k,list:[]}).list.push(v); });
   for(const k of Object.keys(groups).sort()){ const g=groups[k];
     // one invoice per cycle: a ticket completed late joins its cycle's invoice while that invoice is still open
-    const ex=Object.values(invoices).find(i=>!isCredit(i)&&i.period===g.p.label&&['draft','issued'].includes(i.status)&&!invLocked(i)&&!(+i.paidOther>0));
+    const ex=cycleInv(g.p.key);
     if(ex){ for(const v of g.list){ const n=clone(v); n.billingRef=ex.invoiceNo; n.history=[...(n.history||[])]; await save(n,null); } logAction('Added to cycle invoice',{detail:ex.invoiceNo+' · '+g.list.length+' ticket(s) · '+g.p.label}); made.push(ex.invoiceNo); continue; }
     made.push(await billTickets(g.list,g.p.label,g.p.end)); }
   return made;
@@ -3295,6 +3300,7 @@ const canon=x=>JSON.stringify(x,(k,v)=>v&&typeof v==='object'&&!Array.isArray(v)
 let finAutoBusy=false, finAutoT=null; const finSeen=new Set();
 const finReady=()=>db&&!demo&&loaded&&access()==='admin'&&signedIn()&&['bankAccounts','bankTx','invoices','partnerTx','finSettings','statements','bills'].every(c=>finSeen.has(c));
 function scheduleFinAuto(){ clearTimeout(finAutoT); finAutoT=setTimeout(finAuto,1500); }
+setInterval(()=>{ try{ if(typeof finReady==='function'&&finReady()) scheduleFinAuto(); }catch(e){} },3600000); // billing cycles also close while the hub stays open
 async function finAuto(force){
   if(finAutoBusy||!finReady()) return; finAutoBusy=true; const s=FS(); let made=0, upd=0, upd2=0, stm=[];
   try{
@@ -4568,7 +4574,7 @@ document.addEventListener('click',async e=>{
   if(ds.act==='finmoretabs'){ fui.more=!(fui.more||['recon','vat','partners','controls'].includes(fui.tab)); if(!fui.more&&['recon','vat','partners','controls'].includes(fui.tab)) fui.tab='overview'; render(); return; }
   if(ds.act==='autosort'){ await autoSort(); render(); return; }
   if(ds.gofin){ const [tab,x]=ds.gofin.split(':'); fui.tab=tab; fui.form=null; fui.del=null; if(tab==='invoices'&&x) fui.invStatus=x; if(tab==='bills') bui.st='unpaid'; if(['recon','vat','partners','controls'].includes(tab)) fui.more=true; if(route!=='finance') go('finance'); else render(); if(tab==='bank'&&x==='newacct'){ const b=document.querySelector('[data-act=newacct]'); if(b) b.click(); } return; }
-  if(ds.act==='billnow'){ const xs=unbilled().filter(v=>(fui.ub||new Set()).has(v.id)); if(!xs.length) return; const no=await billTickets(xs,'created by hand'); fui.ub=null; toast('Invoice '+no+' created for '+xs.length+' ticket'+(xs.length>1?'s':'')); scheduleFinAuto(); return; }
+  if(ds.act==='billnow'){ const xs=unbilled().filter(v=>(fui.ub||new Set()).has(v.id)); if(!xs.length) return; const ex=cycleInv(ticketDate(xs[0])||todayDxb()); if(ex&&xs.every(v=>cycleInv(ticketDate(v)||todayDxb())===ex)){ for(const v of xs){ const n=clone(v); n.billingRef=ex.invoiceNo; n.history=[...(n.history||[])]; await save(n,null); } logAction('Added to cycle invoice',{detail:ex.invoiceNo+' · '+xs.length+' ticket(s)'}); fui.ub=null; toast(xs.length+' ticket'+(xs.length>1?'s':'')+' added to '+ex.invoiceNo); scheduleFinAuto(); return; } const no=await billTickets(xs,'created by hand'); fui.ub=null; toast('Invoice '+no+' created for '+xs.length+' ticket'+(xs.length>1?'s':'')); scheduleFinAuto(); return; }
   if(ds.rcptpdf){ await receiptPdf(ds.rcptpdf); return; }
   if(ds.invpdf){ await invoicePdf(ds.invpdf); return; }
   if(ds.invissue){ const i=invoices[ds.invissue]; if(!i) return; if(!invGross(i)){ toast('Enter the amount before issuing.'); return; } const d=Object.assign({},i,{status:'issued',locked:true,issuedAt:new Date().toISOString()}); delete d.id; await saveDoc('invoices',i.id,d,invoices); logAction('Issued invoice',{detail:i.invoiceNo+' · '+money(invGross(i))}); toast(i.invoiceNo+' issued and locked'); return; }
