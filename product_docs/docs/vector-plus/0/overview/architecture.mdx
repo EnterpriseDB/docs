@@ -11,9 +11,11 @@ Vector Plus provides a single Postgres index access method, `ivfplus`. It's buil
 
 Searching every row against a query vector would be accurate but slow at scale, so `ivfplus` clusters rows into groups, called lists, when the index is built, then only scans the lists closest to the query at search time.
 
-The index is either flat (one level of lists) or two-level (lists are themselves grouped into a smaller set of top-level clusters, searched first to find which lists to scan). Which one you get is automatic: a table crosses into the two-level hierarchy once `lists` reaches 1,800. See [Tuning and sizing](../using/tuning) for what the two shapes mean for build time and parallelism.
+The index is either flat (one level of lists) or two-level (lists are themselves grouped into a smaller set of top-level clusters, searched first to find which lists to scan). Which one you get is automatic: a table crosses into the two-level hierarchy once `lists` reaches 1,800. Automatic `lists` reaches that point at 450,000 rows. See [Tuning and sizing](../using/tuning) for what the two shapes mean for build time and parallelism.
 
-Building the clustering works top-down: the index clusters the whole table first, then partitions and subdivides those clusters, rather than building up from individual rows. It reuses pgvector's Elkan k-means implementation for each clustering pass, which keeps the cost of clustering proportional to the number of rows and clusters rather than growing faster than that. When scanning a two-level index, how many top-level clusters get checked (before deciding which lists to scan) scales with how many probes you've set: the exact relationship is `outer_probes = K_probes * sqrt(probes)`, where `K_probes` is a fixed constant (see [Limits and fixed constants](../reference#limits-and-fixed-constants)).
+Building the clustering works top-down: the index clusters the whole table first, then partitions and subdivides those clusters, rather than building up from individual rows. It reuses pgvector's Elkan k-means implementation for each clustering pass, which keeps the cost of clustering proportional to the number of rows and clusters rather than growing faster than that. On a two-level index, each row goes to its nearest list among the lists of its six nearest top-level clusters.
+
+At query time, Vector Plus ranks the lists under `max(ceil(K_probes × sqrt(probes)), probes, 6)` top-level clusters. `K_probes` is a fixed constant (see [Limits and fixed constants](../reference#limits-and-fixed-constants)). Because the minimum is six, even at `probes = 1` a query ranks the same lists that the build considered.
 
 ## Residual quantization
 
@@ -22,6 +24,10 @@ Quantization shrinks each vector to a compact code so more of the index fits in 
 The rerank step is exact, against an inline `f16` copy by default, or against the heap directly on a server that supports the executor rerank policy. See [Index-rerank-policy builds](../reference#index-rerank-policy-builds).
 
 A randomized Hadamard rotation (deterministic seed, no stored table) runs before encoding, which is what makes the 1-bit code work on nonisotropic embeddings. It isn't configurable — every index applies it.
+
+## Spilling
+
+At build time, a row near a list boundary also stores its code in a second list, chosen with the [SOAR](https://arxiv.org/abs/2404.00774) objective so that its residual there is close to orthogonal to the one in its home list. A query that misses the row's home list can then still find it. Only the 1-bit code is duplicated; both copies rerank from the row's single `f16` copy. A row spills when its second-nearest list is within 35% of the nearest (squared distance). Spilling applies to any packed build with more than one list. Rows inserted after the build store one copy until `REINDEX`.
 
 ## Fast-scan packing
 
