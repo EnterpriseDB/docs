@@ -187,7 +187,7 @@ Search for the old wording, the new wording (other pages may contradict it), and
 | **Contradiction** | A page states something that cannot be true if the PR's claim is true. |
 | **Stale** | Not strictly false, but incomplete or misleading because of the PR (old name, old step list, old default, a sample that still includes a removed option). |
 | **Gap** | The PR creates something other content should cover and doesn't: a removal with no banner on the affected pages, a summary page that omits the new change, a new prerequisite missing from sibling guides. Not links or redirects (see "Out of scope: links"). |
-| **Timeline conflict** | Two pages disagree on *when* something changed (which release added, removed, or deprecated it). Quote both and don't pick a winner. |
+| **Timeline conflict** | Two pages disagree on *when* something changed (which release added, removed, or deprecated it). Quote both and don't pick a winner. Not a conflict if one page adds to or follows the other (a later release, a new scope, an upgrade exception); see "Rules for judging". |
 | **Base drift** | The page differs between bases in a way that matters, the PR depends on content that exists on only one base, or merging adds a conflict. |
 | **Collision** | An in-flight PR edits the same file or lines. |
 | **Sibling-version candidate** | The same fact appears in another version tree. **Not a contradiction by default**; versions legitimately differ. Report as "decide whether this applies to <tree>". Escalate only if the PR claims to apply to all versions. |
@@ -196,7 +196,9 @@ Search for the old wording, the new wording (other pages may contradict it), and
 
 - Treat the PR as accurate for the version and base it targets. The question is what *else* is now wrong.
 - Check the version tree before calling anything a contradiction.
-- If you can't tell which side is right, mark **Needs SME decision**, quote both, and write the question to ask. Timeline conflicts almost always land here.
+- Before you write a Question or mark a finding **Needs SME**, quote both sides with file and line, then check whether the PR complements the other page or PR instead of contradicting it. Complementary means one adds to or follows the other (a later release, a new scope, an upgrade exception). If it does, drop the question.
+- Draft an SME question only when two statements cannot both be true for the same version and scope. If you can't quote both, it isn't a question.
+- If both sides are quoted, they do conflict, and you can't tell which is right, mark **Needs SME decision** and write the question to ask.
 - Before concluding a Gap, search alternate wording and say what you searched.
 - Drop anything you can't back with quotes and file paths on both sides.
 
@@ -235,6 +237,8 @@ Not checked: <short list>
 
 Rules for the default report:
 
+- A **Question** appears only for a verified conflict. If nothing survives the check above, write "No contradictions found" and list gaps and drift only.
+- Keep each Question to two or three short lines: what the PR says, what the other page says, and the one thing to confirm.
 - Order: questions that need an SME first (they block the rest), then contradictions, gaps, stale items, drift and collisions.
 - Drop any section that is empty. Say "nothing found" in one line if so, plus what you searched.
 - Mark a finding **Covered by #M** or **Collides with #M** when an in-flight PR already handles it, and leave covered items out of the "Not covered" list.
