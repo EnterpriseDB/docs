@@ -125,6 +125,7 @@ The discovery URL for each registry provider:
 | [GitLab Container Registry](https://docs.gitlab.com/user/packages/container_registry/)          | `registry.gitlab.com[/<namespace>]`                                   | `registry.gitlab.com/my-group`                   |
 | [JFrog Artifactory](https://jfrog.com/artifactory/)                                              | `<artifactory-host>/<repo-key>`                                       | `mycompany.jfrog.io/docker-local`                |
 | [Harbor Registry](https://goharbor.io/)                                                          | `<harbor-host>[/<project>]`                                           | `harbor.example.com/my-project`                  |
+| [Red Hat Quay](https://www.redhat.com/en/technologies/cloud-computing/quay)                     | `<quay-host>`                                                         | `quay.example.com`                               |
 | [MicroK8s Built-in Registry](https://canonical.com/microk8s/docs/registry-built-in)             | `localhost:32000`                                                     | `localhost:32000`                                |
 
 !!! note
@@ -133,6 +134,8 @@ The discovery URL for each registry provider:
 - **JFrog Artifactory:** The repository key is required. You can also use the API URL, `<artifactory-host>/artifactory/api/docker/<repo-key>`. Only the default `/artifactory` context path is supported.
 
 - **Harbor:** We recommend including the project. With the host only, the account must be able to list the whole registry, such as a system robot account that can read the catalog. A project robot account can't. Repository names then include the project, for example `my-project/edb-postgres-advanced`, so write any custom [repository rules](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/image-management/manage-repositories/) to match them.
+
+- **Red Hat Quay:** Use the host only. Quay filters the catalog to the repositories the account can read, so an organization robot account with read access to the organization's repositories works without any extra catalog permission.
 !!!
 
 If `spec.registry.url` uses a path (for example, a Harbor project path), pass only the registry host to `edbctl image-pull-secret create --registry` (for example `harbor.example.com`, not `harbor.example.com/<project>`). A host-only entry in your credentials secret works for every provider, including GitLab and JFrog Artifactory — for example, the secret entry is `mycompany.jfrog.io`, not `mycompany.jfrog.io/docker-local`.
@@ -158,6 +161,7 @@ The recommended provider value per registry provider is as follows:
 | [GitLab Container Registry](https://docs.gitlab.com/user/packages/container_registry/) | `gitlab` |
 | [JFrog Artifactory](https://jfrog.com/artifactory/) | `jfrog` |
 | [Harbor Registry](https://goharbor.io/) | `oci` |
+| [Red Hat Quay](https://www.redhat.com/en/technologies/cloud-computing/quay) | `oci` |
 | [MicroK8s Built-in Registry](https://canonical.com/microk8s/docs/registry-built-in) | `oci` |
 
 ### discovery.authenticationType
@@ -174,6 +178,8 @@ The supported authentication types by registry provider are as follows:
 | [Google Artifact Registry (GAR)](https://cloud.google.com/artifact-registry/docs) | `token`, `basic` | `basic` |
 | [GitLab Container Registry](https://docs.gitlab.com/user/packages/container_registry/) | `basic`, `token` (same as `basic`) | `basic` |
 | [JFrog Artifactory](https://jfrog.com/artifactory/) | `basic`, `token` (same as `basic`) | `basic` |
+| [Harbor Registry](https://goharbor.io/) | `basic` | `basic` |
+| [Red Hat Quay](https://www.redhat.com/en/technologies/cloud-computing/quay) | `token` | `token` |
 | [MicroK8s Built-in Registry](https://canonical.com/microk8s/docs/registry-built-in) | `none` | `none` |
 
 ### discovery.credentialsSecretName
@@ -254,7 +260,9 @@ If you are using a standard OCI registry (like Harbor or Quay), ensure the usern
 
 On Harbor, use a project robot account that has both the **Pull** and **List** permissions on the project's repositories. With **Pull** only, HM can pull images but discovery can't find them. Alternatively, use a system robot account that can read the catalog.
 
-Refer to your registry's documentation (examples: [Quay.io Permissions](https://quay.io/)) to configure the service account.
+On Red Hat Quay, use an organization robot account with read permission on the organization's repositories. No extra catalog permission is needed. See [Red Hat Quay Robot Account overview](https://docs.redhat.com/en/documentation/red_hat_quay/latest/html/use_red_hat_quay/allow-robot-access-user-repo) in the Red Hat Quay documentation.
+
+For other registries, refer to your registry's documentation to configure the service account.
 
 ### Azure Container Registry (ACR)
 
@@ -404,7 +412,29 @@ Apply the updated CR:
 kubectl apply -f hybridmanager.yaml
 ```
 
-**Verification:**
+## Verify image discovery
 
-After applying these changes, check the logs of the **HM-internal beacon agent** pod. 
-You should see messages indicating that it is scanning the registry and discovering image tags.
+After you apply the CR, confirm that discovery is working:
+
+1.  Check that the `ImageDiscoveryReady` condition on the HM location is `True`:
+
+    ```bash
+    kubectl get location -n edb-system \
+      -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.conditions[?(@.type=="ImageDiscoveryReady")].status}{"\n"}{end}'
+    ```
+
+    If the status is `False`, view the condition's message for the cause:
+
+    ```bash
+    kubectl get location -n edb-system \
+      -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="ImageDiscoveryReady")].message}{"\n"}{end}'
+    ```
+
+2.  In the HM console, open the [asset library](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/image-management/asset-library/) and confirm that **Total Image Tags** shows the images you synced to your registry. Discovery runs periodically, so new images can take a few minutes to appear.
+
+If images don't appear, check the logs of the HM-internal beacon agent pod in the `upm-beacon` namespace for registry authentication or TLS errors:
+
+```bash
+kubectl get pods -n upm-beacon
+kubectl logs -n upm-beacon <beacon-agent-pod-name>
+```
