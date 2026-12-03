@@ -57,7 +57,7 @@ const products = {
     iconName: IconNames.EDB_POSTGRES_AI_LOOP_BLACK,
   },
   "migration-studio": {
-    name: "EDB Migration Studio",
+    name: "EDB Postgres® AI Migration Studio",
     shortName: "Migration Studio",
     iconName: IconNames.EDB_MIGRATION_PORTAL,
   },
