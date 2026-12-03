@@ -65,21 +65,39 @@ Each row is exactly one span. The identifier and attribute columns are stored se
 | `decision_id`            | text        | The `aidb.agent.decision.decision_id` attribute, when present. Links a denied call to its decision record.                                                                                                                                                                                                                                                                                                                              |
 | `agent_name`             | text        | The `gen_ai.agent.name` attribute, when present.                                                                                                                                                                                                                                                                                                                                                                                        |
 | `span_status_code`       | integer     | OTel span status: `0` (unset), `1` (OK), or `2` (error). This is separate from the governance decision's allowed/denied status.                                                                                                                                                                                                                                                                                                         |
-| `span_start_time`        | timestamptz | The start time supplied by an external telemetry sender. `NULL` for AIDB's own stored spans; their timing remains in the payload. Added in AIDB 7.9.0.                                                                                                                                                                                                                                                                                  |
-| `span_end_time`          | timestamptz | The end time supplied by an external telemetry sender. `NULL` for AIDB's own stored spans. Added in AIDB 7.9.0.                                                                                                                                                                                                                                                                                                                         |
+| `span_start_time` | timestamptz | When the span started, from the span's own start time. `NULL` when the writer sent no start time, or one before 1970. AIDB fills it for its own spans and for external spans. Added in AIDB 7.9.0, and filled for AIDB's own spans starting in 7.11.0. |
+| `span_end_time` | timestamptz | When the span ended, with the same rules as `span_start_time`. Added in AIDB 7.9.0, and filled for AIDB's own spans starting in 7.11.0. |
+| `span_name` | text | The name of the span, such as `agent_converse` or `purpose_decision`. Added in AIDB 7.11.0. |
+| `agent_id` | text | The `gen_ai.agent.id` attribute, when present. `NULL` when the value is longer than 256 bytes. Added in AIDB 7.11.0. |
+| `agent_task_id` | text | The `aidb.agent.task.id` attribute, when present. Added in AIDB 7.11.0. |
+| `effective_purpose` | text | The purpose enforced for the span. On a `purpose_decision` span, it's the decision's `aidb.agent.decision.effective_purpose`, so it pairs with `decision_purpose_version`. On other spans of an agent run, it's the run's `aidb.agent.effective_purpose`. Added in AIDB 7.11.0. |
+| `decision_principal` | text | The `aidb.agent.decision.principal` attribute, when present. Added in AIDB 7.11.0. |
+| `decision_agent_role` | text | The `aidb.agent.decision.agent_role` attribute, when present. Added in AIDB 7.11.0. |
+| `decision_purpose_version` | integer | The `aidb.agent.decision.purpose_version` attribute, when present. Added in AIDB 7.11.0. |
+| `decision_denial_reason` | text | The `aidb.agent.decision.denial_reason` attribute, when present. Added in AIDB 7.11.0. |
+| `decision_denial_class` | text | The `aidb.agent.decision.denial_class` attribute, when present. Added in AIDB 7.11.0. |
+| `decision_relations` | text[] | The relations of the `aidb.agent.decision.referenced_relations` attribute, in the order of the attribute. AIDB cuts the list by whole names to fit the size limit of the attribute. An empty list is stored as an empty array, not `NULL`. Added in AIDB 7.11.0. |
+| `decision_relations_total` | integer | The `aidb.agent.decision.referenced_relations_total` attribute, when present. Added in AIDB 7.11.0. |
+| `input_tokens` | bigint | The `gen_ai.usage.input_tokens` attribute of an `agent_converse` span. `NULL` when the model provider reported no usage. Added in AIDB 7.11.0. |
+| `output_tokens` | bigint | The `gen_ai.usage.output_tokens` attribute of an `agent_converse` span, with the same rules as `input_tokens`. Added in AIDB 7.11.0. |
 
 `recorded_at` is the time the row was stored, which can be later than the operation itself. Use the span's start and end times to measure its duration.
+
+The columns that AIDB added in 7.11.0 help you report on agent activity, such as the denied calls or the tokens of each agent over a time window, without parsing `payload_json`. AIDB fills them when it writes a row, so rows stored before the upgrade to 7.11.0 have `NULL` in them. A value that doesn't fit its column type is stored as `NULL`, so a bad attribute never makes the write fail.
+
+AIDB also adds two indexes in 7.11.0. `traces_agent_span_time_idx` on `(agent_id, span_start_time)` serves per-agent statistics over a time window. `traces_source_span_time_idx` on `(source, span_start_time)` serves a list of the spans of one source by time. Building the indexes during the upgrade scans `aidb_otel.traces` and blocks telemetry writes until it finishes.
 
 `trace_id`/`span_id`/`parent_span_id` are lowercase hex, the same representation `payload_json`'s own `traceId`/`spanId`/`parentSpanId` fields use — the two match as strings, so you can look up a row by either. (This isn't the same as `payload_binary`'s raw OTLP protobuf `bytes` fields, which aren't hex or text at all.)
 
 ### `aidb_otel.logs` — additional columns
 
-Each row is one log record, with two columns linking it back to the span it was emitted under:
+Each row is one log record, with two columns linking it back to the span it was emitted under, and one column for its time:
 
 | Column      | Type | Description                                                                                          |
 |-------------|------|--------------------------------------------------------------------------------------------------------|
 | `trace_id`  | text | Trace ID of the span this log record was emitted under. `NULL` if emitted outside any active span. Indexed (`logs_trace_id_idx`). |
 | `span_id`   | text | Span ID of the span this log record was emitted under. `NULL` under the same condition as `trace_id`. |
+| `log_time`  | timestamptz | When the log record happened, from the record's own time. Added in AIDB 7.11.0. |
 
 ## Configuring storage format
 
@@ -111,13 +129,13 @@ Each array element is one complete OTLP request, and each function returns the n
 
 ## Protecting telemetry from direct changes
 
-AIDB protects the `aidb_otel` tables from direct changes. Only a superuser, or a role holding the table owner's privileges, can change data in the tables directly. The `store_*`, `ingest_*`, and cleanup functions run as the table owner. The exporter and cleaner workers run as a superuser. The protections don't apply to the functions or the workers.
+AIDB protects the `aidb_otel` tables from direct changes. Only a superuser, or a role holding the table owner's privileges, can change data in the tables directly. AIDB's own telemetry writer, the `ingest_*` functions, and the cleanup function run as the table owner. The exporter and cleaner workers run as a superuser. The protections don't apply to the functions or the workers.
 
 Table privileges alone don't stop a role granted write access by mistake, or a member of `pg_write_all_data`, which bypasses table privileges. AIDB therefore enforces the protection in three ways:
 
 - AIDB revokes every privilege except `SELECT` from every role except the owner, including `PUBLIC`. The revoke covers the `aidb_otel` tables, their columns, and their `id` sequences. `SELECT` stays with `aidb_governance` and with each role granted `SELECT` by `aidb_governance`.
 - A `deny_direct_write` trigger on each table refuses `INSERT`, `UPDATE`, `DELETE`, and `TRUNCATE` from any other role with an `insufficient_privilege` error naming the role and the statement. The trigger is always enabled, so setting `session_replication_role` doesn't skip the trigger. On WarehousePG the triggers aren't created.
-- The `store_*` functions only run while AIDB's own telemetry flush holds an internal-write mark, and no SQL can set the mark. AIDB refuses a direct call. So only AIDB can write a row with `source = 'internal'`. Every row from `ingest_*` is `external`.
+- AIDB writes its own telemetry through one writer inside the extension, and no SQL function reaches that writer. So only AIDB can write a row with `source = 'internal'`. Every row from `ingest_*` is `external`.
 
 !!!note
 
@@ -167,7 +185,7 @@ SELECT aidb.run_otel_retention_cleanup();
 There's no equivalent manual trigger for the exporter. Forwarding to an external collector only ever runs from the exporter worker's own tick, so that a delivery in progress never shares a transaction with anything else that could roll it back and risk sending the same row twice.
 !!!
 
-Internally, the `database` client writes through `aidb_otel.store_metrics()`, `aidb_otel.store_logs()`, and `aidb_otel.store_traces()`. You can't call the functions directly. Outside AIDB's own telemetry flush, the functions refuse to run, even for a superuser, and raise an `insufficient_privilege` error pointing to the `ingest_*` functions. `aidb_users` keeps `EXECUTE` on the functions because a traced call needs the grant, but has no `SELECT` on the tables the functions write to.
+Internally, the `database` client and the `ingest_*` functions use the same writer, which stores the rows as the table owner. AIDB 7.11.0 removed the `aidb_otel.store_*()` and `aidb_otel.insert_*()` SQL functions, so no SQL function writes AIDB's own telemetry. `aidb_users` has no privileges on the `aidb_otel` schema, and has no `SELECT` on the tables.
 
 ## Running background workers
 
@@ -256,19 +274,19 @@ Set once per process, shared by every signal (traces, logs, and metrics):
 |----------------------------|-------------------------------------------------------------------------------------------------|
 | `service.version`          | The AIDB extension version that produced the data.                                              |
 | `service.name`             | Always `aidb`. Identifies AIDB when a monitoring system receives data from multiple services.   |
-| `aidb.otel_schema_version` | The telemetry schema version: `1` in AIDB 7.8.0, `2` in AIDB 7.9.0, and `3` starting in 7.10.0. |
+| `aidb.otel_schema_version` | The telemetry schema version: `1` in AIDB 7.8.0, `2` in AIDB 7.9.0, `3` in 7.10.0, and `4` starting in 7.11.0. |
 | `aidb.database.name`       | Name of the database the backend is connected to.                                               |
 | `aidb.database.oid`        | OID of that database.                                                                           |
 
 ### Setting root-span attribute
 
-Set once per trace, only on its root span:
+Set on the root span of each trace:
 
 | Attribute                  | Carrier | Type   | Description                                                                                                                                     |
 |----------------------------|---------|--------|-------------------------------------------------------------------------------------------------------------------------------------------------|
-| `db.postgresql.session_id` | span    | string | Correlates a trace with the Postgres server log lines from the same backend. Set only on the root span of a trace, not on every span within it. |
+| `db.postgresql.session_id` | span    | string | Correlates a trace with the Postgres server log lines from the same backend. Set on the root span of a trace and, starting in AIDB 7.11.0, on every span that starts while an agent run is in progress. |
 
-`db.postgresql.session_id` uses the format `<start_time_hex>.<pid_hex>`, matching Postgres's own `%c` log_line_prefix escape. It's per-connection, so it's set only on each trace's root span, not on every span and not as a resource attribute, since sharing it with the metrics pipeline would inflate metric cardinality. It's promoted to the indexed `pg_session_id` column on `aidb_otel.traces`.
+`db.postgresql.session_id` uses the format `<start_time_hex>.<pid_hex>`, matching Postgres's own `%c` log_line_prefix escape. It's per-connection, so AIDB sets it only on each trace's root span and on the spans of an agent run, not as a resource attribute, since sharing it with the metrics pipeline would inflate metric cardinality. It's promoted to the indexed `pg_session_id` column on `aidb_otel.traces`.
 
 ### Recording Agent Hub attributes
 
@@ -277,15 +295,17 @@ Set on spans for agent conversations, tasks, and messages, and on the failure lo
 | Attribute                        | Description                                                                                                                                                                                                                                                                                                                       |
 |----------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `gen_ai.operation.name`          | Static operation label on agent conversation spans.                                                                                                                                                                                                                                                                               |
-| `gen_ai.agent.name`              | Agent name.                                                                                                                                                                                                                                                                                                                       |
-| `gen_ai.agent.id`                | Agent ID.                                                                                                                                                                                                                                                                                                                         |
-| `gen_ai.conversation.id`         | Conversation ID. Promoted to the indexed `gen_ai_conversation_id` column on `aidb_otel.traces`.                                                                                                                                                                                                                                   |
+| `gen_ai.agent.name` | Agent name. On every span that starts while an agent run is in progress, starting in AIDB 7.11.0. |
+| `gen_ai.agent.id` | Agent ID. On every span that starts while an agent run is in progress, starting in AIDB 7.11.0. Promoted to the `agent_id` column on `aidb_otel.traces`. |
+| `gen_ai.conversation.id` | Conversation ID. On every span that starts while an agent run is in progress, once the run has a conversation, starting in AIDB 7.11.0. Promoted to the indexed `gen_ai_conversation_id` column on `aidb_otel.traces`. |
 | `gen_ai.request.model`           | The registered AIDB model name the agent runs on, not the provider's model ID. Set on the conversation span only. A delegate's span carries the delegate's model. Added in AIDB 7.10.0.                                                                                                                                           |
 | `gen_ai.usage.input_tokens`      | Input tokens reported by the model provider, summed over every model call of the run. AIDB enforces the agent's `input_token_budget` against the same numbers. Set on the conversation span only, and absent when no call reported usage. A delegate's usage is on the delegate's own span. Added in AIDB 7.10.0.                 |
 | `gen_ai.usage.output_tokens`     | Output tokens reported by the provider, with the same rules as `gen_ai.usage.input_tokens`. Added in AIDB 7.10.0.                                                                                                                                                                                                                 |
 | `aidb.agent.model`               | Model used by the agent.                                                                                                                                                                                                                                                                                                          |
 | `aidb.agent.decision.count`      | On a conversation span, the number of `purpose_decision` spans the run recorded directly, allowed and denied, not counting the decisions of delegate agents. Compare the count with the stored decisions of the run to find missing decisions. Absent when the run ended before the reasoning loop started. Added in AIDB 7.10.0. |
 | `aidb.agent.purpose`             | The agent's declared purpose (see [Permissions](../agents/creating-agents#permissions)).                                                                                                                                                                                                                                          |
+| `aidb.agent.effective_purpose` | The purpose that AIDB enforces for the run: the agent's own purpose, or its caller's purpose when the agent runs as a delegate. A run that starts through SQL inside another run, and has no purpose of its own, keeps the outer run's purpose. On every span that starts while an agent run is in progress, including the run's own span. Absent when no purpose applies. Promoted to the `effective_purpose` column on `aidb_otel.traces`. Added in AIDB 7.11.0. |
+| `aidb.agent.parent.id` | The ID of the agent whose run started this run: the caller that delegated to it, or the agent whose SQL tool called `aidb.agent_converse()`. It records who started the run, and doesn't tell a delegation from a SQL call. On the nested run's span and on every span that starts while it runs. Absent on a run that no agent started. Added in AIDB 7.11.0. |
 | `aidb.agent.status`              | Outcome of the agent call: `COMPLETE`, `TIMEOUT`, or `ERROR`.                                                                                                                                                                                                                                                                     |
 | `aidb.agent.task.id`             | ID of one agent invocation, distinct from the conversation ID. Absent for read-only calls.                                                                                                                                                                                                                                        |
 | `aidb.agent.message.id`          | ID of the message requested by a `get_message` lookup.                                                                                                                                                                                                                                                                            |
@@ -293,6 +313,10 @@ Set on spans for agent conversations, tasks, and messages, and on the failure lo
 | `aidb.agent.plugin.count`        | Number of plugins attached to the agent. Added in AIDB 7.9.0.                                                                                                                                                                                                                                                                     |
 | `aidb.read_only`                 | Whether the call was read-only. Shared with Tools Hub — not agent-exclusive.                                                                                                                                                                                                                                                      |
 | `error.type`                     | Error classification on a failed call: `timeout` or `_OTHER`. The error message is recorded separately in logs.                                                                                                                                                                                                                   |
+
+Starting in AIDB 7.11.0, AIDB sets the agent's identity (`gen_ai.agent.id`, `gen_ai.agent.name`, `db.postgresql.session_id`, and `aidb.agent.effective_purpose`, plus `gen_ai.conversation.id` once the run has a conversation) on every span that starts while an agent run is in progress. You can group any span by agent without walking up to the run's own span. A delegate's spans carry the delegate's identity, not its caller's. A span's own value for an attribute takes precedence.
+
+A nested run starts with its caller's agent ID, conversation, and parent hidden, so a run that fails before AIDB loads its agent, such as a call to an agent that doesn't exist, carries only its own name, its caller as `aidb.agent.parent.id`, and the inherited purpose and session. A read-only run has no conversation of its own, so its spans carry the conversation of the run that started it.
 
 Token counts are the provider's figures and are recorded once per run, not per model call. A run that returned a cached response or hit an error before the first model call carries no usage attributes.
 
