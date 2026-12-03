@@ -50,7 +50,7 @@ export const updates = [
       "Hybrid Manager 1.4.5 is a maintenance release of the 1.4 LTS with fixes for the platform, console and observability, plus migration support for Postgres large objects and for optionally carrying over roles, ownership, and privileges. The upcoming 1.5.0 LTS is expected to restart every Postgres cluster during the upgrade.",
     url: "/edb-postgres-ai/latest/hybrid-manager/",
     moreUrl:
-      "/edb-postgres-ai/latest/hybrid-manager/release_notes/hm_1.4.5_rel_notes/",
+      "/edb-postgres-ai/1.4/hybrid-manager/release_notes/hm_1.4.5_rel_notes/",
   },
   {
     title: "EDB Postgres® AI for ClickHouse® 26.8",
