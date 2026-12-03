@@ -207,8 +207,8 @@ const products = {
     iconName: IconNames.IMPROVE,
   },
   "clickhouse-mcp": {
-    name: "MCP Server for ClickHouse",
-    shortName: "ClickHouse MCP Server",
+    name: "ClickHouse® MCP Server",
+    shortName: "ClickHouse® MCP Server",
     iconName: IconNames.IMPROVE,
   },
   pg_stat_ch: {
