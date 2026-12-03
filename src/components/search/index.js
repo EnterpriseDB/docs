@@ -18,7 +18,7 @@ import { SlashIndicator, ClearButton, SearchPane } from "./formComps";
 import { trackSearchPageview, trackSearchEvent } from "./analytics";
 import useSiteMetadata from "../../hooks/use-sitemetadata";
 import useSearchClient from "../../hooks/use-search-client";
-import { products } from "../../constants/products";
+import useSearchProducts from "../../hooks/use-search-products";
 import { Dropdown, DropdownButton } from "react-bootstrap";
 // loaded client-side for use by Algolia
 import aa from "search-insights"; // eslint-disable-line no-unused-vars
@@ -48,9 +48,9 @@ const Search = ({ searchProduct, onSearchProductChange }) => {
   const searchContentRef = useRef(null);
   const [arrowIndex, setArrowIndex] = useState(0);
   const [inputValue, setInputValue] = useState("");
-  const context = searchProduct
-    ? " " + (products[searchProduct]?.name || searchProduct)
-    : "";
+  // searchProduct is a registry key, as the index names products.
+  const { list: searchProducts, nameOf } = useSearchProducts();
+  const context = searchProduct ? " " + nameOf(searchProduct) : "";
 
   // Establish the "docs-searchbar" UTM the first time the user interacts with
   // the search bar (typing or changing the product filter), and only once.
@@ -198,9 +198,7 @@ const Search = ({ searchProduct, onSearchProductChange }) => {
         }`}
       >
         <DropdownButton
-          title={
-            products[searchProduct]?.name || searchProduct || "All products"
-          }
+          title={searchProduct ? nameOf(searchProduct) : "All products"}
           aria-label="Search in"
           role="menu"
           className="select-product d-none d-md-block"
@@ -211,14 +209,11 @@ const Search = ({ searchProduct, onSearchProductChange }) => {
             All products
           </Dropdown.Item>
           <Dropdown.Divider />
-          {Object.entries(products)
-            .filter((entry) => !entry[1].noSearch)
-            .sort((a, b) => a[1].name.localeCompare(b[1].name))
-            .map(([id, { name }]) => (
-              <Dropdown.Item as="button" type="button" eventKey={id} key={id}>
-                {name}
-              </Dropdown.Item>
-            ))}
+          {searchProducts.map(({ key, name }) => (
+            <Dropdown.Item as="button" type="button" eventKey={key} key={key}>
+              {name}
+            </Dropdown.Item>
+          ))}
         </DropdownButton>
         <Icon
           iconName={iconNames.SEARCH}
@@ -261,17 +256,19 @@ const Search = ({ searchProduct, onSearchProductChange }) => {
 };
 
 const SearchBar = ({ searchProduct, searchVersion, className }) => {
-  const [currentProduct, setCurrentProduct] = useState(searchProduct);
+  // The page gives its product as its frontmatter or path names it ("PG
+  // Squeeze", "pgd"); the index, by registry key ("pg_squeeze").
+  const { keyFor, excluded } = useSearchProducts();
+  const pageProduct = keyFor(searchProduct);
+  const [currentProduct, setCurrentProduct] = useState(pageProduct);
 
   const { algoliaIndex } = useSiteMetadata();
   const searchClient = useSearchClient();
   const searchConfig = useMemo(() => {
     let facets = currentProduct
       ? [`product:${currentProduct}`]
-      : Object.entries(products)
-          .filter(([id, { noSearch }]) => noSearch)
-          .map(([id]) => `product:-${id}`);
-    if (searchVersion && searchProduct === currentProduct)
+      : excluded.map((key) => `product:-${key}`);
+    if (searchVersion && pageProduct === currentProduct)
       facets.push("version:" + searchVersion);
     else facets.push("isLatest:true");
 
@@ -280,7 +277,7 @@ const SearchBar = ({ searchProduct, searchVersion, className }) => {
       advancedSyntax: true,
       facetFilters: facets,
     };
-  }, [currentProduct, searchProduct, searchVersion]);
+  }, [currentProduct, pageProduct, searchVersion, excluded]);
 
   // use SSR provider just to trigger static rendering of search form. Speeds this up a LOT
   return (
