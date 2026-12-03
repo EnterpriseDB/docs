@@ -201,6 +201,24 @@ const products = {
     shortName: "ClickHouse",
     iconName: IconNames.IMPROVE,
   },
+  "clickhouse-operator": {
+    name: "Kubernetes Operator for ClickHouse",
+    shortName: "ClickHouse Operator",
+    iconName: IconNames.IMPROVE,
+  },
+  "clickhouse-mcp": {
+    name: "MCP Server for ClickHouse",
+    shortName: "ClickHouse MCP Server",
+    iconName: IconNames.IMPROVE,
+  },
+  pg_stat_ch: {
+    name: "pg_stat_ch",
+    iconName: IconNames.IMPROVE,
+  },
+  pg_clickhouse: {
+    name: "pg_clickhouse",
+    iconName: IconNames.IMPROVE,
+  },
 };
 
 module.exports = { products };

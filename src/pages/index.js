@@ -193,7 +193,7 @@ const Page = () => {
                 WarehousePG
               </BannerCardLink>
 
-              <BannerCardLink to="/clickhouse/latest/">
+              <BannerCardLink to="/supported-open-source/clickhouse/">
                 ClickHouse®
               </BannerCardLink>
             </BannerSubCard>
