@@ -12,18 +12,16 @@ import {
 import useSiteMetadata from "../hooks/use-sitemetadata";
 import useSearchClient from "../hooks/use-search-client";
 import { trackSearchPageview } from "../components/search/analytics";
-import { products } from "../constants/products";
+import useSearchProducts from "../hooks/use-search-products";
 // loaded client-side for use by Algolia
 import aa from "search-insights"; // eslint-disable-line no-unused-vars
-
-const excludedFacets = Object.entries(products)
-  .filter(([id, { noSearch }]) => noSearch)
-  .map(([id]) => `product:-${id}`);
 
 const Search = (data) => {
   const paramSearchState = queryParamsToState(data.location.search);
   const { algoliaIndex } = useSiteMetadata();
   const searchClient = useSearchClient();
+  const { excluded } = useSearchProducts();
+  const excludedFacets = excluded.map((key) => `product:-${key}`);
 
   // Attribute advanced-search sessions in Fathom as soon as the page loads.
   useEffect(() => {

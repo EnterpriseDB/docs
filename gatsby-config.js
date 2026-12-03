@@ -7,6 +7,7 @@ const gracefulFs = require("graceful-fs");
 const algoliaTransformer = require("./src/constants/algolia-indexing.js");
 
 const { replacePathVersion } = require("./src/constants/gatsby-utils.js");
+const { readSearchProducts } = require("./src/constants/search-products.js");
 
 const reporter = require("gatsby-cli/lib/reporter");
 
@@ -257,6 +258,9 @@ module.exports = {
     algoliaIndex: algoliaIndex,
     algoliaAppId: algoliaAppId,
     algoliaSearchKey: algoliaSearchKey,
+    // The index names products by registry key; the search UI maps them
+    // (src/constants/search-products.js, src/hooks/use-search-products.js).
+    searchProducts: readSearchProducts(__dirname),
     isDevelopment: !isBuild,
     cacheBuster: 2, // for busting gh actions cache if needed
   },
