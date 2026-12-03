@@ -1,0 +1,99 @@
+---
+title: When the old primary comes back after a promotion
+navTitle: When the old primary comes back
+description: Decommission the old primary or demote it and rejoin it as a standby secondary after a promotion, and fail back by promoting it again when the current primary is lost.
+deepToC: true
+---
+
+After a promotion, the old primary can come back, for example when the location was only cut off by a network partition. It still believes it's the primary. Because the promotion claimed its backup folder, it fences itself, and it stays fenced until you decide what happens to it.
+
+## Before you start
+
+Make yourself familiar with:
+
+-   [Promoting a standby secondary after the primary is lost](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery_multi_dc/promote_secondary/)
+-   [Promote a standby secondary](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery_multi_dc/promote_secondary/promote/)
+
+## The old primary fences itself
+
+The old primary fences itself as soon as it reads the claim in its own backup folder, or hears the higher epoch from a peer. Its fence loop runs every minute.
+
+```yaml
+status:
+  conditions:
+    - type: Fenced
+      status: "True"
+      reason: SupersededByBucket     # or SupersededByMesh
+      message: "superseded by <new primary's portal domain> at epoch <n>"
+```
+
+A fenced primary stops announcing itself as the primary, pauses its backups, fences its internal databases, scales its beacon server down, and stops writing the `hm-metadata.json` file of its backup folder. HM records a `Fence` warning event on its `HybridControlPlane` resource.
+
+Only an explicit action ends a fence. Evidence doesn't, not even its own bucket record that names it again. Choose one of these:
+
+-   [Decommission it](#decommission-the-old-primary), when you don't need the location any more.
+-   [Demote it and rejoin it](#demote-the-old-primary-and-rejoin-it), to use it as a standby secondary again.
+
+## Decommission the old primary
+
+Uninstall the old primary. The new primary has already removed its pairings and trust domains toward the old primary, at the `FlipTopology` stage. The other surviving locations keep theirs, and their `OrphanedPairings` condition stays `True` and names them:
+
+```bash
+kubectl get hcp edbpgai \
+  -o jsonpath='{.status.conditions[?(@.type=="OrphanedPairings")].message}{"\n"}'
+```
+
+1.  With shared object storage, delete the old primary's bundle file from the bucket first: `.multilocations/spiffe/federations/<portal domain>`, with the dots of its portal domain replaced by dashes, such as `portal-a-example-com`. Otherwise the bucket sync applies its trust domain again, and the pairing is adopted again.
+
+2.  On each surviving location, revoke each pairing that the condition names:
+
+    ```bash
+    edbctl multi-dc revoke-pairing <name>
+    ```
+
+## Demote the old primary and rejoin it
+
+1.  On the old primary, demote it:
+
+    ```bash
+    edbctl multi-dc demote
+    ```
+
+    The fence ends (`Fenced` is `False`, with the reason `NoLongerPrimary`) and its actions revert. The old primary follows the new one, and a cleanup removes the Postgres management resources that it held from before the demotion: it disables their streaming, then deletes the `ClusterWrapper`, `BackupWrapper` and `Location` resources. You can't promote it while the cleanup runs, which takes a few minutes. `status.federationFence` clears once the cleanup is done.
+
+2.  Rejoin it with a pairing token. It never rejoins through the bucket. On the new primary, create a token, and on the old primary, join with it:
+
+    ```bash
+    edbctl multi-dc create-token
+    edbctl multi-dc join --wait
+    ```
+
+    The join can warn that another pairing already pairs the old primary with the new one, such as the pairing that was adopted when the locations share object storage, and that it adds another. The join still goes ahead, and it has to: the new primary counts the old one again only after a token join. Leave both pairings, because the mesh counts a peer once.
+
+    Before you revoke the older pairing after the join, check which pairing owns the trust domain toward the new primary:
+
+    ```bash
+    kubectl get clusterfederatedtrustdomains.spire.spiffe.io \
+      -o custom-columns='NAME:.metadata.name,DOMAIN:.spec.trustDomain,OWNER:.metadata.ownerReferences[*].name'
+    ```
+
+    An adopted pairing never owns it, so it's safe to revoke. A pairing that owned it before the join still does, and revoking it deletes that trust domain. With separate buckets, only a new join creates it again.
+
+    If the join stops because a pairing already has the name it uses, run the `edbctl multi-dc revoke-pairing` command that the join gives, then join again.
+
+3.  On the new primary, re-enable streaming on the old primary's `Location`, which the takeover restored with streaming disabled. Until then, no HM manages the Postgres clusters that still run there.
+
+    ```bash
+    kubectl patch location <old-primary-location> -n edb-system --type=merge \
+      -p '{"spec":{"stream":{"remoteResources":{"disabled":false}}}}'
+    ```
+
+    The clusters come back under management, except one that was deleted while the location was cut off. That cluster keeps running there as a plain CloudNativePG cluster, still carrying HM finalizers, so changing or deleting it takes manual changes in Kubernetes.
+
+## Fail back
+
+Once the old primary has rejoined and holds trust with every location, it's a standby secondary like any other. Check the trust as described in [Prepare a standby secondary](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery_multi_dc/promote_secondary/prepare_standby/#2-check-the-trust-with-every-location).
+
+You can promote it when the current primary is lost, and its claim writes the next epoch over its own earlier one. The current primary's backup folder already holds a backup of the state that its promotion restored, taken at the `TakeBackup` stage. A failback soon after the promotion therefore restores that state, not the older backups that the current primary took while it was a secondary.
+
+Moving the primary back to the old primary while the current primary runs is a switchover, which isn't supported.

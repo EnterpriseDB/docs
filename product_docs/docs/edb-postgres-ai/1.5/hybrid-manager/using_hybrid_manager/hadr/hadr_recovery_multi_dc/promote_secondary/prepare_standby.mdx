@@ -1,0 +1,116 @@
+---
+title: Preparing a standby secondary for a promotion in a multi-DC deployment
+navTitle: Prepare a standby secondary
+description: Prepare a standby secondary to take over as primary. Install it, check its trust with every location, and record the values that a promotion needs while the primary is healthy.
+deepToC: true
+---
+
+Everything that a promotion relies on is set up while the primary is healthy. When you promote, no trust is established, nothing is installed, and nothing is read from the old primary except its backups.
+
+## Before you start
+
+Make yourself familiar with:
+
+-   [Promoting a standby secondary after the primary is lost](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery_multi_dc/promote_secondary/)
+-   [Configuring a multi-DC deployment](/edb-postgres-ai/current/hybrid-manager/install/configuration/multi_dc/multi-dc/)
+-   [Configuring backups](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/backup_considerations/)
+
+## Prerequisites
+
+-   HM operator 2.4.0 or later and `upm-velero` 2.0.34 or later on every location. The standby needs the operator to take over. The old primary needs it too: its fence loop stops it from acting as the primary if it comes back. `upm-velero` 2.0.34 lets Velero restore the status of the lost location's `Location` resource. Use a `kubectl hcp` from the same release as the operator. See the [operator compatibility matrix](/hm-operator/latest/compatibility_matrix/).
+
+-   The same beacon SPIRE port on every location. A location's beacon agent dials the primary on the agent's own port, so every location has to expose the beacon SPIRE listener on the same port, as the default does. The requirement matters where a location uses NodePorts with a custom port or a remapped ingress, and it applies from installation, not only after a promotion.
+
+-   The requirements of the recovery itself. The standby runs the same HM version as the old primary, the old primary's backup folder holds both kinds of backup (Velero backups and internal database backups), and the Postgres management resources need HM 2026.11 or later, including 1.5. See [Prerequisites](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery_multi_dc/control_plane_operator_driven/#prerequisites).
+
+-   The old primary's object storage, reachable from the standby. The takeover reads the old primary's backup folder and writes its claim there, so the standby needs read and write access. With a shared bucket, this is the bucket every location already uses. With a bucket for each location, the old primary's bucket has to survive the loss of its location: if it was lost with it, there's nothing to take over from.
+
+-   Object storage with conditional writes. The claim is a conditional write, which is what lets exactly one of two standbys promoted at once win. Without conditional writes, both can win. On S3, the standby's identity also needs `s3:ListBucket` on the old primary's bucket. Without it, a missing record reads as access denied, and the first takeover is refused.
+
+-   A portal domain of the standby's own. The ownership record is keyed on the portal domain, so a standby that reuses the old primary's portal domain is the same member to it and can't fence the old primary when it comes back.
+
+## 1. Install the standby secondary and join it
+
+A standby secondary holds trust with every other location, and is installed so that you can promote it. Install it with the `secondary` role, and join it to the primary either through the shared bucket or with a pairing token:
+
+-   With a shared bucket, as described in [Configuring a multi-DC deployment](/edb-postgres-ai/current/hybrid-manager/install/configuration/multi_dc/multi-dc/).
+
+-   With a pairing token, run `edbctl multi-dc create-token` on the primary and `edbctl multi-dc join` on the standby, as described in [Linking locations with pairing tokens](/edb-postgres-ai/current/hybrid-manager/install/configuration/multi_dc/pairing-token-federation/).
+
+Install the standby with the primary's scenarios, keep the HM console on it, and give its location the same capacity as the primary's, because after a promotion it runs the full control plane. See [Components for secondary locations](/edb-postgres-ai/current/hybrid-manager/install/configuration/multi_dc/multi-dc/#components-for-secondary-locations). The operator's preflight refuses a standby that doesn't run every scenario the old primary ran, as the `hm-metadata.json` file in the old primary's backup folder records them.
+
+!!! Important
+A promotion replaces the standby's internal databases and control plane state with the old primary's. Anything held only in the standby's own internal databases doesn't survive it. The Postgres clusters that run in the standby's location are managed by the primary, so they come back with the primary's Postgres management resources.
+!!!
+
+## 2. Check the trust with every location
+
+On the standby, run:
+
+```bash
+edbctl multi-dc status
+```
+
+The `Pairing` line has to read `complete`, which means the standby holds trust with every other location:
+
+-   `incomplete` means trust is missing with a location. The table below the line names it.
+
+-   `unverifiable` means the standby hasn't received the location list yet, or the list doesn't name the standby yet.
+
+A promotion refuses an `incomplete` or `unverifiable` pairing unless you force it.
+
+## 3. Record the values that a promotion needs
+
+A promotion needs three values about the old primary. Record them with the rest of the environment's configuration, because the old primary isn't there to read them from after a disaster.
+
+On the primary, read the backup folder and the location ID:
+
+```bash
+kubectl get hcp edbpgai -o jsonpath='{.spec.globalParameters.internal_backup_folder}{"\n"}'
+kubectl get hcp edbpgai -o jsonpath='{.spec.componentsParameters.upm-beacon.beacon_location_id}{"\n"}'
+```
+
+Then record all three values:
+
+```bash
+export FROM_FOLDER=<the primary's internal_backup_folder>
+export FROM_LOCATION_ID=<the primary's beacon_location_id>
+export FROM_SECRET=<namespace/name of a Secret on the standby that reads and writes the primary's bucket>
+```
+
+Where:
+
+-   `FROM_FOLDER` is the folder of the old primary's backups. If you lose it, find it again in the bucket: the `hm-metadata.json` file of each folder names the portal domain of the HM that wrote it.
+
+-   `FROM_LOCATION_ID` is the `beacon_location_id` itself, such as `gke-1109133232-main`, not the name of its `Location` resource, such as `managed-gke-1109133232-main`. A promotion with `--mode primary-only` needs it, and nothing in the bucket records it.
+
+-   `FROM_SECRET` is a Secret on the standby that describes the old primary's object storage, in the same shape as `edb-object-storage`. The takeover reads the old primary's folder through it and writes its claim there, `hm-ownership.json`, so the Secret needs write access as well as read access. With read access only, the takeover fails at the `Claim` stage with the message `cannot claim the takeover of` the folder.
+
+    -   With a shared bucket, the standby's own `edb-object-storage` secret already reads and writes it, so `edb-system/edb-object-storage` works.
+
+    -   With a bucket for each location, create a Secret on the standby with read and write access to the primary's bucket, under a name of its own, such as `edb-system/old-primary-store`. Don't name it `edb-object-storage`: the storage location operator finds both secrets and conflicts.
+
+## 4. Know the recovery point
+
+A promotion restores two kinds of state, and each one has its own recovery point:
+
+| State | Recovered up to |
+|---|---|
+| Internal databases | Their last archived WAL, so near-continuously |
+| Postgres management resources: the `Location` resources, and the `RemotePG`, `ClusterWrapper` and `BackupWrapper` resources of your Postgres clusters | The newest completed full Velero backup of the Kubernetes state. HM takes one every hour and one every day by default |
+
+The takeover restores these resources from that one backup, so a management change made after it isn't in it. In the surviving locations, where the clusters keep running, a cluster deleted since then comes back, a cluster created since then keeps running without being managed, and a scaling change since then is reversed.
+
+If that matters to you, take backups of the Kubernetes state more often than the defaults, or take a Velero backup after each management change. See [Configuring backups](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/backup_considerations/).
+
+## 5. Plan for the clients that don't follow the primary
+
+The beacon agents of the locations follow a promotion on their own: each surviving location derives the new primary, redeploys its Beacon component, and its agent dials the new primary. They need no DNS change.
+
+These clients use the address they were given, so after a promotion you point them at the new primary's portal domain:
+
+-   The HM console.
+-   edbctl users.
+-   Any beacon agent outside the locations, such as a standalone agent.
+
+HM serves its portal only under its own domain, so there's no shared name to repoint. Record the portal domain of every location that can become primary, and the list of clients that you need to repoint.
