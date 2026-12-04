@@ -39,6 +39,7 @@ Every row in all three tables carries these columns:
 | `export_status`          | text        | `pending`, `exported`, or `failed`. Only meaningful when the [exporter worker](#exporting-traces-logs-and-metrics) is enabled — stays `pending` forever otherwise.                                                                                                                               |
 | `export_attempts`        | integer     | Number of export attempts made so far.                                                                                                                                                                                                                                                           |
 | `next_export_attempt_at` | timestamptz | Earliest time the exporter will retry this row. `NULL` once exported or permanently failed.                                                                                                                                                                                                      |
+| `export_claimed_until`   | timestamptz | Set by the exporter while it holds the row for a delivery, to when the claim lapses. `NULL` otherwise. Added in AIDB 7.11.0. |
 | `last_export_error`      | text        | Error message from the most recent failed export attempt.                                                                                                                                                                                                                                        |
 | `source`                 | text        | `internal` for telemetry emitted by AIDB itself; `external` for telemetry submitted by other callers. Added in AIDB 7.9.0.                                                                                                                                                                       |
 | `principal`              | text        | The database login (`session_user`) that wrote the row, for both internal and external telemetry. Behind a shared login or a connection pooler, the column names the login, not the person. The column is separate from the calling user recorded in a governance decision. Added in AIDB 7.9.0. |
@@ -181,11 +182,55 @@ Takes no arguments and returns `void`. Safe to call while the cleaner background
 SELECT aidb.run_otel_retention_cleanup();
 ```
 
-!!!note
-There's no equivalent manual trigger for the exporter. Forwarding to an external collector only ever runs from the exporter worker's own tick, so that a delivery in progress never shares a transaction with anything else that could roll it back and risk sending the same row twice.
-!!!
+To ask the exporter for a pass instead, see [Triggering an export](#triggering-an-export).
 
 Internally, the `database` client and the `ingest_*` functions use the same writer, which stores the rows as the table owner. AIDB 7.11.0 removed the `aidb_otel.store_*()` and `aidb_otel.insert_*()` SQL functions, so no SQL function writes AIDB's own telemetry. `aidb_users` has no privileges on the `aidb_otel` schema, and has no `SELECT` on the tables.
+
+## Triggering an export
+
+The exporter background worker forwards stored telemetry on its own tick (see [Exporting traces, logs, and metrics](#exporting-traces-logs-and-metrics)). A row that failed to deliver waits out a retry backoff before the exporter tries it again. Use `aidb.request_otel_export()` to make those rows eligible and wake the worker now, for example after you fix the collector or its network path.
+
+### `aidb.request_otel_export()`
+
+Asks the exporter worker for an out-of-cycle pass. The function delivers nothing and makes no request to the collector itself. A call runs inside your transaction, and a rollback after a delivery would send the same row again on retry. Instead, the function:
+
+1. Clears the retry backoff of every `pending` row, so the row is due immediately. It skips a row that the exporter holds for a delivery in progress.
+2. Optionally resets `failed` rows to `pending`, with no attempts, when you pass `include_failed`.
+3. Wakes the exporter worker when your transaction commits. The worker's own loop then delivers the rows.
+
+A call that rolls back changes no row and wakes no worker.
+
+Requires the `aidb_governance` role (see [Managing audit access](../install/configure#managing-audit-access-with-the-aidb_governance-role)). `aidb_users` has no `EXECUTE` on this function. The exporter worker must be running for the database, which needs `aidb.otel_exporter_enabled` and an endpoint. See [Configuring AIDB parameters](../install/configure#opentelemetry-tracing).
+
+#### Parameters
+
+| Parameter        | Type | Default        | Description                                                                                                                                                              |
+|------------------|------|----------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `requeue_failed` | TEXT | `pending_only` | `pending_only` clears the backoff of `pending` rows only. `include_failed` also resets rows with `export_status = 'failed'` to `pending`, so the exporter tries them again. Any other value is an error. |
+
+#### Returns
+
+One row:
+
+| Column          | Description                                                                                                                               |
+|-----------------|-------------------------------------------------------------------------------------------------------------------------------------------|
+| `outcome`       | `signaled` when the call woke the worker. `no_worker` when no exporter worker is running for the database, so the rows wait for one. `throttled` when the same session called the function less than 5 seconds ago, and nothing changed. |
+| `worker_pid`    | The process ID of the worker that the call woke. `NULL` when the outcome isn't `signaled`.                                                |
+| `rows_made_due` | The number of `pending` rows whose backoff the call cleared.                                                                              |
+| `rows_requeued` | The number of `failed` rows that the call reset to `pending`. Always `0` for `pending_only`.                                              |
+
+The throttle applies to each session, so another session isn't throttled. The function writes no audit row.
+
+```sql
+SELECT * FROM aidb.request_otel_export('include_failed');
+__OUTPUT__
+ outcome  | worker_pid | rows_made_due | rows_requeued
+----------+------------+---------------+---------------
+ signaled |      41827 |             3 |             12
+(1 row)
+```
+
+A reset row keeps the failure message in `last_export_error` until the next attempt replaces it. If the collector is still unreachable, the exporter marks the row `failed` again after `aidb.otel_exporter_max_retries` attempts.
 
 ## Running background workers
 
