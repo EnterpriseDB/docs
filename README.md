@@ -27,61 +27,108 @@ We recommend using MacOS to work with the EDB Docs application.
 
 At this point you have a couple options.
 
-- [**Quick set up with Docker**](#get-started-quickly-with-docker)
+- [**Preview the docs locally**](#preview-the-docs-locally)
 
-  This is the preferred set up method. Choose this option if you just want to make updates to documentation, and don't want to worry about installing and managing the correct version of Node.
+  This is the preferred set up method. Choose this option if you just want to make updates to documentation and see them as you write. It needs only Docker and Node (for `npm run`); there's nothing to install with npm.
 
 - [**Set up a full development environment**](#set-up-a-full-development-environment)
 
   Choose this option if you are an advanced user and need to make more in depth changes to the docs application, such as new functionality.
 
-### Get Started Quickly With Docker
+### Preview the docs locally
 
-1. Install Docker on your mac. [Follow the direction below.](#install-docker-using-homebrew)
+The preview runs the new (Docusaurus) build of the docs site in Docker, against your checkout. It shows the site as it will be published, and updates a page within moments of saving the file. It works on macOS and Linux (and on Windows inside WSL).
+
+#### Before the first start (once)
+
+1. Install Docker Desktop. [Follow the directions below.](#install-docker-using-homebrew)
+
+1. Give Docker at least 10 GB of memory: in Docker Desktop, open **Settings** > **Resources**, set **Memory limit** to 10 GB or more, and select **Apply & restart**. (The default is half your Mac's memory, which is 8 GB on a 16 GB Mac. The preview runs with less, but more slowly.)
+
+1. Log in to the GitHub container registry, so Docker can download the preview's image. The image is internal to the EnterpriseDB GitHub organization, so you need a GitHub token that can read packages:
+
+   1. Create a token (classic) at [github.com/settings/tokens/new](https://github.com/settings/tokens/new?scopes=read:packages&description=EDB%20docs%20preview), with the `read:packages` scope only, and an expiration date that suits you. Copy it.
+
+      If you already set up the icons token from [Prepare your environment to download icons](#prepare-your-environment-to-download-icons) (the `NPM_TOKEN` in your `.env.development`), it has the same scope: you can use it instead.
+
+   1. On [your tokens page](https://github.com/settings/tokens), select **Configure SSO** next to the token, then **Authorize** next to EnterpriseDB.
+
+   1. In your terminal, run:
+
+      ```shell
+      docker login ghcr.io -u <your GitHub username>
+      ```
+
+      and paste the token when it asks for a password. Docker remembers it (on a Mac, in your keychain), so you don't do this again until the token expires.
+
+#### Start, stop and update
+
+From your clone of this repo:
+
+- `npm run start` downloads the newest preview image, starts it, and waits until it's ready. Then open [http://localhost:3000/docs/](http://localhost:3000/docs/).
+- `npm run stop` stops it.
+- `npm run logs` shows what it's doing (press `ctrl`+`c` to stop following; the preview keeps running).
+- `npm run status` says whether it's running, and what it's doing.
+- `npm run update-preview` updates it to the newest build tools (see below).
+
+What to expect:
+
+- **The first start** downloads the image (a few minutes), then reads the whole site's content (about 2 minutes) before the first page appears. Later starts are quicker (about 20 seconds), since the preview keeps its work in Docker volumes between runs.
+- **The first time you open a page of a product** (PGD, EPAS, ...), the preview starts a server for that product, which takes a few seconds; you see a waiting page meanwhile. It serves a product's latest version. A couple of products' servers stay running; opening another stops the one used least recently.
+- **When you save a file,** the page reloads by itself, usually within a second or two.
+- **The status box** in the bottom-left corner of every page shows what the preview is doing: reading changes, problems in the files you just edited (lint findings, links that reach no page), and errors that stop a page from building. Select it for the details.
+- It follows your checkout: switching branches updates the preview too.
+
+**Updates.** The preview checks every few hours whether newer build tools have been published. When they have, the status box and `npm run logs` say *build tools update available: run npm run update-preview*. Run that: it downloads the new image and restarts the preview. New build tools reread the content (about 2 minutes), but the preview's other work is kept. `npm run start` also gets the newest image each time.
+
+The preview runs one at a time, from whichever checkout started it (docs or docs-editorial): starting it from another checkout switches it there.
+
+#### Resolving issues with the preview
+
+- **"Docker isn't logged in to ghcr.io, or your token can't read the preview image".** Do the [login steps](#before-the-first-start-once) again: the token may have expired, lack `read:packages`, or not be authorized for EnterpriseDB SSO.
+- **"Docker isn't running".** Start Docker Desktop, wait until it says it's running, and run `npm run start` again.
+- **Docker has less than 10 GB of memory.** `npm run start` warns about it. Raise it as in [the first steps](#before-the-first-start-once). Signs of too little memory: product servers restarting often, or the preview stopping by itself (`npm run status` says it isn't running).
+- **Edits don't reach the page.** If `npm run logs` doesn't show `changed file(s)` when you save, your file sharing isn't delivering file events. Restart the preview polling for changes instead:
+
+  ```shell
+  npm run stop
+  CHOKIDAR_USEPOLLING=1 npm run start
+  ```
+
+- **Port 3000 is in use.** Stop whatever uses it, or run the preview on another port: `DOCS_PREVIEW_PORT=3001 npm run start`, then open `http://localhost:3001/docs/`.
+- **An error that says the content needs newer build tools** (a registry or schema error on content that looks right): run `npm run update-preview`.
+- **Starting over.** `npm run stop`, then `docker volume rm edb-docs-preview_work edb-docs-preview_cache` deletes the preview's work, and the next start begins from scratch.
+- The checkout must be a normal clone: the preview reads its `.git` directory, which a `git worktree` doesn't have.
+
+#### The Gatsby quickstart (until the cutover)
+
+The current production site is still built with Gatsby, and its Docker quickstart stays available until the site moves to the new build, for comparing the two:
 
 1. If you're a member of the EnterpriseDB Github Org, [follow the instructions below](#prepare-your-environment-to-download-icons) to enable icons in the docs application.
 
-1. Navigate to the cloned repo directory in your terminal
+1. Run `npm run gatsby:start`. The application starts in the background and takes a few minutes to load.
 
-1. Run `npm run start`. The application will start in the background and take a few minutes to load.
+1. You can view logs and monitor the startup process by running `npm run gatsby:logs`. Once it's finished it can be accessed at [http://localhost:8000/](http://localhost:8000).
 
-1. You can view logs and monitor the startup process by running `npm run logs`. Once it's finished it can be accessed at [http://localhost:8000/](http://localhost:8000).
+- `npm run gatsby:stop` — Stop the dev server
 
-#### Additional Commands and Options for the Docker Environment
-
-- `npm run stop` — Stop the dev server
-
-- `npm run logs` — View logs from the server, to exit the logs press `ctrl`+`c`
-
-- `npm run shell` — open up a shell for the dev container
+- `npm run gatsby:logs` — View logs from the server, to exit the logs press `ctrl`+`c`
 
 - `npm run docker:rebuild` — rebuild the images used for the dev container
 
 - To run the server on a different port, change the `PORT` config in `.env.development` and restart the dev server
 
-#### Resolving issues in the Docker Environment
-
-If you find that the container crashes frequently or see that your container has exited with code 137, increasing the Docker memory should help. Allocating at least 4GB is recommended.
-
-1. Open Docker Desktop
-
-1. Go to Preferences (gear icon in the top right corner)
-
-1. Click on Resources in the left nav menu
-
-1. In the Memory section, adjust the slider to 8.00 GB
-
-1. Click Apply & Restart button
+If you find that the container crashes frequently or see that your container has exited with code 137, increase Docker's memory as described for the preview above.
 
 If you are still experiencing errors or other issues with the site, try the following in the project folder:
 
-1. `npm run stop` then `npm run start` to restart the docker container
+1. `npm run gatsby:stop` then `npm run gatsby:start` to restart the docker container
 
-1. `npm run docker:rebuild` then `npm run stop` and `npm run start` to rebuild and restart the container
+1. `npm run docker:rebuild` then `npm run gatsby:stop` and `npm run gatsby:start` to rebuild and restart the container
 
 ### Install Docker using Homebrew
 
-You will need to follow these instructions if you want to build PDFs locally, or get started quickly with Docker.
+You will need to follow these instructions if you want to preview the docs locally, or build PDFs locally.
 
 ```shell
 brew install --cask docker

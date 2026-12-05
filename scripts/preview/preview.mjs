@@ -1,0 +1,473 @@
+#!/usr/bin/env node
+// The live preview's host-side wrapper (docker/docker-compose.preview.yaml).
+// No dependencies: it runs with whatever Node writers already have.
+//
+//   node scripts/preview/preview.mjs start    pull the image, check Docker, start, wait until ready
+//   node scripts/preview/preview.mjs stop     stop it (the caches stay, in Docker volumes)
+//   node scripts/preview/preview.mjs logs     follow its output
+//   node scripts/preview/preview.mjs update   pull the newest image and recreate the container
+//   node scripts/preview/preview.mjs status   whether it's running, and what it's doing
+//
+// The update check. The container has no GitHub credentials, so the wrapper
+// compares the running image with the registry's :main, using the writer's
+// own `docker login ghcr.io`. A small background process does it (started by
+// start, update and logs, if it isn't running; stopped by stop; it exits by
+// itself once the container has stopped), every DOCS_PREVIEW_CHECK_HOURS (3).
+// When they differ it writes .preview-status/update-available, which the
+// container reads (mounted at /status) and the overlay shows. Starting or
+// updating removes it. A background process rather than a check only on each
+// command, because writers keep the preview running for days and look at the
+// browser, not the terminal; it's restarted by any command, so a reboot or a
+// killed terminal costs at most one interval.
+//
+// Environment:
+//   DOCS_PREVIEW_PORT         the port on this machine (3000)
+//   DOCS_PREVIEW_IMAGE        the image (ghcr.io/enterprisedb/docs-build-docusaurus-dev:main)
+//   DOCS_PREVIEW_PULL=0       don't pull on start, and don't check for updates (a local image)
+//   DOCS_PREVIEW_CHECK_HOURS  hours between update checks (3)
+//   DOCS_PREVIEW_OPEN=0       don't open a browser once ready (macOS)
+//   CHOKIDAR_USEPOLLING=1     poll for file changes, when edits don't reach the preview
+//   DOCS_DEV_MAX_SERVERS, DOCS_DEV_MEMORY_GB   passed to the preview (see its --help)
+
+import {spawn, spawnSync} from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const COMPOSE_FILE = path.join(ROOT, 'docker', 'docker-compose.preview.yaml');
+const STATUS_DIR = path.join(ROOT, '.preview-status');
+const FLAG = path.join(STATUS_DIR, 'update-available');
+const PIDFILE = path.join(STATUS_DIR, 'update-checker.pid');
+const CHECK_LOG = path.join(STATUS_DIR, 'update-checker.log');
+const CONTAINER = 'edb-docs-preview';
+const SERVICE = 'preview';
+const IMAGE = process.env.DOCS_PREVIEW_IMAGE || 'ghcr.io/enterprisedb/docs-build-docusaurus-dev:main';
+const PORT = process.env.DOCS_PREVIEW_PORT || '3000';
+const URL_BASE = `http://localhost:${PORT}/docs/`;
+const STATUS_URL = 'http://127.0.0.1:3000/docs/__preview/status'; // inside the container
+const PULL = !/^(0|false|no|off)$/i.test(process.env.DOCS_PREVIEW_PULL ?? '');
+const CHECK_MS = Math.max(0.05, Number(process.env.DOCS_PREVIEW_CHECK_HOURS) || 3) * 3600_000;
+const MIN_MEMORY_GB = 10;
+const README = 'README.md, "Preview the docs locally"';
+
+const log = (m = '') => console.log(m);
+const warn = (m) => console.error(`\n! ${m.replace(/\n/g, '\n  ')}\n`);
+class Fatal extends Error {}
+const fail = (m) => {
+  throw new Fatal(m);
+};
+
+/** Runs a command, capturing its output. */
+function run(cmd, args, opts = {}) {
+  const r = spawnSync(cmd, args, {cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...opts});
+  if (r.error?.code === 'ENOENT') fail(`${cmd} isn't installed, or isn't on your PATH. See ${README}.`);
+  return {ok: r.status === 0, status: r.status, out: (r.stdout ?? '').trim(), err: (r.stderr ?? '').trim()};
+}
+/** Runs a command with its output on this terminal. */
+function runLive(cmd, args) {
+  const r = spawnSync(cmd, args, {cwd: ROOT, stdio: 'inherit'});
+  if (r.error?.code === 'ENOENT') fail(`${cmd} isn't installed, or isn't on your PATH. See ${README}.`);
+  return r.status === 0;
+}
+const compose = (...args) => ['compose', '-f', COMPOSE_FILE, ...args];
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ---------------------------------------------------------------- Docker
+
+function checkDocker() {
+  const r = run('docker', ['info', '--format', '{{json .}}']);
+  if (!r.ok) {
+    fail(
+      'Docker isn\'t running (or this terminal can\'t reach it). Start Docker Desktop, wait until it says\n' +
+        `it's running, and try again.${r.err ? `\n\ndocker said: ${r.err.split('\n').slice(-3).join('\n')}` : ''}`,
+    );
+  }
+  let info = {};
+  try {
+    info = JSON.parse(r.out);
+  } catch {
+    // an old docker: skip the memory check
+  }
+  const composeVersion = run('docker', ['compose', 'version', '--short']);
+  if (!composeVersion.ok) fail(`This Docker has no "docker compose". Update Docker Desktop. See ${README}.`);
+  return info;
+}
+
+function checkMemory(info) {
+  const gb = Number(info.MemTotal) / 1024 ** 3;
+  if (!gb) return;
+  if (gb < MIN_MEMORY_GB - 0.5) {
+    warn(
+      `Docker has ${gb.toFixed(1)} GB of memory; the preview wants at least ${MIN_MEMORY_GB} GB. It will run, but more\n` +
+        'slowly, and may restart product servers often.\n' +
+        'To give Docker more: Docker Desktop > Settings > Resources > Memory limit, then Apply & restart.',
+    );
+  } else {
+    log(`Docker has ${gb.toFixed(1)} GB of memory.`);
+  }
+}
+
+const isDenied = (text) => /denied|unauthori[sz]ed|authentication required|403 Forbidden|no basic auth credentials/i.test(text);
+const loginHelp = () =>
+  'Docker isn\'t logged in to ghcr.io, or your token can\'t read the preview image. Do the one-time login\n' +
+  `in ${README}:\n\n` +
+  '  docker login ghcr.io -u <your GitHub username>\n\n' +
+  'and paste a GitHub token (classic) with the read:packages scope, authorized for EnterpriseDB SSO,\n' +
+  'as the password. The token in your .env.development (NPM_TOKEN), for the icons, works too.';
+
+function localImageExists() {
+  return run('docker', ['image', 'inspect', IMAGE, '--format', '{{.Id}}']).ok;
+}
+
+function pull() {
+  if (!PULL) {
+    log('DOCS_PREVIEW_PULL=0: using the local image, without pulling.');
+    if (!localImageExists()) fail(`There's no local image ${IMAGE}.`);
+    return;
+  }
+  log(`Pulling ${IMAGE} (the first time takes a few minutes)...`);
+  const r = spawnSync('docker', ['pull', IMAGE], {cwd: ROOT, stdio: ['ignore', 'inherit', 'pipe'], encoding: 'utf8'});
+  const err = r.stderr ?? '';
+  if (r.status === 0) return;
+  process.stderr.write(err);
+  if (localImageExists()) {
+    warn(`Couldn't pull the newest image, so this starts the one you already have.${isDenied(err) ? `\n\n${loginHelp()}` : ''}`);
+    return;
+  }
+  if (isDenied(err)) fail(loginHelp());
+  fail('Couldn\'t pull the preview image (see above). Check your network connection and try again.');
+}
+
+function up() {
+  fs.mkdirSync(STATUS_DIR, {recursive: true});
+  const r = spawnSync('docker', compose('up', '-d', '--remove-orphans'), {cwd: ROOT, stdio: ['ignore', 'inherit', 'pipe'], encoding: 'utf8'});
+  if (r.status === 0) return;
+  const err = r.stderr ?? '';
+  process.stderr.write(err);
+  if (/port is already allocated|address already in use|ports are not available/i.test(err)) {
+    fail(
+      `Port ${PORT} is in use by something else on this machine. Stop that, or use another port:\n\n` +
+        `  DOCS_PREVIEW_PORT=3001 npm run start`,
+    );
+  }
+  fail('Couldn\'t start the preview (see above).');
+}
+
+const containerState = () => {
+  const r = run('docker', ['inspect', CONTAINER, '--format', '{{.State.Status}}']);
+  return r.ok ? r.out : null;
+};
+
+/** The orchestrator's status JSON, read inside the container (no host networking involved). */
+function readStatus() {
+  const r = run('docker', [
+    'exec',
+    CONTAINER,
+    'node',
+    '-e',
+    `fetch(${JSON.stringify(STATUS_URL)}).then((r) => r.text()).then((t) => process.stdout.write(t), () => process.exit(1))`,
+  ]);
+  if (!r.ok) return null;
+  try {
+    return JSON.parse(r.out);
+  } catch {
+    return null;
+  }
+}
+
+function openBrowser(url) {
+  if (/^(0|false|no|off)$/i.test(process.env.DOCS_PREVIEW_OPEN ?? '') || !process.stdout.isTTY) return;
+  if (process.platform === 'darwin') spawn('open', [url], {stdio: 'ignore', detached: true}).unref();
+}
+
+async function waitUntilReady() {
+  const started = Date.now();
+  const elapsed = () => `${Math.round((Date.now() - started) / 1000)} s`;
+  let shownUrl = false;
+  let lastLine = '';
+  const line = (text) => {
+    if (text === lastLine) return;
+    lastLine = text;
+    log(text);
+  };
+  while (Date.now() - started < 20 * 60_000) {
+    const state = containerState();
+    if (state !== 'running') {
+      log('');
+      runLive('docker', compose('logs', '--tail', '40', SERVICE));
+      fail(`The preview stopped (${state ?? 'no container'}); its last output is above.`);
+    }
+    const s = readStatus();
+    if (s) {
+      if (!shownUrl) {
+        log(`\nThe preview is at ${URL_BASE}`);
+        shownUrl = true;
+      }
+      if (s.phase === 'idle') {
+        log(`Ready (${elapsed()}). Pages open a product's server the first time you visit one: that takes a few seconds.`);
+        openBrowser(URL_BASE);
+        return;
+      }
+      if (s.phase === 'error') {
+        warn(
+          `The preview started, but its last update failed:\n${(s.errors ?? []).slice(0, 8).join('\n')}\n\n` +
+            'Fix the content and save, and it tries again. `npm run logs` shows more.',
+        );
+        return;
+      }
+      line(
+        s.phase === 'starting'
+          ? 'Reading the content (the first time takes about 2 minutes; later starts are quicker)...'
+          : `Updating (${s.phase})...`,
+      );
+    } else {
+      line('Waiting for the preview to answer...');
+    }
+    await sleep(2000);
+  }
+  warn(`The preview is taking a long time to start. \`npm run logs\` shows what it's doing; it's at ${URL_BASE}`);
+}
+
+// ---------------------------------------------------------------- updates
+
+/** The running image's registry digests, and its id. */
+function runningImage() {
+  const id = run('docker', ['inspect', CONTAINER, '--format', '{{.Image}}']);
+  if (!id.ok) return null;
+  const digests = run('docker', ['image', 'inspect', id.out, '--format', '{{json .RepoDigests}}']);
+  let repoDigests = [];
+  try {
+    repoDigests = JSON.parse(digests.out) ?? [];
+  } catch {
+    // none
+  }
+  return {id: id.out, digests: repoDigests.map((d) => d.split('@')[1]).filter(Boolean)};
+}
+
+/** The registry's digest for IMAGE, without downloading it: null when it can't tell. */
+function remoteDigest() {
+  const r = run('docker', ['buildx', 'imagetools', 'inspect', IMAGE, '--format', '{{json .Manifest}}']);
+  if (r.ok) {
+    try {
+      return {digest: JSON.parse(r.out).digest};
+    } catch {
+      // fall through
+    }
+  }
+  return {digest: null, error: r.err || r.out};
+}
+
+/**
+ * Compares the running image with the registry's. Returns 'current', 'update'
+ * or 'unknown' (with why).
+ */
+export function compareImages(running, remote) {
+  if (!running) return {result: 'unknown', why: 'the preview isn\'t running'};
+  if (!remote.digest) return {result: 'unknown', why: `couldn't read the registry: ${remote.error ?? 'no digest'}`};
+  if (!running.digests.length) return {result: 'unknown', why: 'the running image was built locally, not pulled'};
+  if (running.digests.includes(remote.digest)) return {result: 'current'};
+  return {result: 'update', digest: remote.digest};
+}
+
+function checkForUpdate() {
+  const verdict = compareImages(runningImage(), remoteDigest());
+  if (verdict.result === 'update') {
+    fs.mkdirSync(STATUS_DIR, {recursive: true});
+    const text = `a newer image was published (${verdict.digest.slice(7, 19)})\n`;
+    if (!fs.existsSync(FLAG) || fs.readFileSync(FLAG, 'utf8') !== text) fs.writeFileSync(FLAG, text);
+  } else if (verdict.result === 'current') {
+    fs.rmSync(FLAG, {force: true});
+  }
+  return verdict;
+}
+
+const clearFlag = () => fs.rmSync(FLAG, {force: true});
+
+function readPid() {
+  try {
+    const pid = Number(fs.readFileSync(PIDFILE, 'utf8').trim());
+    return pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether pid is a running update checker of this wrapper (not a reused pid). */
+function isChecker(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  if (process.platform === 'win32') return true;
+  const r = run('ps', ['-p', String(pid), '-o', 'command=']);
+  return r.ok && r.out.includes('preview.mjs') && r.out.includes('watch-updates');
+}
+
+function ensureChecker() {
+  if (!PULL) return;
+  const pid = readPid();
+  if (pid && isChecker(pid)) return;
+  fs.mkdirSync(STATUS_DIR, {recursive: true});
+  const out = fs.openSync(CHECK_LOG, 'a');
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'watch-updates'], {
+    cwd: ROOT,
+    detached: true,
+    stdio: ['ignore', out, out],
+    env: process.env,
+    windowsHide: true,
+  });
+  fs.writeFileSync(PIDFILE, `${child.pid}\n`);
+  child.unref();
+}
+
+function stopChecker() {
+  const pid = readPid();
+  if (pid && isChecker(pid)) {
+    try {
+      process.kill(pid);
+    } catch {
+      // gone already
+    }
+  }
+  fs.rmSync(PIDFILE, {force: true});
+}
+
+/** The background checker's loop: exits once the container has stopped. */
+async function watchUpdates() {
+  const stamp = () => new Date().toISOString();
+  // Keep the log short: the last 200 lines from earlier runs.
+  try {
+    const lines = fs.readFileSync(CHECK_LOG, 'utf8').split('\n');
+    if (lines.length > 400) fs.writeFileSync(CHECK_LOG, lines.slice(-200).join('\n'));
+  } catch {
+    // no log yet
+  }
+  console.log(`${stamp()} update checker started (pid ${process.pid}, every ${(CHECK_MS / 3600_000).toFixed(2)} h)`);
+  let next = Date.now() + 60_000; // the first check soon after start (start has just pulled)
+  for (;;) {
+    if (containerState() !== 'running') {
+      console.log(`${stamp()} the preview isn't running: exiting`);
+      break;
+    }
+    if (readPid() !== process.pid) {
+      console.log(`${stamp()} another checker took over: exiting`);
+      return;
+    }
+    if (Date.now() >= next) {
+      try {
+        const v = checkForUpdate();
+        console.log(`${stamp()} ${v.result}${v.why ? `: ${v.why}` : ''}${v.digest ? ` (${v.digest})` : ''}`);
+      } catch (e) {
+        console.log(`${stamp()} check failed: ${e.message}`);
+      }
+      next = Date.now() + CHECK_MS;
+    }
+    await sleep(Math.min(60_000, Math.max(1000, next - Date.now())));
+  }
+  if (readPid() === process.pid) fs.rmSync(PIDFILE, {force: true});
+}
+
+// ---------------------------------------------------------------- commands
+
+async function start() {
+  const info = checkDocker();
+  checkMemory(info);
+  pull();
+  log('Starting the preview...');
+  up();
+  clearFlag();
+  ensureChecker();
+  await waitUntilReady();
+  log('\n`npm run logs` follows its output; `npm run stop` stops it.');
+}
+
+async function update() {
+  checkDocker();
+  if (!PULL) fail('DOCS_PREVIEW_PULL=0 is set: there\'s nothing to pull.');
+  log(`Pulling ${IMAGE}...`);
+  const r = spawnSync('docker', ['pull', IMAGE], {cwd: ROOT, stdio: ['ignore', 'inherit', 'pipe'], encoding: 'utf8'});
+  if (r.status !== 0) {
+    process.stderr.write(r.stderr ?? '');
+    fail(isDenied(r.stderr ?? '') ? loginHelp() : 'Couldn\'t pull the newest image (see above).');
+  }
+  log('Restarting the preview on the new image (its caches are kept)...');
+  up();
+  clearFlag();
+  // The replaced image, now unused.
+  run('docker', ['image', 'prune', '-f', '--filter', 'label=org.opencontainers.image.source=https://github.com/EnterpriseDB/docs-build-docusaurus']);
+  ensureChecker();
+  await waitUntilReady();
+}
+
+function stop() {
+  stopChecker();
+  checkDocker();
+  if (!runLive('docker', compose('down'))) fail('Couldn\'t stop the preview (see above).');
+  log('Stopped. Its caches stay in Docker volumes, so the next start is quicker.');
+}
+
+function logs(args) {
+  checkDocker();
+  if (containerState() === 'running') ensureChecker();
+  else log('(The preview isn\'t running: these are its last logs. `npm run start` starts it.)');
+  if (fs.existsSync(FLAG)) log('Build tools update available: run npm run update-preview\n');
+  runLive('docker', compose('logs', '-f', '--tail', '200', ...args, SERVICE));
+}
+
+function status() {
+  checkDocker();
+  const state = containerState();
+  if (state !== 'running') {
+    log(`The preview isn't running${state ? ` (${state})` : ''}. \`npm run start\` starts it.`);
+    return;
+  }
+  ensureChecker();
+  const s = readStatus();
+  log(`The preview is running at ${URL_BASE}${s ? `: ${s.phase}` : ' (not answering yet)'}`);
+  if (s?.buildSha) log(`Build tools: ${s.buildSha}`);
+  for (const server of s?.servers ?? []) log(`  server: ${server.build} (${server.state}${server.rss ? `, ${(server.rss / 1024 ** 3).toFixed(1)} GB` : ''})`);
+  if (fs.existsSync(FLAG)) log('Build tools update available: run npm run update-preview');
+}
+
+const USAGE = `Usage: node scripts/preview/preview.mjs <start|stop|logs|update|status|check-update>
+(npm run start | stop | logs | update-preview)`;
+
+async function main() {
+  const [cmd, ...rest] = process.argv.slice(2);
+  switch (cmd) {
+    case 'start':
+      return start();
+    case 'stop':
+      return stop();
+    case 'logs':
+      return logs(rest);
+    case 'update':
+      return update();
+    case 'status':
+      return status();
+    case 'check-update': {
+      checkDocker();
+      const v = checkForUpdate();
+      log(v.result === 'update' ? 'Build tools update available: run npm run update-preview' : v.result === 'current' ? 'Up to date.' : `Can't tell: ${v.why}.`);
+      return;
+    }
+    case 'watch-updates':
+      return watchUpdates();
+    default:
+      log(USAGE);
+      process.exitCode = cmd ? 1 : 0;
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((e) => {
+    if (e instanceof Fatal) {
+      console.error(`\n${e.message}\n`);
+      process.exitCode = 1;
+    } else {
+      throw e;
+    }
+  });
+}
