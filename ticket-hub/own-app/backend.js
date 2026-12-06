@@ -184,6 +184,12 @@ const assets = {
 const downloads = {
   async save({ filename, data, mimeType }){
     const blob = data instanceof Blob ? data : new Blob([data], { type: mimeType || 'application/octet-stream' });
+    if (window.ZiarAndroid && window.ZiarAndroid.saveFile){   // Android app: hand the file to the phone's Downloads folder
+      const url = await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsDataURL(blob); });
+      const res = window.ZiarAndroid.saveFile(filename || 'download', blob.type || mimeType || 'application/octet-stream', String(url).split(',')[1] || '');
+      if (res !== 'ok') { const e = new Error(res || 'Could not save the file'); throw e; }
+      return { saved: true };
+    }
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename || 'download';
     document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
     return { saved: true };

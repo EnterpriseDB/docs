@@ -1,0 +1,88 @@
+name: Ziar Imaar Hub Android app
+
+# Builds the Android app (APK) of the standalone hub and publishes it as a GitHub release.
+# Runs when the hub changes on the claude/app-j8glo1 branch, or by hand from the Actions tab.
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/app-j8glo1]
+    paths:
+      - 'ticket-hub/own-app/dist/**'
+      - 'ticket-hub/android/**'
+      - '.github/workflows/hub-apk.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hub-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # One signing key for every build, so new versions install over the old one.
+      # If the repository secret APK_KEYSTORE_B64 is set it is used; otherwise a key is made once and kept in the cache.
+      - name: Restore signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.ziar-hub-key
+          key: ziar-hub-signing-key-v1
+
+      - name: Prepare signing key
+        env:
+          KS_B64: ${{ secrets.APK_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.APK_KEYSTORE_PASSWORD }}
+        run: |
+          mkdir -p ~/.ziar-hub-key
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > ~/.ziar-hub-key/release.jks
+            echo "$KS_PASS" > ~/.ziar-hub-key/pass
+          elif [ ! -f ~/.ziar-hub-key/release.jks ]; then
+            openssl rand -hex 16 > ~/.ziar-hub-key/pass
+            keytool -genkeypair -v -keystore ~/.ziar-hub-key/release.jks -alias ziarhub -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass "$(cat ~/.ziar-hub-key/pass)" -keypass "$(cat ~/.ziar-hub-key/pass)" \
+              -dname "CN=Ziar Imaar Technical Services, O=Ziar Imaar, C=AE"
+          fi
+          echo "APK_KEYSTORE_FILE=$HOME/.ziar-hub-key/release.jks" >> "$GITHUB_ENV"
+          echo "::add-mask::$(cat ~/.ziar-hub-key/pass)"
+          echo "APK_KEYSTORE_PASSWORD=$(cat ~/.ziar-hub-key/pass)" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        run: gradle -p ticket-hub/android assembleRelease --no-daemon --stacktrace
+
+      - name: Name the APK
+        run: |
+          mkdir -p out
+          cp ticket-hub/android/app/build/outputs/apk/release/app-release.apk "out/Ziar-Imaar-Hub-1.0.${{ github.run_number }}.apk"
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ziar-Imaar-Hub-apk
+          path: out/*.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: hub-app-1.0.${{ github.run_number }}
+          name: Ziar Imaar Hub app 1.0.${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          body: |
+            Android app of the Ziar Imaar Hub (standalone website version).
+            Download the .apk below on the phone and open it to install
+            (allow "Install unknown apps" for your browser when Android asks).
+          files: out/*.apk
