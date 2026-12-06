@@ -1,0 +1,65 @@
+# The live preview: the Docusaurus build of the docs site, run against this
+# checkout, reloading pages as you edit. Run it through the wrapper, which
+# pulls the image, checks Docker's memory and watches for updates:
+#
+#   npm run start            (scripts/preview/preview.mjs start)
+#   npm run stop | logs | update-preview
+#
+# The image is built from EnterpriseDB/docs-build-docusaurus (internal: pulling
+# it needs a one-time `docker login ghcr.io`, see README.md, "Preview the docs
+# locally"). Its entrypoint is that repo's orchestrator, run against /content.
+
+# One preview at a time, whichever checkout (docs or docs-editorial) started
+# it: starting it from another checkout switches it there, with warm caches.
+name: edb-docs-preview
+
+services:
+  preview:
+    image: ${DOCS_PREVIEW_IMAGE:-ghcr.io/enterprisedb/docs-build-docusaurus-dev:main}
+    # The wrapper pulls on every start; plain `docker compose up` uses what's
+    # there.
+    pull_policy: missing
+    container_name: edb-docs-preview
+    # The image's entrypoint runs under tini, so no `init: true`.
+    ports:
+      # The proxy, on this machine's loopback only. The product servers' own
+      # ports stay inside the container.
+      - "127.0.0.1:${DOCS_PREVIEW_PORT:-3000}:3000"
+    environment:
+      # Passed through when set on the host, unset otherwise.
+      - CHOKIDAR_USEPOLLING
+      - DOCS_DEV_MAX_SERVERS
+      - DOCS_DEV_MEMORY_GB
+      - DOCS_DEV_RESTART_PAGES
+      - DOCS_DEV_SETTLE_MS
+    volumes:
+      # The whole checkout, .git included (page dates, and branch switches),
+      # read-only: the preview never writes to it.
+      - type: bind
+        source: ..
+        target: /content
+        read_only: true
+      # Where the wrapper writes update-available, which the overlay shows.
+      - type: bind
+        source: ../.preview-status
+        target: /status
+        read_only: true
+        bind:
+          create_host_path: true
+      # The generated site and the caches, kept across restarts and updates.
+      - work:/app/.work
+      - cache:/app/node_modules/.cache
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/docs/__preview/status').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+volumes:
+  work:
+  cache:
