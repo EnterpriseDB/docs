@@ -38,7 +38,7 @@ out = rep(out, "Signed in to Claude</div>", "Signed in</div>")
 out = rep(out, "Not ${esc(String(me.name||'you').split(/\\s+/)[0])}? Sign in to Claude with your own account.", "Not ${esc(String(me.name||'you').split(/\\s+/)[0])}? Use Sign out and sign in with your own login.")
 out = rep(out, "<li>Share the hub with their Claude account from the Share menu.</li>", "<li>They create a login on the sign-in page.</li>")
 out = rep(out, "Sign in to Claude first</b><span>Open this link while signed in to your Claude account, then create your hub account here.", "Sign in first</b><span>Sign in with your email login, then create your hub account here.")
-out = rep(out, "sent to your phone by Claude. Manage it in claude.ai → Scheduled tasks.", "After each cycle closes (15th and month end), the Dashboard shows a billing-day reminder with the statement and invoices for 5 days.")
+out = rep(out, "The billing reminder on the 1st and 16th is a separate Claude scheduled task: manage it in claude.ai → Scheduled tasks.", "On billing days (1st and 16th) the Dashboard also shows a reminder with the statement and invoices.")
 
 dist = os.path.join(here, 'dist')
 os.makedirs(dist, exist_ok=True)
