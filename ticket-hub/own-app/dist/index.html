@@ -169,6 +169,10 @@ select.field{appearance:none;background-image:linear-gradient(45deg,transparent 
 
 /* ---------- dashboard ---------- */
 .kpis{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px}
+.sigpad{width:100%;height:190px;background:#fff;border:1.5px dashed var(--line);border-radius:12px;touch-action:none;display:block}
+.sigshow{display:flex;gap:14px;align-items:center;flex-wrap:wrap}.sigshow img{height:70px;max-width:220px;background:#fff;border:1px solid var(--line);border-radius:8px;padding:4px}
+.routebtn{width:100%;justify-content:center;margin-bottom:14px;height:44px}
+.routerow{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:12px 16px;border-top:1px solid var(--line)}.routerow:first-child{border-top:0}.routerow .sub{white-space:normal}
 .glance-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));gap:12px;margin-bottom:14px}
 .glance{text-align:left;display:flex;flex-direction:column;gap:3px;padding:14px 16px;cursor:pointer;font:inherit;color:inherit;border:1px solid var(--line)}
 .glance b{font-size:24px;line-height:1.15;font-variant-numeric:tabular-nums}.glance .lbl{font-size:12.5px;color:var(--muted);font-weight:600}.glance.alert b{color:var(--bad)}
@@ -2195,6 +2199,7 @@ function dashView(){
     <div class="phead"><div><h1>Operations</h1><div class="sub">Kohler UAE service desk · ${all.length} tickets · ${dmy(new Date().toISOString())}</div></div>
       <div class="actions">${downloadsApi?'<button class="btn" data-act="csv">'+svg('doc',16)+'Export CSV</button>':''}<button class="btn primary" data-route="tickets">Open tickets</button></div></div>
     ${glanceHtml()}
+    ${todayRoutesHtml()}
     <div class="kpis">
       ${kpi('Open visits',open,c('recheck')+' returned for recheck','hero')}
       ${kpi('Waiting review',c('review'),'in the office queue')}
@@ -2297,6 +2302,66 @@ function billDayNotify(){ if(!['admin'].includes(access())) return; const t=toda
 setInterval(()=>{ try{ if(loaded) billDayNotify(); }catch(e){} },15*60000);
 setTimeout(()=>{ try{ if(loaded) billDayNotify(); }catch(e){} },20000);
 
+/* ---------- customer signature (hub data; works also when reports come from Airtable) ---------- */
+let sigUI={open:null,strokes:[],name:'',busy:false};
+const sigAllowed=v=>!!v&&v.status!=='cancelled'&&(isOffice()||isMine(v));
+const placeOf=v=>[(v.address||''),String(v.site||'').split('|')[0].trim(),v.region].filter(Boolean).join(', ');
+function sigCardHtml(v){
+  const sg=v.signature, ok=sigAllowed(v), src=sg&&(/^data:image\/png;base64,/.test(sg.url||'')?sg.url:safeUrl(sg.url||''));
+  if(sigUI.open===v.id) return `<div class="card sigcard"><div class="card-h"><h3>Customer signature</h3><span class="sub">${esc(tref(v))}</span></div><div class="card-b" style="display:grid;gap:10px">
+      <div class="sub">Ask the customer to sign with a finger in the box. Time and place are recorded with the signature.</div>
+      <canvas id="sigpad" class="sigpad" aria-label="Signature box"></canvas>
+      <label class="flabel">Customer name<input id="sig-name" class="field" maxlength="60" value="${esc(sigUI.name||String(v.contact||'').split('|')[0].trim())}" placeholder="Name of the person signing" autocomplete="off"></label>
+      <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" data-act="sigclear">Clear</button><button class="btn" data-act="sigcancel">Cancel</button><button class="btn primary" data-act="sigsave" ${sigUI.busy?'disabled':''}>${sigUI.busy?'<span class="spin"></span>':''}Save signature</button></div></div></div>`;
+  if(!sg&&!ok) return '';
+  return `<div class="card sigcard"><div class="card-h"><h3>Customer signature</h3>${ok?`<button class="btn" data-sig="${esc(v.id)}">${sg?'Sign again':'Get customer signature'}</button>`:''}</div>
+    ${sg?`<div class="card-b sigshow">${src?`<img src="${esc(src)}" alt="Customer signature">`:''}<div><b>${esc(sg.name||'Customer')}</b><div class="sub">Signed ${esc(dmhm(sg.at))}${sg.lat!=null?` · <a href="${esc(mapsLink(sg.lat+','+sg.lng))}" target="_blank" rel="noopener">location</a>`:''}</div></div></div>`:'<div class="card-b sub">Not signed yet. Get the signature before you leave the site; it is printed on the service report.</div>'}</div>`;
+}
+function sigRedraw(cv){ const r=cv.getBoundingClientRect(), dpr=window.devicePixelRatio||1; cv.width=Math.round(r.width*dpr); cv.height=Math.round(r.height*dpr); const g=cv.getContext('2d'); g.scale(dpr,dpr); g.lineWidth=2.4; g.lineCap='round'; g.lineJoin='round'; g.strokeStyle='#0a1f4d';
+  sigUI.strokes.forEach(st=>{ g.beginPath(); st.forEach(([x,y],i)=>i?g.lineTo(x,y):g.moveTo(x,y)); if(st.length===1) g.lineTo(st[0][0]+.1,st[0][1]); g.stroke(); }); cv.dataset.ready='1'; }
+new MutationObserver(()=>{ const cv=document.getElementById('sigpad'); if(cv&&!cv.dataset.ready) sigRedraw(cv); }).observe(document.getElementById('app')||document.body,{childList:true,subtree:true});
+document.addEventListener('pointerdown',e=>{ const cv=e.target&&e.target.id==='sigpad'?e.target:null; if(!cv) return; e.preventDefault(); if(!cv.dataset.ready) sigRedraw(cv);
+  const r=cv.getBoundingClientRect(), st=[[e.clientX-r.left,e.clientY-r.top]]; sigUI.strokes.push(st); cv.setPointerCapture&&cv.setPointerCapture(e.pointerId);
+  const g=cv.getContext('2d'); const mv=ev=>{ const p=[ev.clientX-r.left,ev.clientY-r.top], q=st[st.length-1]; st.push(p); g.beginPath(); g.moveTo(q[0],q[1]); g.lineTo(p[0],p[1]); g.stroke(); };
+  const up=()=>{ cv.removeEventListener('pointermove',mv); cv.removeEventListener('pointerup',up); cv.removeEventListener('pointercancel',up); if(st.length===1) sigRedraw(cv); };
+  cv.addEventListener('pointermove',mv); cv.addEventListener('pointerup',up); cv.addEventListener('pointercancel',up); });
+const getSpot=(ms=6000)=>new Promise(ok=>{ try{ if(!navigator.geolocation) return ok(null); let done=false; const t=setTimeout(()=>{ if(!done){ done=true; ok(null); } },ms);
+  navigator.geolocation.getCurrentPosition(p=>{ if(done) return; done=true; clearTimeout(t); ok({lat:+p.coords.latitude.toFixed(5),lng:+p.coords.longitude.toFixed(5)}); },()=>{ if(done) return; done=true; clearTimeout(t); ok(null); },{enableHighAccuracy:true,timeout:ms,maximumAge:120000}); }catch(e){ ok(null); } });
+async function sigSave(){ const v=visits[sigUI.open]; const cv=document.getElementById('sigpad'); if(!v||!cv) return;
+  if(!sigUI.strokes.length){ toast('Ask the customer to sign in the box first.'); return; }
+  const name=((document.getElementById('sig-name')||{}).value||'').trim(); if(!name){ toast('Enter the name of the person signing.'); return; }
+  // copy the drawing to a white-background PNG before the screen redraws
+  const out=document.createElement('canvas'); out.width=cv.width; out.height=cv.height; const g0=out.getContext('2d'); g0.fillStyle='#fff'; g0.fillRect(0,0,out.width,out.height); g0.drawImage(cv,0,0);
+  const url=out.toDataURL('image/png');
+  sigUI.busy=true; sigUI.name=name; render();
+  try{
+    const spot=await getSpot(), sg={name,at:new Date().toISOString(),by:me.id||'',url};
+    if(spot){ sg.lat=spot.lat; sg.lng=spot.lng; }
+    if(assets){ try{ const blob=await (await fetch(url)).blob(); const r=await assets.upload(new File([blob],'signature-'+v.id+'.png',{type:'image/png'})); sg.url=r.url; sg.id=r.id; }catch(e){ /* keep the inline image */ } }
+    const n=clone(v); n.signature=sg; await save(n,'Customer signed'); sigUI={open:null,strokes:[],name:'',busy:false}; toast('Signature saved'); render();
+  }catch(e){ sigUI.busy=false; toast('Could not save the signature. Try again.'); render(); } }
+const imgData=async u=>{ if(!u) return ''; if(/^data:image\//.test(u)) return u; try{ const b=await (await fetch(u)).blob(); return await new Promise(ok=>{ const r=new FileReader(); r.onload=()=>ok(String(r.result)); r.onerror=()=>ok(''); r.readAsDataURL(b); }); }catch(e){ return ''; } };
+
+/* ---------- photo stamp: date, time, ticket, site and place printed on photos added in the hub ---------- */
+async function stampPhoto(file,v,spot){ if(!/^image\/(jpeg|png|webp|heic|heif)/i.test(file.type||'')) return file;
+  try{ const url=URL.createObjectURL(file); const img=await new Promise((ok,no)=>{ const i=new Image(); i.onload=()=>ok(i); i.onerror=no; i.src=url; });
+    const k=Math.min(1,2000/Math.max(img.naturalWidth,img.naturalHeight)), w=Math.round(img.naturalWidth*k), h=Math.round(img.naturalHeight*k);
+    const cv=document.createElement('canvas'); cv.width=w; cv.height=h; const g=cv.getContext('2d'); g.drawImage(img,0,0,w,h); URL.revokeObjectURL(url);
+    const fs=Math.max(14,Math.round(w/55)), pad=Math.round(fs*.6), now=new Date();
+    const l1=dmhm(now.toISOString())+' · '+tref(v), l2=[String(v.site||'').split('|')[0].trim(),v.region].filter(Boolean).join(', ')+(spot?' · '+spot.lat+', '+spot.lng:''), bh=fs*2+pad*3;
+    g.fillStyle='rgba(10,31,77,.72)'; g.fillRect(0,h-bh,w,bh); g.fillStyle='#fff'; g.font='600 '+fs+'px Inter,Arial,sans-serif'; g.textBaseline='top';
+    g.fillText(l1,pad,h-bh+pad); g.font=fs*.92+'px Inter,Arial,sans-serif'; g.fillText(l2.slice(0,90),pad,h-bh+pad*2+fs);
+    g.fillStyle='#c9972f'; g.font='700 '+fs*.85+'px Inter,Arial,sans-serif'; g.textAlign='right'; g.fillText('ZIAR IMAAR',w-pad,h-bh+pad);
+    const blob=await new Promise(ok=>cv.toBlob(ok,'image/jpeg',.86)); if(!blob) return file;
+    return new File([blob],String(file.name||'photo').replace(/\.[^.]+$/,'')+'.jpg',{type:'image/jpeg'}); }catch(e){ return file; } }
+
+/* ---------- route plan: today's visits as one Google Maps route, in visit-time order ---------- */
+const routeLink=list=>{ const pl=list.map(placeOf).filter(Boolean); if(!pl.length) return ''; const dest=pl[pl.length-1], way=pl.slice(0,-1).slice(0,8);
+  return 'https://www.google.com/maps/dir/?api=1&travelmode=driving&destination='+encodeURIComponent(dest)+(way.length?'&waypoints='+encodeURIComponent(way.join('|')):''); };
+function todayRoutesHtml(){ if(!isOffice()) return ''; const t=todayDxb(); const today=Object.values(visits).filter(v=>v.scheduled&&dayKey(v.scheduled)===t&&editable(v)&&!v.finished).sort((a,b)=>a.scheduled.localeCompare(b.scheduled));
+  if(!today.length) return ''; const by={}; today.forEach(v=>{ const k=String(v.technician||assigneeName(v)||'Not assigned').split(/,|&| and /)[0].trim()||'Not assigned'; (by[k]=by[k]||[]).push(v); });
+  return `<div class="card" style="margin-bottom:14px"><div class="card-h"><h3>Today's routes</h3><span class="sub">${today.length} visit${today.length>1?'s':''} still to do</span></div><div>${Object.entries(by).map(([k,xs])=>`<div class="routerow"><div style="min-width:0"><b>${esc(k)}</b><div class="sub">${xs.map(v=>esc(hm(v.scheduled)+' '+(String(v.site||'').split('|')[0].trim()||tref(v)))).join(' → ')}</div></div>${routeLink(xs)?`<a class="btn" href="${esc(routeLink(xs))}" target="_blank" rel="noopener">${svg('map',16)} Route</a>`:''}</div>`).join('')}</div></div>`; }
+
 const mapsLink=place=>place?'https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(place):'';
 function myJobsHtml(){
   if(access()!=='technician'||!me.id) return '';
@@ -2315,7 +2380,9 @@ function myJobsHtml(){
   const hero=nextJob?(()=>{ const place=[(nextJob.address||''),(nextJob.site||'').split('|')[0].trim(),nextJob.region].filter(Boolean).join(', '), ph=String(phoneOf(nextJob)).replace(/[\s-]/g,'');
     return `<div class="nextjob"><div class="sub" style="color:inherit;opacity:.8">Next job</div><div class="nj-t">${esc(dayKey(nextJob.scheduled)<t?dm(nextJob.scheduled):hm(nextJob.scheduled))} · ${esc((nextJob.site||'').split('|')[0].trim()||tref(nextJob))}</div><div class="nj-s">${esc(tref(nextJob))}${nextJob.product?' · '+esc(nextJob.product):''}${place?' · '+esc(place):''}</div>
       <div class="nj-acts"><button class="btn nj-main" data-open="${esc(nextJob.id)}">${nextJob.arrived?'Continue the job':'Start the job'}</button>${place?`<a class="btn nj-ghost" href="${esc(mapsLink(place))}" target="_blank" rel="noopener">${svg('map',18)} Navigate</a>`:''}${ph?`<a class="btn nj-ghost" href="tel:${esc(ph)}">${svg('phone',18)} Call</a>`:''}</div></div>`; })():'';
-  return `${stats}${backHtml}${hero}<div style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap"><h2 style="margin:0;font-size:17px">My jobs today</h2><span class="sub">${jobs.length?jobs.filter(v=>editable(v)&&!v.finished).length+' to do':'Nothing booked for today'}${next?' · '+next+' coming up':''}</span></div>
+  const todo=jobs.filter(v=>editable(v)&&!v.finished&&dayKey(v.scheduled)===t), rl=todo.length>1?routeLink(todo):'';
+  const routeBtn=rl?`<a class="btn routebtn" href="${esc(rl)}" target="_blank" rel="noopener">${svg('map',16)} Today's route · ${todo.length} stops in visit order</a>`:'';
+  return `${stats}${backHtml}${hero}${routeBtn}<div style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap"><h2 style="margin:0;font-size:17px">My jobs today</h2><span class="sub">${jobs.length?jobs.filter(v=>editable(v)&&!v.finished).length+' to do':'Nothing booked for today'}${next?' · '+next+' coming up':''}</span></div>
     ${jobs.length?`<div class="myjobs">${jobs.map(card).join('')}</div>`:'<div style="height:10px"></div>'}
     ${soon.length?`<div class="myjobsoon"><div class="sub" style="font-weight:600;margin-bottom:4px">Coming up</div>${soon.map(v=>`<button class="linkbtn" data-open="${esc(v.id)}">${esc(dm(v.scheduled))} ${esc(hm(v.scheduled))} · ${esc(tref(v))} · ${esc((v.site||'').split('|')[0].trim())}</button>`).join('')}</div>`:''}`;
 }
@@ -2402,7 +2469,7 @@ function detailHtml(v){
   const ro=editable(v)&&!canEditTicket(v)?`<div class="banner gold"><div><b>Read only</b>${access()==='viewer'?'Viewers can see tickets and download service reports, but not change them.':'Only the assigned technician or the office can update this visit.'}</div></div>`:'';
   const ins=v.instructions?`<div class="banner gold"><div><b>Service instructions</b>${esc(v.instructions)}</div></div>`:'';
   const lockB=reportFromAirtable()?`<div class="banner" style="margin-bottom:12px"><div><b>Read only · from Airtable</b>${esc(AT_LOCK_NOTE)}</div></div>`:'';
-  return headCard(v)+escB+banner+ins+lockB+(reportFromAirtable()?'':ro)+(editable(v)&&canEditTicket(v)?stepsCard(v):'')+bodyHtml(v);
+  return headCard(v)+escB+banner+ins+lockB+sigCardHtml(v)+(reportFromAirtable()?'':ro)+(editable(v)&&canEditTicket(v)?stepsCard(v):'')+bodyHtml(v);
 }
 function bodyHtml(v){
   const ev=evItems(v);
@@ -4255,8 +4322,12 @@ async function downloadReport(v,asBlob){
     need(40); bar('Photo record'); need(30); const items=[[String(im),'Photos'],[String(vd),'Videos'],[String(files.length-im-vd),'Documents']].filter(x=>x[0]!=='0'), bw=110;
     items.forEach(([a,b],k)=>{ const x=M+k*(bw+10); doc.setFillColor(...CARD); doc.roundedRect(x,y,bw,34,5,5,'F'); T(a,x+14,y+23,{b:true,s:16,c:NAVY}); T(b.toUpperCase(),x+14+doc.getTextWidth(a)*1.9+6,y+21,{b:true,s:7.4,c:MUT,cs:.6}); }); T('Kept with the ticket record',M+items.length*(bw+10)+6,y+21,{s:8,c:MUT}); y+=48; }
   // sign-off
+  const sgImg=v.signature?await imgData(v.signature.url):'';
+  const x0=k=>M+k*(sw3x+10), sw3x=(CW-20)/3;
   need(118); bar('Sign-off'); const sw3=(CW-20)/3;
-  [['Prepared by',v.technician||'Technician'],['Reviewed by','Office'],['Company stamp','']].forEach(([l,val],k)=>{ const x=M+k*(sw3+10); doc.setDrawColor(...NAVY); doc.setLineWidth(.8); doc.roundedRect(x,y,sw3,78,6,6);
+  [['Prepared by',v.technician||'Technician'],['Reviewed by','Office'],v.signature?['Customer',v.signature.name||'Customer']:['Company stamp','']].forEach(([l,val],k)=>{
+    if(k===2&&v.signature){ doc.setDrawColor(...NAVY); doc.setLineWidth(.8); doc.roundedRect(x0(k),y,sw3,78,6,6); T('CUSTOMER',x0(k)+12,y+16,{b:true,s:7,c:MUT,cs:.7}); T(wrap(val,sw3-24,9.2,true)[0],x0(k)+12,y+29,{b:true,s:9.2,c:NAVY});
+      if(sgImg){ try{ doc.addImage(sgImg,'PNG',x0(k)+12,y+33,sw3-24,30); }catch(e){} } T('Signed '+fd(v.signature.at)+' '+tm(v.signature.at),x0(k)+12,y+71,{s:7,c:MUT}); return; } const x=M+k*(sw3+10); doc.setDrawColor(...NAVY); doc.setLineWidth(.8); doc.roundedRect(x,y,sw3,78,6,6);
     T(l.toUpperCase(),x+12,y+16,{b:true,s:7,c:MUT,cs:.7}); if(val) T(wrap(val,sw3-24,9.2,true)[0],x+12,y+31,{b:true,s:9.2,c:NAVY}); if(k<2){ doc.setDrawColor(...RULE); doc.line(x+12,y+60,x+sw3-12,y+60); T('Signature & date',x+12,y+71,{s:7,c:MUT}); } });
   y+=90;
   // footer
@@ -4426,7 +4497,8 @@ document.addEventListener('change',async e=>{
   if(t.id!=='f-evidence') return;
   const files=[...t.files]; if(!files.length) return;
   const ref=draft; uploading=files.length; render();
-  for(const f of files){
+  const spot=files.some(f=>/^image\//.test(f.type||''))?await getSpot(4000):null;
+  for(const f0 of files){ const f=await stampPhoto(f0,ref,spot);
     const item={name:f.name,type:f.type||''};
     if(assets){ try{ const r=await assets.upload(f); item.id=r.id; item.url=r.url; item.type=r.contentType||item.type; }
       catch(err){ const c=err&&err.code; toast(c==='too_large'?f.name+' is over 20 MB and was not uploaded.':c==='unsupported_type'?f.name+' is not a photo or PDF.':'Could not upload '+f.name+'. Its name is saved instead.'); } }
@@ -4708,6 +4780,10 @@ document.addEventListener('click',async e=>{
   if(ds.rcptpdf){ await receiptPdf(ds.rcptpdf); return; }
   if(ds.invpdf){ await invoicePdf(ds.invpdf); return; }
   if(ds.invmail){ mailInvoice(ds.invmail); return; }
+  if(ds.sig){ sigUI={open:ds.sig,strokes:[],name:'',busy:false}; render(); setTimeout(()=>{ const c=document.querySelector('.sigcard'); if(c) c.scrollIntoView({block:'center',behavior:'smooth'}); },60); return; }
+  if(ds.act==='sigclear'){ sigUI.strokes=[]; const cv=document.getElementById('sigpad'); if(cv) sigRedraw(cv); return; }
+  if(ds.act==='sigcancel'){ sigUI={open:null,strokes:[],name:'',busy:false}; render(); return; }
+  if(ds.act==='sigsave'){ await sigSave(); return; }
   if(ds.stmail){ mailStatement(ds.stmail); return; }
   if(ds.act==='calics'){ await calExport(); return; }
   if(ds.act==='drivepack'){ const sel=document.getElementById('drive-m'); await drivePack(sel&&sel.value); return; }
