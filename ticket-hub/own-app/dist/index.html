@@ -1575,6 +1575,50 @@ async function xeroExport(){
     const d=Object.assign({},finSettings.main||{},{xeroExported:[...new Set([...(FS().xeroExported||[]),...list.map(i=>invKey(i.invoiceNo))])]}); delete d.id; await saveDoc('finSettings','main',d,finSettings);
     logAction('Exported invoices for Xero',{detail:list.length+' invoices · '+rows.length+' lines'}); toast(list.length+' invoices exported for Xero'); }catch(e){ if(!(e&&e.code==='declined')) toast('Could not save the file.'); }
 }
+/* ---------- copy to the website / Android app database (Supabase, through the owner's Supabase connector) ---------- */
+const SB_PROJECT='fvjgsambbanisyvvxghx', WS_KEY='zi-websync-v1';
+let webSync={busy:false,msg:'',at:null,err:'',auto:false};
+try{ const x=JSON.parse(localStorage.getItem(WS_KEY+'-meta')||'null'); if(x){ webSync.at=x.at||null; webSync.auto=!!x.auto; } }catch(e){}
+const wsSaveMeta=()=>{ try{ localStorage.setItem(WS_KEY+'-meta',JSON.stringify({at:webSync.at,auto:webSync.auto})); }catch(e){} };
+const wsHash=str=>{ let h=2166136261; for(let i=0;i<str.length;i++){ h^=str.charCodeAt(i); h=Math.imul(h,16777619); } return (h>>>0).toString(36)+':'+str.length; };
+function wsDocs(){ const out=[], strip=o=>{ const d=clone(o); delete d.id; return d; };
+  Object.values(visits).forEach(v=>{ const d=strip(v); delete d.reportPdf; out.push({t:'tickets',id:v.id,d}); });
+  Object.values(parts).forEach(x=>out.push({t:'parts',id:x.id,d:strip(x)}));
+  Object.values(stock).forEach(x=>out.push({t:'stock',id:x.id,d:strip(x)}));
+  [['invoices',invoices],['bankTx',bankTx],['statements',statements],['finSettings',finSettings],['bankAccounts',bankAccounts],['bills',bills],['quotes',quotes],['inventory',inventory],['journals',journals],['partnerTx',partnerTx],['assets',assetReg]]
+    .forEach(([c,st])=>Object.values(st||{}).forEach(x=>out.push({t:'hub_docs',col:c,id:x.id,d:strip(x)})));
+  return out.filter(x=>x.id); }
+const wsLit=d=>{ const j=JSON.stringify(d); if(j.includes('$ZIJ$')) throw new Error('bad text'); return '$ZIJ$'+j+'$ZIJ$::jsonb'; };
+const wsSqlEsc=t=>String(t).replace(/'/g,"''");
+function wsSql(rows){ const tk=rows.filter(r=>r.t==='tickets'), pt=rows.filter(r=>r.t==='parts'), sk=rows.filter(r=>r.t==='stock'), hd=rows.filter(r=>r.t==='hub_docs'), q=[];
+  if(tk.length) q.push("insert into public.tickets(id,data) values "+tk.map(r=>"('"+wsSqlEsc(r.id)+"',"+wsLit(r.d)+")").join(',')+" on conflict (id) do update set data=excluded.data;");
+  if(pt.length) q.push("insert into public.parts(id,data) values "+pt.map(r=>"('"+wsSqlEsc(r.id)+"',"+wsLit(r.d)+")").join(',')+" on conflict (id) do update set data=excluded.data;");
+  if(sk.length) q.push("insert into public.stock(id,month,data) values "+sk.map(r=>"('"+wsSqlEsc(r.id)+"','"+wsSqlEsc(r.d.month||String(r.id).slice(3,10))+"',"+wsLit(r.d)+")").join(',')+" on conflict (id) do update set data=excluded.data, month=excluded.month;");
+  if(hd.length) q.push("insert into public.hub_docs(col,id,data) values "+hd.map(r=>"('"+wsSqlEsc(r.col)+"','"+wsSqlEsc(r.id)+"',"+wsLit(r.d)+")").join(',')+" on conflict (col,id) do update set data=excluded.data;");
+  return q.join('\n'); }
+async function webSyncRun(full,quiet){
+  if(webSync.busy||!mcpApi||access()!=='admin'||demo||!loaded) return; webSync.busy=true; webSync.err=''; webSync.msg='Preparing…'; if(route==='integrations') render();
+  try{ let known={}; try{ known=full?{}:JSON.parse(localStorage.getItem(WS_KEY)||'{}'); }catch(e){}
+    const all=wsDocs(), now={}, todo=[];
+    all.forEach(r=>{ const k=(r.col||r.t)+'/'+r.id, h=wsHash(JSON.stringify(r.d)); now[k]=h; if(known[k]!==h) todo.push(r); });
+    if(!todo.length){ webSync.msg='Website already up to date'; webSync.at=new Date().toISOString(); wsSaveMeta(); return; }
+    // batches of about 400 KB
+    const batches=[]; let cur=[], size=0; todo.forEach(r=>{ const n=JSON.stringify(r.d).length+60; if(size+n>400000&&cur.length){ batches.push(cur); cur=[]; size=0; } cur.push(r); size+=n; }); if(cur.length) batches.push(cur);
+    let done=0; for(const b of batches){ webSync.msg='Copying '+(done+b.length)+' of '+todo.length+'…'; if(route==='integrations') render();
+      await mcpApi.callTool('Supabase','execute_sql',{project_id:SB_PROJECT,query:wsSql(b)},{cache:false});
+      b.forEach(r=>{ known[(r.col||r.t)+'/'+r.id]=now[(r.col||r.t)+'/'+r.id]; }); try{ localStorage.setItem(WS_KEY,JSON.stringify(known)); }catch(e){} done+=b.length; }
+    webSync.at=new Date().toISOString(); webSync.msg=todo.length+' record'+(todo.length===1?'':'s')+' copied to the website'; wsSaveMeta();
+    if(!quiet) toast(webSync.msg); logAction('Copied data to the website',{detail:todo.length+' records'});
+  }catch(e){ const c=e&&e.code; webSync.err=c==='server_not_connected'?'Connect Supabase in claude.ai → Settings → Connectors, then try again.':c==='not_in_manifest'||c==='not_granted'?'Allow Supabase for this page when claude.ai asks, then try again.':'Could not copy: '+String(e&&e.message||e).slice(0,160); webSync.msg=''; if(!quiet) toast(webSync.err); }
+  finally{ webSync.busy=false; if(route==='integrations') render(); } }
+setInterval(()=>{ try{ if(webSync.auto&&!webSync.busy) webSyncRun(false,true); }catch(e){} },15*60000);
+function webSyncHtml(){ if(window.HUB_CONFIG||access()!=='admin') return '';
+  const st=webSync.err?'Not copied':webSync.busy?'Copying…':webSync.at?'Copied '+dmhm(webSync.at):'Not copied yet';
+  return `<div class="card"><div class="card-h"><div><h3>Website &amp; Android app</h3><div class="sub">Copies tickets, invoices, statements, bank lines, settings and stock to the app's database</div></div><span class="chip ${webSync.err?'sla-late':webSync.at?'completed':''}">${esc(st)}</span></div><div class="card-b" style="display:grid;gap:10px">
+    <p class="sub" style="margin:0">Uses your Supabase connector (claude.ai asks once). Only records that changed since the last copy are sent. Airtable is not touched.</p>
+    ${webSync.msg?`<div class="sub"><b>${esc(webSync.msg)}</b></div>`:''}${webSync.err?`<div class="banner bad"><div>${esc(webSync.err)}</div></div>`:''}
+    <div style="display:flex;gap:8px;flex-wrap:wrap">${mcpApi?`<button class="btn primary" data-act="wsrun" ${webSync.busy?'disabled':''}>${webSync.busy?'<span class="spin"></span>':''}Copy to the website now</button><button class="btn" data-act="wsfull" ${webSync.busy?'disabled':''}>Copy everything again</button>`:'<span class="sub">Open the hub in claude.ai to copy.</span>'}</div>
+    <label class="chk"><input type="checkbox" data-wsauto ${webSync.auto?'checked':''}> Keep the website up to date automatically (every 15 minutes while an admin has the hub open)</label></div></div>`; }
 function integrationsView(){
   const s=FS(), n=xeroRows(true).list.length, live=db&&!demo&&loaded;
   const row=(t,st,k,d,btn)=>`<div class="ctl"><span class="ic ${k==='ok'?'ok':k==='bad'?'bad':k==='warn'?'warn':'ok'}" style="${k==='plain'?'background:var(--surface2);color:var(--muted)':''}">${k==='ok'?'✓':k==='plain'?'–':'!'}</span><div><div style="font-weight:600">${esc(t)} <span class="chip ${k==='ok'?'completed':k==='bad'?'cancelled':k==='warn'?'review':'plain'}" style="margin-left:6px">${esc(st)}</span></div><div class="sub">${d}</div></div><div style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">${btn||''}</div></div>`;
@@ -1599,6 +1643,7 @@ function integrationsView(){
        :row('Airtable','Ready to connect','plain',(mcpApi?'':'Open the hub in claude.ai to connect. ')+where,mcpApi?`<button class="btn primary" data-act="atpick">Choose base &amp; table</button><button class="btn" data-act="atsync">Sync now</button>`:''); })()}
     ${atPick?`<div style="border-top:1px solid var(--line)">${atPickHtml()}</div>`:''}
    </div></div>
+   ${webSyncHtml()}
    <div class="card"><div class="card-h"><div><h3>Email (Gmail)</h3><div class="sub">Used by the Email buttons on invoices and statements</div></div></div><div class="card-b"><form id="fmailform" class="fgrid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr))"><label>Client email for invoices and statements<input class="field" name="em" type="email" value="${esc(custEmail())}" placeholder="accounts@client.ae" autocomplete="off"></label><div style="display:flex;align-items:end"><button class="btn" type="submit">Save</button></div></form></div></div>
    <div class="card"><div class="card-h"><div><h3>Import tickets from a file</h3><div class="sub">CSV or Excel · read only, nothing is sent anywhere</div></div></div>${ticketFileHtml()}</div>
    <div class="card"><div class="card-h"><div><h3>Send invoices to Xero</h3><div class="sub">${n} invoice${n===1?'':'s'} not exported yet</div></div></div><div class="card-b" style="display:grid;gap:12px">
@@ -4660,6 +4705,7 @@ document.addEventListener('keydown',e=>{ if(e.key==='Escape'&&kopen&&route==='ko
 document.addEventListener('click',async e=>{
   const tr=e.target.closest('tr[data-aexp]'); if(tr&&!e.target.closest('button')){ aui.open=aui.open===tr.dataset.aexp?null:tr.dataset.aexp; render(); return; }
   if(e.target.matches&&e.target.matches('[data-xonly]')){ xui.onlyNew=e.target.checked; render(); return; }
+  if(e.target.matches&&e.target.matches('[data-wsauto]')){ webSync.auto=e.target.checked; wsSaveMeta(); toast(webSync.auto?'The website will be kept up to date while you have the hub open.':'Automatic copying is off.'); if(webSync.auto) webSyncRun(false,true); return; }
   if(e.target.matches&&e.target.matches('[data-ub]')){ const set=fui.ub||(fui.ub=new Set(unbilled().map(v=>v.id))); e.target.checked?set.add(e.target.dataset.ub):set.delete(e.target.dataset.ub); render(); return; }
   if(e.target.matches&&e.target.matches('[data-uball]')){ fui.ub=e.target.checked?new Set(unbilled().map(v=>v.id)):new Set(); render(); return; }
   const b=e.target.closest('button,[data-act]'); if(!b) return;
@@ -4799,6 +4845,8 @@ document.addEventListener('click',async e=>{
   if(ds.act==='sigsave'){ await sigSave(); return; }
   if(ds.stmail){ mailStatement(ds.stmail); return; }
   if(ds.act==='calics'){ await calExport(); return; }
+  if(ds.act==='wsrun'){ await webSyncRun(false,false); return; }
+  if(ds.act==='wsfull'){ await webSyncRun(true,false); return; }
   if(ds.act==='drivepack'){ const sel=document.getElementById('drive-m'); await drivePack(sel&&sel.value); return; }
   if(ds.invissue){ const i=invoices[ds.invissue]; if(!i) return; if(!invGross(i)){ toast('Enter the amount before issuing.'); return; } const d=Object.assign({},i,{status:'issued',locked:true,issuedAt:new Date().toISOString()}); delete d.id; await saveDoc('invoices',i.id,d,invoices); logAction('Issued invoice',{detail:i.invoiceNo+' · '+money(invGross(i))}); toast(i.invoiceNo+' issued and locked'); return; }
   if(ds.invcn){ const i=invoices[ds.invcn]; if(!i) return; fui.cn={id:i.id,net:'',reason:''}; render(); setTimeout(()=>{ const el=document.getElementById('cn-net'); if(el) el.focus(); },30); return; }
