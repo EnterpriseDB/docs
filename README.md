@@ -45,21 +45,26 @@ The preview runs the new (Docusaurus) build of the docs site in Docker, against 
 
 1. Give Docker at least 10 GB of memory: in Docker Desktop, open **Settings** > **Resources**, set **Memory limit** to 10 GB or more, and select **Apply & restart**. (The default is half your Mac's memory, which is 8 GB on a 16 GB Mac. The preview runs with less, but more slowly.)
 
-1. Log in to the GitHub container registry, so Docker can download the preview's image. The image is internal to the EnterpriseDB GitHub organization, so you need a GitHub token that can read packages:
+1. Install the GitHub CLI, if you don't have it: `brew install gh` (or see [cli.github.com](https://cli.github.com)).
 
-   1. Create a token (classic) at [github.com/settings/tokens/new](https://github.com/settings/tokens/new?scopes=read:packages&description=EDB%20docs%20preview), with the `read:packages` scope only, and an expiration date that suits you. Copy it.
+1. Log Docker in to the GitHub container registry, so it can download the preview's image. The image is internal to the EnterpriseDB GitHub organization. From your clone of this repo, run:
 
-      If you already set up the icons token from [Prepare your environment to download icons](#prepare-your-environment-to-download-icons) (the `NPM_TOKEN` in your `.env.development`), it has the same scope: you can use it instead.
+   ```shell
+   npm run login-preview
+   ```
 
+   It walks you through it:
+
+   - If the GitHub CLI isn't logged in, or its login can't read packages, it opens your browser to sign in to GitHub and approve the GitHub CLI (with the `read:packages` permission). If GitHub asks you to authorize it for EnterpriseDB (single sign-on), authorize that too; if you miss it, the script prints the link to do it.
+   - Then it logs Docker in to `ghcr.io` with your GitHub CLI login. It never shows or asks for the token. Docker remembers the login (on a Mac, in your keychain), so you don't do this again unless the login stops working.
+
+   <details><summary>Logging in without the GitHub CLI</summary>
+
+   1. Create a token (classic) at [github.com/settings/tokens/new](https://github.com/settings/tokens/new?scopes=read:packages&description=EDB%20docs%20preview), with the `read:packages` scope only, and an expiration date that suits you. Copy it. (The icons token from [Prepare your environment to download icons](#prepare-your-environment-to-download-icons), the `NPM_TOKEN` in your `.env.development`, has the same scope: you can use it instead.)
    1. On [your tokens page](https://github.com/settings/tokens), select **Configure SSO** next to the token, then **Authorize** next to EnterpriseDB.
+   1. Run `docker login ghcr.io -u <your GitHub username>`, and paste the token when it asks for a password.
 
-   1. In your terminal, run:
-
-      ```shell
-      docker login ghcr.io -u <your GitHub username>
-      ```
-
-      and paste the token when it asks for a password. Docker remembers it (on a Mac, in your keychain), so you don't do this again until the token expires.
+   </details>
 
 #### Start, stop and update
 
@@ -85,7 +90,7 @@ The preview runs one at a time, from whichever checkout started it (docs or docs
 
 #### Resolving issues with the preview
 
-- **"Docker isn't logged in to ghcr.io, or your token can't read the preview image".** Do the [login steps](#before-the-first-start-once) again: the token may have expired, lack `read:packages`, or not be authorized for EnterpriseDB SSO.
+- **"Docker isn't logged in to ghcr.io, or your login can't read the preview image".** Run `npm run login-preview` again ([login steps](#before-the-first-start-once)). If it says GitHub doesn't show you the preview image, your account may not have access yet: ask in the docs team channel.
 - **"Docker isn't running".** Start Docker Desktop, wait until it says it's running, and run `npm run start` again.
 - **Docker has less than 10 GB of memory.** `npm run start` warns about it. Raise it as in [the first steps](#before-the-first-start-once). Signs of too little memory: product servers restarting often, or the preview stopping by itself (`npm run status` says it isn't running).
 - **Edits don't reach the page.** If `npm run logs` doesn't show `changed file(s)` when you save, your file sharing isn't delivering file events. Restart the preview polling for changes instead:

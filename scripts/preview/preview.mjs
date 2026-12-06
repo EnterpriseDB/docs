@@ -7,6 +7,7 @@
 //   node scripts/preview/preview.mjs logs     follow its output
 //   node scripts/preview/preview.mjs update   pull the newest image and recreate the container
 //   node scripts/preview/preview.mjs status   whether it's running, and what it's doing
+//   node scripts/preview/preview.mjs login    log Docker in to ghcr.io with the GitHub CLI's credentials (once)
 //
 // The update check. The container has no GitHub credentials, so the wrapper
 // compares the running image with the registry's :main, using the writer's
@@ -110,11 +111,10 @@ function checkMemory(info) {
 
 const isDenied = (text) => /denied|unauthori[sz]ed|authentication required|403 Forbidden|no basic auth credentials/i.test(text);
 const loginHelp = () =>
-  'Docker isn\'t logged in to ghcr.io, or your token can\'t read the preview image. Do the one-time login\n' +
-  `in ${README}:\n\n` +
-  '  docker login ghcr.io -u <your GitHub username>\n\n' +
-  'and paste a GitHub token (classic) with the read:packages scope, authorized for EnterpriseDB SSO,\n' +
-  'as the password. The token in your .env.development (NPM_TOKEN), for the icons, works too.';
+  'Docker isn\'t logged in to ghcr.io, or your login can\'t read the preview image. Log in (once) with:\n\n' +
+  '  npm run login-preview\n\n' +
+  `It uses the GitHub CLI (gh) and walks you through it. ${README} has the details,\n` +
+  'and a way to log in without gh.';
 
 function localImageExists() {
   return run('docker', ['image', 'inspect', IMAGE, '--format', '{{.Id}}']).ok;
@@ -383,6 +383,176 @@ async function start() {
   log('\n`npm run logs` follows its output; `npm run stop` stops it.');
 }
 
+// ---------------------------------------------------------------- Login
+//
+// `npm run login-preview`: logs Docker in to ghcr.io with the writer's GitHub
+// CLI credentials. Two steps:
+//   1. gh is logged in to github.com with a token that can read packages
+//      (read:packages, or write:packages, which includes it): `gh auth login`
+//      or `gh auth refresh` add the scope through the browser if it's
+//      missing. Then it checks the token can read the preview's package,
+//      which is where EnterpriseDB's SSO shows: gh's token has to be
+//      authorized for the organization, and GitHub supplies the URL for that.
+//   2. `docker login ghcr.io`, with the gh account's login as the username
+//      and `gh auth token` as the password, passed on stdin. The token is held
+//      in memory only: never printed, never on a command line (where `ps`
+//      shows it), never written by this script. Docker stores it in its
+//      credential store (on a Mac, the keychain), as `docker login` always
+//      does.
+// gh's token usually doesn't expire, so this is a one-time step; run it again
+// if Docker's login stops working (a revoked token, `gh auth logout`).
+
+const GH_HOST = 'github.com';
+const REGISTRY = 'ghcr.io';
+// The package behind IMAGE: ghcr.io/<org>/<name>:<tag>.
+const [, PACKAGE_ORG, PACKAGE_NAME] = /^ghcr\.io\/([^/]+)\/([^:@]+)/.exec(IMAGE) ?? [];
+const READ_PACKAGES = ['read:packages', 'write:packages', 'delete:packages'];
+
+/** Runs gh, capturing its output; fails with install directions if it's missing. */
+function gh(args, opts = {}) {
+  const r = spawnSync('gh', args, {cwd: ROOT, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, ...opts});
+  if (r.error?.code === 'ENOENT') {
+    fail(
+      'The GitHub CLI (gh) isn\'t installed, or isn\'t on your PATH. Install it (on a Mac: brew install gh;\n' +
+        `otherwise https://cli.github.com), then run npm run login-preview again. See ${README}.`,
+    );
+  }
+  return {ok: r.status === 0, out: r.stdout ?? '', err: (r.stderr ?? '').trim()};
+}
+
+/** Splits `gh api --include` output into its status, lower-cased headers and body. */
+export function parseIncluded(text) {
+  const normalized = text.replace(/\r\n/g, '\n');
+  const split = normalized.indexOf('\n\n');
+  const head = split < 0 ? normalized : normalized.slice(0, split);
+  const body = split < 0 ? '' : normalized.slice(split + 2);
+  const headers = {};
+  for (const line of head.split('\n').slice(1)) {
+    const i = line.indexOf(':');
+    if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+  }
+  return {status: Number(/^\S+\s+(\d{3})/.exec(head)?.[1]) || null, headers, body};
+}
+
+/** The scopes an X-OAuth-Scopes header lists. */
+export const scopesOf = (header) => new Set((header ?? '').split(',').map((s) => s.trim()).filter(Boolean));
+
+/** gh's account on github.com and its token's scopes, or null when gh isn't logged in. */
+function ghAccount() {
+  const r = gh(['api', '--hostname', GH_HOST, '--include', 'user']);
+  if (!r.ok) return null;
+  const {headers, body} = parseIncluded(r.out);
+  let login = null;
+  try {
+    login = JSON.parse(body).login ?? null;
+  } catch {
+    // not JSON: treated as not logged in
+  }
+  if (!login) return null;
+  // No X-OAuth-Scopes: a fine-grained token, whose permissions aren't listed;
+  // the package check below decides.
+  const scopes = 'x-oauth-scopes' in headers ? scopesOf(headers['x-oauth-scopes']) : null;
+  return {login, scopes};
+}
+
+export const canReadPackages = (scopes) => scopes === null || READ_PACKAGES.some((s) => scopes.has(s));
+
+/** Whether gh's token can see the preview's package: {ok} or {why, ssoUrl, detail}. */
+function checkPackageAccess() {
+  if (!PACKAGE_ORG || !PACKAGE_NAME) return {ok: true}; // a local image: nothing to check
+  const r = gh(['api', '--hostname', GH_HOST, '--include', `/orgs/${PACKAGE_ORG}/packages/container/${encodeURIComponent(PACKAGE_NAME)}`]);
+  if (r.ok) return {ok: true};
+  const {status, headers} = parseIncluded(r.out);
+  const sso = headers['x-github-sso'];
+  const ssoUrl = /url=(\S+)/.exec(sso ?? '')?.[1] ?? null;
+  if (sso || /SAML|single sign-on/i.test(r.out + r.err)) return {why: 'sso', ssoUrl};
+  return {why: status === 404 ? 'not-found' : 'other', detail: r.err.split('\n').slice(-2).join('\n')};
+}
+
+/** When gh uses a token from the environment, it can't log in or add scopes itself. */
+function envTokenNote() {
+  const name = ['GH_TOKEN', 'GITHUB_TOKEN'].find((n) => process.env[n]);
+  return name
+    ? `\n\ngh is using the token in your ${name} environment variable, so it can't change that token's scopes.\n` +
+        `Unset it in this terminal (unset ${name}) and run npm run login-preview again, or give that token the\n` +
+        'read:packages scope.'
+    : '';
+}
+
+async function login() {
+  // 1. gh, logged in, with a token that can read packages.
+  let account = ghAccount();
+  if (!account) {
+    if (envTokenNote()) fail(`gh can't reach GitHub with the token it has.${envTokenNote()}`);
+    log(
+      'Logging in to GitHub with the GitHub CLI. It opens your browser: sign in to GitHub there and approve the\n' +
+        'GitHub CLI. If GitHub asks to authorize it for EnterpriseDB (single sign-on), authorize that too.\n',
+    );
+    if (!runLive('gh', ['auth', 'login', '--hostname', GH_HOST, '--git-protocol', 'https', '--web', '--scopes', 'read:packages'])) {
+      fail('The GitHub login didn\'t finish. Run npm run login-preview again to retry.');
+    }
+    account = ghAccount();
+    if (!account) fail('gh says it\'s logged in, but GitHub doesn\'t accept its token. Run npm run login-preview again.');
+  }
+  log(`GitHub CLI: logged in as ${account.login}.`);
+  if (!canReadPackages(account.scopes)) {
+    if (envTokenNote()) fail(`gh's token can't read packages.${envTokenNote()}`);
+    log('\nIts token can\'t read packages yet. Adding the read:packages scope: gh opens your browser to approve it.\n');
+    if (!runLive('gh', ['auth', 'refresh', '--hostname', GH_HOST, '--scopes', 'read:packages'])) {
+      fail('Adding the scope didn\'t finish. Run npm run login-preview again to retry.');
+    }
+    account = ghAccount();
+    if (!account || !canReadPackages(account.scopes)) fail('gh\'s token still can\'t read packages. Run npm run login-preview again.');
+  }
+
+  // The preview's package itself: this is where EnterpriseDB's SSO shows.
+  const access = checkPackageAccess();
+  if (access.why === 'sso') {
+    fail(
+      'EnterpriseDB uses single sign-on, and gh\'s token isn\'t authorized for it yet.\n' +
+        (access.ssoUrl
+          ? `Open this link, sign in, and authorize it:\n\n  ${access.ssoUrl}\n\n`
+          : 'Authorize it at https://github.com/settings/applications (Authorized OAuth Apps > GitHub CLI >\n' +
+            'Organization access > EnterpriseDB).\n\n') +
+        'Then run npm run login-preview again.',
+    );
+  }
+  if (access.why === 'not-found') {
+    warn(
+      `GitHub doesn't show ${account.login} the preview image (${PACKAGE_ORG}/${PACKAGE_NAME}). Your account may not have\n` +
+        'access to it yet: ask in the docs team channel. Continuing with the Docker login anyway.',
+    );
+  } else if (access.why) {
+    warn(`Couldn't check access to the preview image${access.detail ? `: ${access.detail}` : ''}. Continuing with the Docker login anyway.`);
+  }
+
+  // 2. docker login, with gh's token on stdin.
+  checkDocker();
+  const token = gh(['auth', 'token', '--hostname', GH_HOST]);
+  const secret = token.out.trim();
+  if (!token.ok || !secret) fail('gh didn\'t give a token (gh auth token). Run npm run login-preview again.');
+  const r = spawnSync('docker', ['login', REGISTRY, '--username', account.login, '--password-stdin'], {
+    cwd: ROOT,
+    input: `${secret}\n`,
+    stdio: ['pipe', 'inherit', 'pipe'],
+    encoding: 'utf8',
+  });
+  if (r.error?.code === 'ENOENT') fail(`docker isn't installed, or isn't on your PATH. See ${README}.`);
+  // Docker's own messages (a warning about where it stores the login, say);
+  // none of them contains the token.
+  const err = (r.stderr ?? '').trim();
+  if (err) console.error(err);
+  if (r.status !== 0) fail(`docker login ${REGISTRY} failed (see above). Run npm run login-preview again, or see ${README}.`);
+
+  // Docker can now read the image: check it, without downloading it.
+  if (PACKAGE_ORG) {
+    const inspect = run('docker', ['buildx', 'imagetools', 'inspect', IMAGE]);
+    if (inspect.ok) log('\nDocker can read the preview image. Start the preview with npm run start.');
+    else if (isDenied(inspect.err)) warn(`Docker is logged in to ${REGISTRY}, but can't read ${IMAGE} yet. Your account may not have access to it: ask in the docs team channel.`);
+    else log(`\nDocker is logged in to ${REGISTRY}. Start the preview with npm run start.`);
+  }
+}
+
 async function update() {
   checkDocker();
   if (!PULL) fail('DOCS_PREVIEW_PULL=0 is set: there\'s nothing to pull.');
@@ -431,8 +601,8 @@ function status() {
   if (fs.existsSync(FLAG)) log('Build tools update available: run npm run update-preview');
 }
 
-const USAGE = `Usage: node scripts/preview/preview.mjs <start|stop|logs|update|status|check-update>
-(npm run start | stop | logs | update-preview)`;
+const USAGE = `Usage: node scripts/preview/preview.mjs <start|stop|logs|update|status|login|check-update>
+(npm run start | stop | logs | update-preview | login-preview)`;
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
@@ -447,6 +617,8 @@ async function main() {
       return update();
     case 'status':
       return status();
+    case 'login':
+      return login();
     case 'check-update': {
       checkDocker();
       const v = checkForUpdate();
