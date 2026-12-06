@@ -13,7 +13,13 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.view.Gravity;
 import android.view.View;
+import android.content.SharedPreferences;
 import android.webkit.CookieManager;
+import androidx.biometric.BiometricManager;
+import androidx.biometric.BiometricPrompt;
+import androidx.security.crypto.EncryptedSharedPreferences;
+import androidx.security.crypto.MasterKeys;
+import org.json.JSONObject;
 import android.webkit.GeolocationPermissions;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -273,8 +279,72 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** Called from the website: downloads, phone notifications and scroll position. */
+    // ---- fingerprint / face sign-in: the PIN is kept encrypted (Android Keystore) and only given back after a match
+    private static final int BIO = BiometricManager.Authenticators.BIOMETRIC_STRONG | BiometricManager.Authenticators.BIOMETRIC_WEAK;
+
+    private SharedPreferences bioPrefs() throws Exception {
+        String key = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC);
+        return EncryptedSharedPreferences.create("ziar_bio", key, this,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM);
+    }
+
+    private void js(String code) { runOnUiThread(() -> web.evaluateJavascript(code, null)); }
+
+    private void prompt(String title, String sub, Runnable onOk, String failMsg, boolean enrolling) {
+        runOnUiThread(() -> {
+            BiometricPrompt bp = new BiometricPrompt(this, ContextCompat.getMainExecutor(this), new BiometricPrompt.AuthenticationCallback() {
+                @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r) { onOk.run(); }
+                @Override public void onAuthenticationError(int code, CharSequence msg) {
+                    if (enrolling) js("window.__ziBioEnrolled&&window.__ziBioEnrolled(false)");
+                    else if (code != BiometricPrompt.ERROR_NEGATIVE_BUTTON && code != BiometricPrompt.ERROR_USER_CANCELED && code != BiometricPrompt.ERROR_CANCELED)
+                        js("window.__ziBioFail&&window.__ziBioFail(" + JSONObject.quote(failMsg + " (" + msg + ")") + ")");
+                }
+            });
+            BiometricPrompt.PromptInfo info = new BiometricPrompt.PromptInfo.Builder()
+                    .setTitle(title).setSubtitle(sub).setNegativeButtonText(enrolling ? "Not now" : "Use PIN")
+                    .setAllowedAuthenticators(BIO).build();
+            try { bp.authenticate(info); } catch (Exception e) { if (enrolling) js("window.__ziBioEnrolled&&window.__ziBioEnrolled(false)"); }
+        });
+    }
+
+    /** Called from the website: downloads, notifications, scroll position and fingerprint / face sign-in. */
     private class Bridge {
+        @JavascriptInterface
+        public boolean bioAvailable() {
+            return BiometricManager.from(MainActivity.this).canAuthenticate(BIO) == BiometricManager.BIOMETRIC_SUCCESS;
+        }
+
+        @JavascriptInterface
+        public boolean bioEnrolled(String uid) {
+            try { return bioPrefs().contains("pin_" + uid); } catch (Exception e) { return false; }
+        }
+
+        @JavascriptInterface
+        public void bioForget(String uid) {
+            try { bioPrefs().edit().remove("pin_" + uid).apply(); } catch (Exception ignored) { }
+        }
+
+        @JavascriptInterface
+        public void bioEnroll(String uid, String pin) {
+            if (uid == null || pin == null || !pin.matches("\\d{6,8}")) return;
+            prompt("Turn on fingerprint / face sign-in", "Next time you open the hub, use your fingerprint or face instead of the PIN", () -> {
+                try { bioPrefs().edit().putString("pin_" + uid, pin).apply(); js("window.__ziBioEnrolled&&window.__ziBioEnrolled(true)"); }
+                catch (Exception e) { js("window.__ziBioEnrolled&&window.__ziBioEnrolled(false)"); }
+            }, "", true);
+        }
+
+        @JavascriptInterface
+        public void bioUnlock(String uid) {
+            prompt("Sign in to Ziar Imaar Hub", "Use your fingerprint or face", () -> {
+                try {
+                    String pin = bioPrefs().getString("pin_" + uid, null);
+                    if (pin == null) { js("window.__ziBioFail&&window.__ziBioFail('Enter your PIN this time.')"); return; }
+                    js("window.__ziBio&&window.__ziBio(" + JSONObject.quote(pin) + ")");
+                } catch (Exception e) { js("window.__ziBioFail&&window.__ziBioFail('Enter your PIN this time.')"); }
+            }, "Fingerprint / face did not work, enter your PIN", false);
+        }
+
         @JavascriptInterface
         public void setAtTop(boolean top) { atTop = top; }
 

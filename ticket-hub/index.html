@@ -165,6 +165,7 @@ select.field{appearance:none;background-image:linear-gradient(45deg,transparent 
 
 /* ---------- dashboard ---------- */
 .kpis{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px}
+.bio-btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%}
 .sigpad{width:100%;height:190px;background:#fff;border:1.5px dashed var(--line);border-radius:12px;touch-action:none;display:block}
 .sigshow{display:flex;gap:14px;align-items:center;flex-wrap:wrap}.sigshow img{height:70px;max-width:220px;background:#fff;border:1px solid var(--line);border-radius:8px;padding:4px}
 .routebtn{width:100%;justify-content:center;margin-bottom:14px;height:44px}
@@ -1134,7 +1135,7 @@ function setFails(f){ try{ localStorage.setItem(FAIL_KEY,JSON.stringify(f)); }ca
   if(db&&uid()&&pinDoc&&pinDoc.hash){ const cur=pinDoc.fails||{}; if((+cur.count||0)===(+f.count||0)&&(+cur.until||0)===(+f.until||0)) return; pinDoc=Object.assign({},pinDoc,{fails:{count:f.count,until:f.until}}); db.doc('pins/'+uid()).set(pinDoc).catch(()=>{}); } }
 async function loadPin(){ if(!uid()){ pinDoc=null; return render(); } try{ const sn=await db.doc('pins/'+uid()).get(); pinDoc=sn.exists?sn.data():null; }catch(e){ pinDoc=null; } render(); }
 function startSession(keep){ unlock={id:uid(),until:Date.now()+SESSION_MS}; lastAct=Date.now(); setTimeout(()=>{ try{ scheduleFinAuto(); }catch(e){} },800); for(const st of stores2()){ try{ st.removeItem(UNLOCK_KEY); }catch(e){} } try{ (keep?localStorage:sessionStorage).setItem(UNLOCK_KEY,JSON.stringify(unlock)); }catch(e){} }
-function signOut(reason){ if(signedIn()) logAction('Signed out',reason?{detail:reason}:{}); unlock=null; signStep='pin'; pendSecret=''; for(const st of stores2()){ try{ st.removeItem(UNLOCK_KEY); }catch(e){} } signErr=reason||''; pinDoc=undefined; modal=null; render(); }
+function signOut(reason){ bioTried=false; if(signedIn()) logAction('Signed out',reason?{detail:reason}:{}); unlock=null; signStep='pin'; pendSecret=''; for(const st of stores2()){ try{ st.removeItem(UNLOCK_KEY); }catch(e){} } signErr=reason||''; pinDoc=undefined; modal=null; render(); }
 /* ---------- approved devices (replaces the authenticator app) ----------
    Each phone/computer has a random device key kept in this browser. Only its SHA-256 hash is stored:
    approved hashes live in roles/<user id>.devices (only admins can write roles), requests in pins/<user id>.devReq. */
@@ -1149,6 +1150,16 @@ const devOk=(id,h)=>!!(h&&devsOf(id)[h]);
 async function approveDevice(id,h,name){ const r=roles[id]||{}; const devices=Object.assign({},r.devices||{},{[h]:{name:name||'Device',at:new Date().toISOString(),by:me.id||''}}); await db.doc('roles/'+id).set(Object.assign({},r,{devices})); }
 async function clearDevReq(id){ const pdoc=devPins[id]; if(!pdoc||!pdoc.devReq) return; const d=Object.assign({},pdoc); delete d.devReq; delete d.id; await db.doc('pins/'+id).set(d); }
 function pendingDevices(){ return Object.entries(devPins).filter(([id,p])=>p&&p.devReq&&p.devReq.h&&!devOk(id,p.devReq.h)).map(([id,p])=>({id,...p.devReq})).sort((a,b)=>(b.at||'').localeCompare(a.at||'')); }
+/* ---------- fingerprint / face sign-in (Android app): the phone keeps the PIN encrypted and releases it only after the fingerprint or face matches ---------- */
+const bioApi=()=>{ try{ const z=window.ZiarAndroid; return z&&z.bioAvailable&&z.bioAvailable()?z:null; }catch(e){ return null; } };
+const bioOn=()=>{ const z=bioApi(); try{ return !!(z&&uid()&&z.bioEnrolled(String(uid()))); }catch(e){ return false; } };
+let bioTried=false, bioFromBio=false;
+function bioOffer(pin){ const z=bioApi(); if(!z||!uid()||bioOn()) return; const k='zi-bio-asked-'+uid(); try{ if(localStorage.getItem(k)) return; localStorage.setItem(k,'1'); }catch(e){}
+  setTimeout(()=>{ try{ z.bioEnroll(String(uid()),String(pin)); }catch(e){} },900); }
+function bioStart(){ const z=bioApi(); if(!z||!bioOn()) return; try{ z.bioUnlock(String(uid())); }catch(e){} }
+window.__ziBio=pin=>{ const inp=document.getElementById('pin'), f=document.getElementById('pinlogin'); if(!inp||!f||signBusy) return; bioFromBio=true; inp.value=String(pin||''); try{ gpPaint(inp); }catch(e){} f.requestSubmit(); };
+window.__ziBioFail=msg=>{ if(msg) toast(msg); };
+window.__ziBioEnrolled=ok=>{ toast(ok?'Fingerprint / face sign-in is on. Next time just touch the sensor or look at the phone.':'Fingerprint / face sign-in was not turned on. Tap "Turn on fingerprint / face" on the sign-in screen to try again.'); };
 async function afterPin(keep){ // called once the PIN is right
   if(window.HUB_CONFIG||!devOn()){ if(pinDoc&&pinDoc.devReq){ const d=Object.assign({},pinDoc); delete d.devReq; pinDoc=d; db.doc('pins/'+uid()).set(d).catch(()=>{}); } startSession(keep); logAction('Signed in'); signStep='pin'; return; } // own website: Supabase email logins already protect each account
   const h=await devHash(), id=uid();
@@ -1213,6 +1224,7 @@ function signinHtml(){
       <label class="auth-switch"><span>Stay signed in for 8 hours</span><input type="checkbox" id="keep" role="switch"><i></i></label>
       <div class="err" role="alert">${esc(signErr)}${f.count&&!signErr?esc(f.count+' wrong attempt'+(f.count>1?'s':'')+'. '+(5-f.count)+' left before a 15-minute pause.'):''}</div>
       <button class="btn primary lg" type="submit" ${signBusy?'disabled':''}>${signBusy?'<span class="spin"></span>':''}Continue</button>
+      ${bioOn()?`<button type="button" class="btn lg bio-btn" data-act="bio">${svg('lock',18)} Use fingerprint / face</button>`:bioApi()?'<button type="button" class="linkbtn" data-act="biowant">Turn on fingerprint / face sign-in</button>':''}
       <button type="button" class="linkbtn auth-forgot" data-act="forgotpin">Forgot PIN?</button></form>`;
   const tab=authTab||'in';
   const head=`<div class="auth-hi"><span class="avatar">${esc(initials(me.name||'?'))}</span><div><b>${creating?'Welcome':'Welcome back'}${me.name?', '+esc(String(me.name).split(/\s+/)[0]):''}</b><span>${signStep==='devwait'?'Your PIN is right. This device needs a one-time approval.':creating?'Choose a 6-digit PIN':(pinDoc&&pinDoc.len?'Enter your PIN, it continues by itself':'Enter your PIN')}${ROLE_NAME[a]?' · '+ROLE_NAME[a]:''}</span></div></div>`;
@@ -4363,7 +4375,7 @@ function render(){
   const a=access();
   if(a==='loading'){ $app.innerHTML='<div class="gate"><div class="card"><span class="spin" style="color:var(--navy)"></span><div class="sub">Checking your access…</div></div></div>'; return; }
   if(a==='none'){ document.body.classList.add('locked'); $app.innerHTML=gateHtml(); document.getElementById('modal').innerHTML=''; return; }
-  if(needsSignIn()){ document.body.classList.add('locked'); $app.innerHTML=signinHtml(); setTimeout(()=>document.querySelectorAll('.gp-in').forEach(gpPaint),0); document.getElementById('modal').innerHTML=''; const qr=document.getElementById('qr'); if(qr&&window.QRCode){ try{ new QRCode(qr,{text:'otpauth://totp/'+encodeURIComponent('Ziar Imaar:'+(me.name||'user'))+'?secret='+pendSecret+'&issuer='+encodeURIComponent('Ziar Imaar')+'&algorithm=SHA1&digits=6&period=30',width:156,height:156,colorDark:'#0a1f4d',colorLight:'#ffffff',correctLevel:QRCode.CorrectLevel.M}); }catch(e){} } else if(qr){ qr.innerHTML='<div class="sub" style="padding:20px 8px;text-align:center">QR code unavailable here. Use the key.</div>'; } const of=document.getElementById('otp'); if(of&&!typing()){ of.focus(); return; } const pf=document.getElementById('pin')||document.getElementById('pin1'); if(pf&&!typing()) pf.focus(); return; }
+  if(needsSignIn()){ document.body.classList.add('locked'); $app.innerHTML=signinHtml(); if(!bioTried&&bioOn()&&signStep!=='devwait'){ bioTried=true; setTimeout(()=>{ if(document.getElementById('pinlogin')) bioStart(); },450); } setTimeout(()=>document.querySelectorAll('.gp-in').forEach(gpPaint),0); document.getElementById('modal').innerHTML=''; const qr=document.getElementById('qr'); if(qr&&window.QRCode){ try{ new QRCode(qr,{text:'otpauth://totp/'+encodeURIComponent('Ziar Imaar:'+(me.name||'user'))+'?secret='+pendSecret+'&issuer='+encodeURIComponent('Ziar Imaar')+'&algorithm=SHA1&digits=6&period=30',width:156,height:156,colorDark:'#0a1f4d',colorLight:'#ffffff',correctLevel:QRCode.CorrectLevel.M}); }catch(e){} } else if(qr){ qr.innerHTML='<div class="sub" style="padding:20px 8px;text-align:center">QR code unavailable here. Use the key.</div>'; } const of=document.getElementById('otp'); if(of&&!typing()){ of.focus(); return; } const pf=document.getElementById('pin')||document.getElementById('pin1'); if(pf&&!typing()) pf.focus(); return; }
   document.body.classList.remove('locked');
   if(!listInit){ listInit=true; if(a==='technician') list.status='mine'; }
   if(!can(route)){ route=PERMS[a][0]; try{ history.replaceState(null,'','#'+(route==='tickets'&&sel?'t'+sel:route)); }catch(e){} }
@@ -4539,15 +4551,16 @@ document.addEventListener('submit',async e=>{
       if(/^(\d)\1+$/.test(a1)||'0123456789'.includes(a1)||'9876543210'.includes(a1)){ signErr='That PIN is too easy to guess. Avoid repeated or sequential digits.'; render(); return; }
       if(a1!==a2){ signErr='The two PINs do not match.'; render(); return; }
       signBusy=true; render();
-      try{ const salt=b64(crypto.getRandomValues(new Uint8Array(16))), iter=150000; const hash=await pinHash(a1,salt,iter); await db.doc('pins/'+uid()).set({salt,hash,iter,len:a1.length,alg:'PBKDF2-SHA256',at:new Date().toISOString()}); pinDoc={salt,hash,iter,len:a1.length}; signErr=''; setFails({id:uid(),count:0,until:0}); logAction('Created PIN'); await afterPin(keep); }
+      try{ const salt=b64(crypto.getRandomValues(new Uint8Array(16))), iter=150000; const hash=await pinHash(a1,salt,iter); await db.doc('pins/'+uid()).set({salt,hash,iter,len:a1.length,alg:'PBKDF2-SHA256',at:new Date().toISOString()}); pinDoc={salt,hash,iter,len:a1.length}; signErr=''; setFails({id:uid(),count:0,until:0}); logAction('Created PIN'); await afterPin(keep); bioOffer(a1); }
       catch(e){ signErr='Could not save your PIN. Check your connection and try again.'; }
       signBusy=false; render(); return; }
     const f=fails(); if(f.until>Date.now()){ render(); return; }
     const pin=document.getElementById('pin').value; if(!pin) return;
     signBusy=true; render();
     try{ const h=await pinHash(pin,pinDoc.salt,pinDoc.iter||150000);
-      if(h===pinDoc.hash){ signErr=''; if(!pinDoc.len){ pinDoc=Object.assign({},pinDoc,{len:pin.length}); db.doc('pins/'+uid()).set(pinDoc).catch(()=>{}); } setFails({id:uid(),count:0,until:0}); signOk=true; signBusy=false; render(); await new Promise(r=>setTimeout(r,1300)); signOk=false; await afterPin(keep); }
-      else{ f.count++; if(f.count>=5){ f.until=Date.now()+15*60000; f.count=0; logAction('Sign-in paused after 5 wrong PINs'); } else logAction('Failed sign-in'); setFails(f); signErr=f.until>Date.now()?'':'Wrong PIN.'; }
+      if(h===pinDoc.hash){ signErr=''; if(!pinDoc.len){ pinDoc=Object.assign({},pinDoc,{len:pin.length}); db.doc('pins/'+uid()).set(pinDoc).catch(()=>{}); } setFails({id:uid(),count:0,until:0}); signOk=true; signBusy=false; render(); await new Promise(r=>setTimeout(r,1300)); signOk=false; await afterPin(keep); if(!bioFromBio) bioOffer(pin); bioFromBio=false; }
+      else{ if(bioFromBio){ bioFromBio=false; try{ const z=bioApi(); z&&z.bioForget(String(uid())); localStorage.removeItem('zi-bio-asked-'+uid()); }catch(_){} toast('Your PIN has changed. Enter it once and fingerprint / face sign-in turns on again.'); signBusy=false; render(); return; }
+        f.count++; if(f.count>=5){ f.until=Date.now()+15*60000; f.count=0; logAction('Sign-in paused after 5 wrong PINs'); } else logAction('Failed sign-in'); setFails(f); signErr=f.until>Date.now()?'':'Wrong PIN.'; }
     }catch(e){ signErr='Could not check your PIN. Try again.'; }
     signBusy=false; render(); return; }
   if(id==='finvform'){ const d={invoiceNo:g('invoiceNo'),customer:g('customer'),date:g('date'),dueDate:g('dueDate'),net:r2(g('net')),vat:g('vat')===''?r2(+g('net')*vatRateOn(g('date'))):r2(g('vat')),status:g('status')||'issued',paidOther:r2(g('paidOther')),notes:g('notes'),endClient:(fui.form&&invoices[fui.form.id]&&invoices[fui.form.id].endClient)||FS().endClient,at:new Date().toISOString()};
@@ -4815,6 +4828,8 @@ document.addEventListener('click',async e=>{
   if(ds.dismiss){ try{ await db.doc('requests/'+ds.dismiss).delete(); }catch(e){ toast('Could not dismiss the request.'); } return; }
   if(ds.authtab){ authTab=ds.authtab; signErr=''; render(); return; }
   if(ds.kp!==undefined){ const ins=[...document.querySelectorAll('.gp-in')]; let t=ins.find(x=>x===document.activeElement)||ins.find(x=>(x.value||'').length<6)||ins[ins.length-1]; if(!t) return; if(ds.kp==='del') t.value=t.value.slice(0,-1); else if((t.value||'').length<8) t.value+=ds.kp; t.dispatchEvent(new Event('input',{bubbles:true})); if(t.id==='pin1'&&t.value.length===6){ const n=document.getElementById('pin2'); if(n) n.focus(); } else t.focus(); if(navigator.vibrate) try{ navigator.vibrate(8); }catch(e){} return; }
+  if(ds.act==='bio'){ bioStart(); return; }
+  if(ds.act==='biowant'){ try{ localStorage.removeItem('zi-bio-asked-'+uid()); }catch(e){} toast('Enter your PIN once. The phone then asks for your fingerprint or face to turn it on.'); const i=document.getElementById('pin'); if(i) i.focus(); return; }
   if(ds.act==='forgotpin'){ toast('Ask an administrator to reset your sign-in in Administration → Users & Roles. You then create a new PIN.'); return; }
   if(ds.act==='reqedit'){ requested=false; if(db&&me.id) try{ await db.doc('requests/'+me.id).delete(); }catch(e){} render(); return; }
   if(ds.act==='reqaccess'){ if(!db||!me.id) return; try{ await db.doc('requests/'+me.id).set({at:new Date().toISOString()}); requested=true; render(); }catch(e){ toast('Could not send the request. Try again.'); } return; }
