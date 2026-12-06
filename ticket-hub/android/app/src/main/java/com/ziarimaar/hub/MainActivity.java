@@ -1,6 +1,26 @@
 package com.ziarimaar.hub;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.view.Gravity;
+import android.view.View;
+import android.webkit.CookieManager;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import androidx.core.app.ActivityCompat;
+import androidx.core.app.NotificationCompat;
+import androidx.core.app.NotificationManagerCompat;
+import androidx.core.content.ContextCompat;
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 import android.content.ActivityNotFoundException;
 import android.content.ContentValues;
 import android.content.Intent;
@@ -42,6 +62,10 @@ public class MainActivity extends AppCompatActivity {
     private static final String START = "https://" + HOST + "/assets/www/index.html";
 
     private WebView web;
+    private SwipeRefreshLayout swipe;
+    private TextView offlineBar;
+    private volatile boolean atTop = true;
+    private int noteId = 100;
     private ValueCallback<Uri[]> pendingFiles;
     private ActivityResultLauncher<Intent> pickFiles;
 
@@ -50,7 +74,32 @@ public class MainActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         web = new WebView(this);
-        setContentView(web);
+        web.setBackgroundColor(Color.parseColor("#0A1F4D"));
+
+        // layout: a small "no internet" bar above the page; pull down on the page to refresh
+        offlineBar = new TextView(this);
+        offlineBar.setText("No internet. Your changes are kept on this phone and sent when you are back online.");
+        offlineBar.setTextColor(Color.WHITE);
+        offlineBar.setBackgroundColor(Color.parseColor("#B42318"));
+        offlineBar.setGravity(Gravity.CENTER);
+        offlineBar.setPadding(24, 14, 24, 14);
+        offlineBar.setTextSize(13);
+        offlineBar.setVisibility(View.GONE);
+        swipe = new SwipeRefreshLayout(this);
+        swipe.addView(web);
+        swipe.setColorSchemeColors(Color.parseColor("#0A1F4D"));
+        swipe.setOnChildScrollUpCallback((parent, child) -> !atTop || web.getScrollY() > 0);
+        swipe.setOnRefreshListener(() -> { web.reload(); swipe.postDelayed(() -> swipe.setRefreshing(false), 1500); });
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.addView(offlineBar, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        root.addView(swipe, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        setContentView(root);
+        watchNetwork();
+        createChannel();
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.POST_NOTIFICATIONS}, 7);
+        }
 
         pickFiles = registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
             if (pendingFiles == null) return;
@@ -89,6 +138,16 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 return loader.shouldInterceptRequest(request.getUrl());
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                swipe.setRefreshing(false);
+                // tell the app whether the page is scrolled to the top (pull to refresh only works at the top)
+                view.evaluateJavascript("(function(){if(window.__ziTopHook)return;window.__ziTopHook=1;var last=null;"
+                        + "function top(){var el=last||document.scrollingElement;return !el||el.scrollTop<=0;}"
+                        + "document.addEventListener('scroll',function(e){last=e.target===document?document.scrollingElement:e.target;"
+                        + "try{ZiarAndroid.setAtTop(top());}catch(x){}},true);})();", null);
             }
 
             @Override
@@ -141,6 +200,37 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onPause() {
+        super.onPause();
+        CookieManager.getInstance().flush();   // keep the sign-in when the phone closes the app
+    }
+
+    private void watchNetwork() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return;
+        Network now = cm.getActiveNetwork();
+        NetworkCapabilities caps = now == null ? null : cm.getNetworkCapabilities(now);
+        setOffline(caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET));
+        cm.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(Network n) { setOffline(false); }
+            @Override public void onLost(Network n) { setOffline(true); }
+        });
+    }
+
+    private void setOffline(boolean off) {
+        runOnUiThread(() -> offlineBar.setVisibility(off ? View.VISIBLE : View.GONE));
+    }
+
+    private void createChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel ch = new NotificationChannel("hub", "Hub alerts", NotificationManager.IMPORTANCE_HIGH);
+            ch.setDescription("New tickets, visits ready for review, jobs and billing days");
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.createNotificationChannel(ch);
+        }
+    }
+
+    @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         web.saveState(out);
@@ -156,8 +246,29 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** Called from the website's download helper (backend.js) with the file as base64. */
+    /** Called from the website: downloads, phone notifications and scroll position. */
     private class Bridge {
+        @JavascriptInterface
+        public void setAtTop(boolean top) { atTop = top; }
+
+        @JavascriptInterface
+        public void notify(String title, String body, String tag) {
+            if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return;
+            Intent open = new Intent(MainActivity.this, MainActivity.class);
+            open.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent pi = PendingIntent.getActivity(MainActivity.this, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            NotificationCompat.Builder b = new NotificationCompat.Builder(MainActivity.this, "hub")
+                    .setSmallIcon(R.mipmap.ic_launcher)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setAutoCancel(true)
+                    .setContentIntent(pi);
+            int id = tag == null || tag.isEmpty() ? noteId++ : tag.hashCode();
+            try { NotificationManagerCompat.from(MainActivity.this).notify(id, b.build()); } catch (SecurityException ignored) { }
+        }
+
         @JavascriptInterface
         public String saveFile(String name, String mime, String base64) {
             try {
