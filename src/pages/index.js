@@ -194,7 +194,7 @@ const Page = () => {
               </BannerCardLink>
 
               <BannerCardLink to="/supported-open-source/clickhouse/">
-                ClickHouse®
+                EDB Postgres AI for ClickHouse®
               </BannerCardLink>
             </BannerSubCard>
 

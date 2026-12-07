@@ -198,17 +198,17 @@ const products = {
   },
   clickhouse: {
     name: "EDB Postgres AI for ClickHouse® Server Builds",
-    shortName: "ClickHouse Server Builds",
+    shortName: "Server Builds",
     iconName: IconNames.IMPROVE,
   },
   "clickhouse-operator": {
     name: "EDB Postgres AI for ClickHouse® Kubernetes Operator",
-    shortName: "ClickHouse Operator",
+    shortName: "Kubernetes Operator",
     iconName: IconNames.IMPROVE,
   },
   "clickhouse-mcp": {
     name: "EDB Postgres AI for ClickHouse® MCP Server",
-    shortName: "ClickHouse MCP Server",
+    shortName: "MCP Server",
     iconName: IconNames.IMPROVE,
   },
   pg_stat_ch: {
