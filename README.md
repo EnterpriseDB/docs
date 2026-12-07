@@ -75,6 +75,7 @@ From your clone of this repo:
 - `npm run logs` shows what it's doing (press `ctrl`+`c` to stop following; the preview keeps running).
 - `npm run status` says whether it's running, and what it's doing.
 - `npm run update-preview` updates it to the newest build tools (see below).
+- `npm run start -- --port 3001` uses another port than 3000 (then open `http://localhost:3001/docs/`). The preview remembers it for later starts and updates; `npm run start -- --port 3000` goes back.
 
 What to expect:
 
@@ -91,6 +92,7 @@ The preview runs one at a time, from whichever checkout started it (docs or docs
 #### Resolving issues with the preview
 
 - **"Docker isn't logged in to ghcr.io, or your login can't read the preview image".** Run `npm run login-preview` again ([login steps](#before-the-first-start-once)). If it says GitHub doesn't show you the preview image, your account may not have access yet: ask in the docs team channel.
+- **"Port 3000 is in use by another program".** Something else on your Mac already answers at `localhost:3000` (another preview or dev server, say), so the browser wouldn't reach this one. Stop it, or use the port the message suggests: `npm run start -- --port 3001`.
 - **"Docker isn't running".** Start Docker Desktop, wait until it says it's running, and run `npm run start` again.
 - **Docker has less than 10 GB of memory.** `npm run start` warns about it. Raise it as in [the first steps](#before-the-first-start-once). Signs of too little memory: product servers restarting often, or the preview stopping by itself (`npm run status` says it isn't running).
 - **Edits don't reach the page.** If `npm run logs` doesn't show `changed file(s)` when you save, your file sharing isn't delivering file events. Restart the preview polling for changes instead:

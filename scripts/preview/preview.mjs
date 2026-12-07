@@ -2,10 +2,10 @@
 // The live preview's host-side wrapper (docker/docker-compose.preview.yaml).
 // No dependencies: it runs with whatever Node writers already have.
 //
-//   node scripts/preview/preview.mjs start    pull the image, check Docker, start, wait until ready
+//   node scripts/preview/preview.mjs start [--port N]   pull the image, check Docker, start, wait until ready
 //   node scripts/preview/preview.mjs stop     stop it (the caches stay, in Docker volumes)
 //   node scripts/preview/preview.mjs logs     follow its output
-//   node scripts/preview/preview.mjs update   pull the newest image and recreate the container
+//   node scripts/preview/preview.mjs update [--port N]  pull the newest image and recreate the container
 //   node scripts/preview/preview.mjs status   whether it's running, and what it's doing
 //   node scripts/preview/preview.mjs login    log Docker in to ghcr.io with the GitHub CLI's credentials (once)
 //
@@ -22,7 +22,9 @@
 // killed terminal costs at most one interval.
 //
 // Environment:
-//   DOCS_PREVIEW_PORT         the port on this machine (3000)
+//   DOCS_PREVIEW_PORT         the port on this machine (3000); --port N on start and update does the same.
+//                             A port chosen either way is remembered (.preview-status/port), so later
+//                             commands keep it; --port 3000 goes back.
 //   DOCS_PREVIEW_IMAGE        the image (ghcr.io/enterprisedb/docs-build-docusaurus-dev:main)
 //   DOCS_PREVIEW_PULL=0       don't pull on start, and don't check for updates (a local image)
 //   DOCS_PREVIEW_CHECK_HOURS  hours between update checks (3)
@@ -32,6 +34,7 @@
 
 import {spawn, spawnSync} from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 
@@ -44,8 +47,12 @@ const CHECK_LOG = path.join(STATUS_DIR, 'update-checker.log');
 const CONTAINER = 'edb-docs-preview';
 const SERVICE = 'preview';
 const IMAGE = process.env.DOCS_PREVIEW_IMAGE || 'ghcr.io/enterprisedb/docs-build-docusaurus-dev:main';
-const PORT = process.env.DOCS_PREVIEW_PORT || '3000';
-const URL_BASE = `http://localhost:${PORT}/docs/`;
+const DEFAULT_PORT = 3000;
+const PORT_FILE = path.join(STATUS_DIR, 'port');
+// The port on this machine, and the URL it gives: decided by choosePort()
+// before any command runs, and passed to docker compose as DOCS_PREVIEW_PORT.
+let PORT = DEFAULT_PORT;
+let URL_BASE = `http://localhost:${PORT}/docs/`;
 const STATUS_URL = 'http://127.0.0.1:3000/docs/__preview/status'; // inside the container
 const PULL = !/^(0|false|no|off)$/i.test(process.env.DOCS_PREVIEW_PULL ?? '');
 const CHECK_MS = Math.max(0.05, Number(process.env.DOCS_PREVIEW_CHECK_HOURS) || 3) * 3600_000;
@@ -139,6 +146,84 @@ function pull() {
   fail('Couldn\'t pull the preview image (see above). Check your network connection and try again.');
 }
 
+// ---------------------------------------------------------------- Port
+
+export function parsePort(value) {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1024 || n > 65535) fail(`--port wants a port number from 1024 to 65535, not "${value}".`);
+  return n;
+}
+
+/** The port from --port, else DOCS_PREVIEW_PORT, else the remembered one, else 3000. */
+function choosePort(args) {
+  const i = args.indexOf('--port');
+  const flag = i >= 0 ? args[i + 1] : args.find((a) => a.startsWith('--port='))?.slice('--port='.length);
+  if (i >= 0 && flag == null) fail('--port wants a port number, as in --port 3001.');
+  let saved = null;
+  try {
+    saved = fs.readFileSync(PORT_FILE, 'utf8').trim() || null;
+  } catch {
+    // none remembered
+  }
+  const chosen = flag ?? process.env.DOCS_PREVIEW_PORT ?? saved;
+  return {port: chosen == null ? DEFAULT_PORT : parsePort(chosen)};
+}
+
+function usePort(port) {
+  PORT = port;
+  URL_BASE = `http://localhost:${port}/docs/`;
+  process.env.DOCS_PREVIEW_PORT = String(port); // docker compose reads it (docker-compose.preview.yaml)
+}
+
+function rememberPort(port) {
+  fs.mkdirSync(STATUS_DIR, {recursive: true});
+  if (port === DEFAULT_PORT) fs.rmSync(PORT_FILE, {force: true});
+  else fs.writeFileSync(PORT_FILE, `${port}\n`);
+}
+
+/** The port the running preview container publishes on this machine, or null. */
+function publishedPort() {
+  const r = run('docker', ['port', CONTAINER, '3000/tcp']);
+  if (!r.ok) return null;
+  const m = /:(\d+)\s*$/m.exec(r.out);
+  return m ? Number(m[1]) : null;
+}
+
+/** Whether something already listens on `port` at `host` (EADDRINUSE); a host this machine lacks (no IPv6) counts as free. */
+function listening(port, host) {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.unref();
+    server.once('error', (e) => resolve(e.code === 'EADDRINUSE' || e.code === 'EACCES'));
+    server.listen({port, host, exclusive: true}, () => server.close(() => resolve(false)));
+  });
+}
+
+/**
+ * Whether `port` is taken on this machine's loopback, by IPv4 or IPv6. Both
+ * matter: "localhost" in the browser may be either, and on a Mac a program
+ * listening on [::1]:3000 doesn't stop Docker publishing 127.0.0.1:3000, so
+ * the preview would start and the browser reach the other program.
+ */
+export async function portInUse(port) {
+  for (const host of ['127.0.0.1', '::1']) if (await listening(port, host)) return true;
+  return false;
+}
+
+/** Fails, before anything starts, when the chosen port belongs to another program. */
+async function checkPort() {
+  if (containerState() === 'running' && publishedPort() === PORT) return; // the preview's own
+  if (!(await portInUse(PORT))) return;
+  let free = null;
+  for (let p = PORT + 1; p <= PORT + 20 && free === null; p++) if (!(await portInUse(p))) free = p;
+  fail(
+    `Port ${PORT} is in use by another program on this machine (something already answers at localhost:${PORT}),\n` +
+      'so the browser wouldn\'t reach the preview there. Stop that program, or start the preview on another port:\n\n' +
+      `  npm run start -- --port ${free ?? PORT + 1}\n\n` +
+      'The preview remembers the port you choose; `npm run start -- --port 3000` goes back.',
+  );
+}
+
 function up() {
   fs.mkdirSync(STATUS_DIR, {recursive: true});
   const r = spawnSync('docker', compose('up', '-d', '--remove-orphans'), {cwd: ROOT, stdio: ['ignore', 'inherit', 'pipe'], encoding: 'utf8'});
@@ -148,7 +233,7 @@ function up() {
   if (/port is already allocated|address already in use|ports are not available/i.test(err)) {
     fail(
       `Port ${PORT} is in use by something else on this machine. Stop that, or use another port:\n\n` +
-        `  DOCS_PREVIEW_PORT=3001 npm run start`,
+        `  npm run start -- --port ${PORT + 1}`,
     );
   }
   fail('Couldn\'t start the preview (see above).');
@@ -374,9 +459,11 @@ async function watchUpdates() {
 async function start() {
   const info = checkDocker();
   checkMemory(info);
+  await checkPort();
   pull();
-  log('Starting the preview...');
+  log(`Starting the preview on port ${PORT}...`);
   up();
+  rememberPort(PORT);
   clearFlag();
   ensureChecker();
   await waitUntilReady();
@@ -562,8 +649,10 @@ async function update() {
     process.stderr.write(r.stderr ?? '');
     fail(isDenied(r.stderr ?? '') ? loginHelp() : 'Couldn\'t pull the newest image (see above).');
   }
+  await checkPort();
   log('Restarting the preview on the new image (its caches are kept)...');
   up();
+  rememberPort(PORT);
   clearFlag();
   // The replaced image, now unused.
   run('docker', ['image', 'prune', '-f', '--filter', 'label=org.opencontainers.image.source=https://github.com/EnterpriseDB/docs-build-docusaurus']);
@@ -594,6 +683,8 @@ function status() {
     return;
   }
   ensureChecker();
+  const published = publishedPort();
+  if (published) usePort(published);
   const s = readStatus();
   log(`The preview is running at ${URL_BASE}${s ? `: ${s.phase}` : ' (not answering yet)'}`);
   if (s?.buildSha) log(`Build tools: ${s.buildSha}`);
@@ -601,11 +692,12 @@ function status() {
   if (fs.existsSync(FLAG)) log('Build tools update available: run npm run update-preview');
 }
 
-const USAGE = `Usage: node scripts/preview/preview.mjs <start|stop|logs|update|status|login|check-update>
-(npm run start | stop | logs | update-preview | login-preview)`;
+const USAGE = `Usage: node scripts/preview/preview.mjs <start|stop|logs|update|status|login|check-update> [--port N]
+(npm run start | stop | logs | update-preview | login-preview; npm run start -- --port 3001 for another port)`;
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
+  usePort(choosePort(rest).port);
   switch (cmd) {
     case 'start':
       return start();
