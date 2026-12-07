@@ -193,8 +193,8 @@ const Page = () => {
                 WarehousePG
               </BannerCardLink>
 
-              <BannerCardLink to="/clickhouse/latest/">
-                ClickHouse®
+              <BannerCardLink to="/supported-open-source/clickhouse/">
+                EDB Postgres AI for ClickHouse®
               </BannerCardLink>
             </BannerSubCard>
 

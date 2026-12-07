@@ -57,8 +57,8 @@ export const updates = [
     icon: IconNames.IMPROVE,
     description:
       "EDB Postgres® AI for ClickHouse® 26.8 is the new LTS release. It updates the ClickHouse server from 26.3, adds Debian 13 packages, and updates the Kubernetes operator, MCP server, and pg_stat_ch.",
-    url: "/clickhouse/latest/",
-    moreUrl: "/clickhouse/latest/release_notes/",
+    url: "/supported-open-source/clickhouse/",
+    moreUrl: "/supported-open-source/clickhouse/clickhouse/release_notes/",
   },
   {
     title: "AIDB 7.9",
@@ -82,8 +82,8 @@ export const updates = [
     icon: IconNames.IMPROVE,
     description:
       "EDB Postgres® AI for ClickHouse® is the open-source ClickHouse software binary, identical to the upstream release, repackaged as RPMs, container images, and a Kubernetes operator for enterprise Linux distributions, and supported by EDB.",
-    url: "/clickhouse/latest/",
-    moreUrl: "/clickhouse/latest/release_notes/rel_notes26_3_13_31/",
+    url: "/supported-open-source/clickhouse/",
+    moreUrl: "/supported-open-source/clickhouse/clickhouse/release_notes/",
   },
   {
     title: "Postgres Enterprise Manager 10.5.0",

@@ -65,7 +65,6 @@ const sourceFilename = isBuild ? "build-sources.json" : "dev-sources.json";
 const sourceIgnore = ["**/.registry.yaml"];
 const sourceToPluginConfig = {
   bart: { name: "bart", path: "product_docs/docs/bart" },
-  clickhouse: { name: "clickhouse", path: "product_docs/docs/clickhouse" },
   postgres_for_kubernetes: {
     name: "postgres_for_kubernetes",
     path: "product_docs/docs/postgres_for_kubernetes",
