@@ -1,0 +1,145 @@
+---
+title: Enabling host metrics
+navTitle: Enabling host metrics
+description: Install the host agent and its OpenTelemetry collector on ClickHouse hosts, approve it in CHEM, and set up the metrics store to chart host CPU and memory usage.
+deepToC: true
+---
+
+Install the host agent and the OpenTelemetry collector on each host that runs ClickHouse® server, ClickHouse Keeper, or both, and set up a metrics store, to enable the [CPU and memory charts](../cluster-health#viewing-host-metrics) on the ClickHouse Enterprise Manager (CHEM) dashboard.
+
+!!! Note
+    The host agent works only on hosts with `systemd`, which are virtual machines and bare metal hosts. It doesn't support ClickHouse running in containers, so CPU and memory usage aren't available for those deployments. See [Compatibility](../overview/compatibility#supported-platforms).
+
+## Prerequisites
+
+- An [EDB subscription token](/repos/getting_started/get_your_token/) to download the package.
+- A running [CHEM installation](chem).
+- A ClickHouse host or cluster on a [supported platform](../overview/compatibility#supported-platforms).
+- Network access from each ClickHouse host to the agent relay port on the CHEM host. See [Network ports](../overview/compatibility#network-ports).
+- A cluster defined in the `remote_servers` section of the ClickHouse configuration, which lists each host by its fully qualified name. See [Monitoring a multi-node cluster](chem#monitoring-a-multi-node-cluster). Don't use the built-in `default` cluster, which lists its host as `localhost`.
+
+## Installing the host agent
+
+Complete these steps on each ClickHouse host that you want to monitor.
+
+1. Set up the EDB repository and install the host agent package (`edb-acp-host-agent`), which also installs the OpenTelemetry collector (`edb-otelcol`) as a dependency:
+
+    ```bash
+    export EDB_SUBSCRIPTION_TOKEN=<your-token>
+    export EDB_SUBSCRIPTION_PLAN=gpsupp
+    curl -1sSLf "https://downloads.enterprisedb.com/$EDB_SUBSCRIPTION_TOKEN/$EDB_SUBSCRIPTION_PLAN/setup.rpm.sh" | sudo -E bash
+    sudo dnf install -y edb-acp-host-agent
+    ```
+
+1. In `/etc/edb/acp-host-agent/chem.conf`, uncomment `CHEM_CONNECT_ADDRESS` and set it to the hostname or IP address of the CHEM host and the agent relay port, in the form `<chem-host>:8081`. If you use a hostname, it must resolve from the ClickHouse host.
+
+1. Enable and start the host agent service:
+
+    ```bash
+    sudo systemctl enable --now acp-host-agent
+    ```
+
+    !!! Tip
+
+        To skip manual approval, set up a shared secret. See [Approving host agents automatically](#approving-host-agents-automatically).
+
+1. Check the host agent log for a message that the agent is waiting for approval:
+
+    ```bash
+    sudo cat /var/log/edb/acp-host-agent/acp-host-agent.log
+    ```
+
+1. Open CHEM in a browser, sign in as an administrator, and go to **Management** > **Host Agents**. The agent appears with the status **Pending**. Compare the **Verification Token** with the join token on the host to confirm that you're approving the agent that you expect:
+
+    ```bash
+    sudo cat /etc/edb/acp-host-agent/join-token
+    ```
+
+    If the tokens match, select the agent, and then select **Actions** > **Approve selected**.
+
+1. After you approve the agent, it picks up its TLS material and starts its worker within moments. Check the host agent log on the host:
+
+    ```bash
+    sudo tail -10 /var/log/edb/acp-host-agent/acp-host-agent.log
+    ```
+
+    Expected output includes:
+
+    ```
+    INFO post-approval re-registration fetched topology count=0 clickhouse_nodes=1
+    INFO edb-otelcol found on this host; registered otel.service.* handlers
+    INFO handlers registered task_kinds=[...]
+    INFO connecting to Temporal connect_address=... task_queues=chem-node-1-tasks
+    INFO worker running task_queue=chem-node-1-tasks
+    ```
+
+    CHEM issues the agent a certificate from its own certificate authority. Every later connection between the agent and CHEM authenticates with mutual TLS (mTLS). The certificate is valid for 30 days, and the agent renews it before it expires. CHEM keeps the certificate authority in `/var/lib/edb/chem/agent-certs/`. Back up this directory, because if you lose it, every agent must enroll again.
+
+!!! Important
+    CHEM can't detect that you replaced the cluster that it monitors. If you change `CLICKHOUSE_URL` to a different cluster, host agents that are still approved from the old cluster keep their old cluster, shard, and task queue, and tasks for the nodes of the new cluster can reach them. To clear it, revoke or restart the old host agents.
+
+### Approving host agents automatically
+
+To skip manual approval, for example when you install many hosts, give CHEM and each host agent a shared secret. After you set `CHEM_CONNECT_ADDRESS`, complete the following steps instead of starting and approving the agent manually:
+
+1. On the CHEM host, set `CHEM_AGENT_JOIN_SECRET` in `/etc/edb/chem/chem.conf` to a secret. For example, generate one with:
+
+    ```bash
+    openssl rand -hex 32
+    ```
+
+1. Restart CHEM:
+
+    ```bash
+    sudo systemctl restart chem
+    ```
+
+1. On each ClickHouse host, write the same value to `/etc/edb/acp-host-agent/join-token`.
+
+1. Enable and start the host agent service on each ClickHouse host. The agent registers and CHEM approves it automatically:
+
+    ```bash
+    sudo systemctl enable --now acp-host-agent
+    ```
+
+    If the host agent is already running, restart it so that it reads the token:
+
+    ```bash
+    sudo systemctl restart acp-host-agent
+    ```
+
+When the rollout is done, remove or rotate the secret in `chem.conf`.
+
+## Setting up the metrics store
+
+After you approve the agent, it sends host metrics to the metrics store, a ClickHouse server that you choose. Until you set the store, CHEM shows live views only, and charts that need history display the message **Metrics store not configured**.
+
+The host agent gets the connection string from CHEM and inserts telemetry through it, so use a dedicated user and not an administrator account.
+
+1. On the ClickHouse server that hosts the metrics store, create a user and grant it access to the metrics database. CHEM creates the database, which is named `acp_chem_observability` by default:
+
+    ```sql
+    CREATE USER chem_store IDENTIFIED BY '<password>';
+    GRANT CREATE DATABASE, SELECT, INSERT, ALTER, CREATE TABLE, CREATE VIEW, DROP TABLE, DROP VIEW
+        ON acp_chem_observability.* TO chem_store;
+    ```
+
+1. On the CHEM host, set `CHEM_METRICS_CLICKHOUSE_URL` in `/etc/edb/chem/chem.conf` to the connection string for that user. The address must be reachable from the CHEM host and from every host agent. Percent-encode special characters in the password:
+
+    ```ini
+    CHEM_METRICS_CLICKHOUSE_URL=clickhouse://chem_store:<password>@<store-host>:9000
+    ```
+
+1. Restart CHEM:
+
+    ```bash
+    sudo systemctl restart chem
+    ```
+
+1. Open the **Dashboard** and check the **CPU Usage** and **Memory Usage** charts. They show data after the first collection interval, which is 60 seconds by default, and the **Metrics store not configured** banner disappears.
+
+The store keeps metrics for 30 days and logs for 14 days. For all of the metrics store parameters, see [Configuration parameters](../reference#metrics-store).
+
+## Next steps
+
+Your installation is complete. See [Getting started with CHEM](../get-started), or [Viewing host metrics](../cluster-health#viewing-host-metrics) to review the CPU and memory charts.
