@@ -42,21 +42,29 @@ pg_ctl restart -D "$PGDATA"
 
 If `server.key` is encrypted, Connection Manager supports `ssl_passphrase_command` to decrypt it. The key must be in PKCS#8 format with AES encryption.
 
+!!! Note
+Connection Manager doesn't support direct SSL negotiation or ALPN, so clients can't use `sslnegotiation=direct`, and TLS passthrough routes and SNI-based routers can't reach it. Expose its ports through a layer 4 load balancer or Service that passes TLS traffic through unchanged. For details, see [Using direct TLS negotiation](/edb-postgres-ai/databases/connecting/securing-connections-client-side/#using-direct-tls-negotiation).
+!!!
+
 #### Meeting SSL certificate requirements
 
-Connection Manager uses rustls for TLS, which enforces stricter certificate requirements than OpenSSL. At startup, Connection Manager loads the certificate and key named by `ssl_cert_file` and `ssl_key_file`. It doesn't start if the certificate isn't X.509 v3 or the key doesn't match the certificate. Some EDB packages are built with FIPS support enabled, in which case Connection Manager also applies [FIPS 140-3](https://csrc.nist.gov/pubs/fips/140-3/final) cryptographic requirements.
+Connection Manager uses rustls for TLS, which enforces stricter certificate requirements than OpenSSL. At startup, Connection Manager loads the certificate and key named by `ssl_cert_file` and `ssl_key_file`. It doesn't start if the certificate isn't X.509 v3 or the key doesn't match the certificate. EDB packages, except on s390x, are built with FIPS support, so Connection Manager uses only [FIPS 140-3](https://csrc.nist.gov/pubs/fips/140-3/final) approved TLS algorithms.
 
 Stricter rules apply when Connection Manager connects to a node whose connection string sets `sslmode=verify-ca` or `verify-full`. Connection Manager uses the node's `route_dsn` option if set, otherwise the node's `interface_connstr`. It uses only the first host and port in that connection string. The node's certificate:
 
 - Must not be a CA certificate. Set `basicConstraints: CA:FALSE`, or omit `basicConstraints`.
 - Must include `serverAuth` in `extKeyUsage`, if the certificate has `extKeyUsage`.
-- Must include the host from the connection string in `subjectAltName` when you use `verify-full`. Connection Manager never reads the common name (CN).
+- Must include the host from the connection string in `subjectAltName` when you use `verify-full`. Connection Manager matches a host name only against DNS entries and an IP address only against IP address entries. If the connection string uses an IP address and the certificate lists it as a DNS entry, the check fails. Connection Manager never reads the common name (CN).
+
+With `verify-ca`, Connection Manager runs every check except the name match.
 
 Include in `subjectAltName` every hostname that applications, Connection Manager, and PGD nodes use to reach the node, including the hostnames of load balancers, layer 4 proxies, and virtual IPs. Also copy the common name into `subjectAltName`.
 
-Certificates must use RSA or ECDSA keys with SHA-256 or stronger. DSA keys and MD5 or SHA-1 signatures are not supported.
+Certificates that Connection Manager verifies must use RSA keys of at least 2048 bits, ECDSA or Ed25519 keys, and SHA-256 or stronger signatures. SHA-1, MD5, and DSA aren't supported. Connection Manager verifies node certificates when you use `verify-ca` or `verify-full` and, from 6.5.1, client certificates.
 
 PGD replication connects through libpq, which is more lenient. A certificate that works for replication can still fail the Connection Manager checks. In that case, Connection Manager starts but fails to connect to the backend nodes.
+
+With `verify-ca` or `verify-full`, set `sslrootcert` in the node's connection string. Up to 6.5.1, Connection Manager fails and keeps restarting without a usable root certificate, which affects every client.
 
 ### Configuring authentication
 
