@@ -442,9 +442,22 @@ Values for `aidb.otel_client`:
 
 A change to `aidb.otel_client` takes effect for new backends; a backend that already made its first instrumented call keeps using whichever client it started with.
 
+#### Collector background worker
+
+With `aidb.otel_client = 'database'`, each backend stores its own telemetry inside the transaction of the call, so a rollback removes it. The internal collector is a background worker, one for each database, that stores the telemetry in a transaction of its own instead. The backend hands its telemetry to the collector through shared memory. Spans of rolled-back, failed, and read-only transactions are stored. See [Storing telemetry through the collector](../reference/observability#storing-telemetry-through-the-collector).
+
+| Parameter                       | Type    | Default | Range        | Description                                                                                                                                                                                                                                                                             |
+|---------------------------------|---------|---------|--------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `aidb.otel_collector_enabled`   | boolean | `false` | —            | Starts a collector for the database, and makes backends with `aidb.otel_client = 'database'` hand their telemetry to it. Set it for one database with `ALTER DATABASE <db> SET`, or for the instance in `postgresql.conf` or with `ALTER SYSTEM`. `SUSET`.                              |
+| `aidb.otel_collector_slots`     | integer | `0`     | 0–64         | The number of databases that can use the collector at once. Each database takes one slot. `0` reserves no shared memory and turns the collector off. Postmaster setting: needs `aidb` in `shared_preload_libraries` and a restart.                                                       |
+| `aidb.otel_collector_slot_size` | integer | `8MB`   | 64kB–1GB     | The shared memory that each slot reserves, and the largest batch a backend can hand over at once. The server reserves `aidb.otel_collector_slots` times this size at startup. Postmaster setting: needs `aidb` in `shared_preload_libraries` and a restart.                                |
+| `aidb.otel_collector_mode`      | enum    | `sync`  | `sync`, `async` | How long a backend waits after it hands over telemetry. `sync` waits until the collector stores it, so the rows are in `aidb_otel` when the call returns. `async` waits only for space in the queue, which is faster. `SUSET`.                                                       |
+
+AIDB reads `aidb.otel_client`, `aidb.otel_collector_enabled`, and `aidb.otel_collector_mode` once for each backend, when the backend first records telemetry. A change reaches new sessions only. A role-level or session-level setting of `aidb.otel_collector_enabled` doesn't start a collector, so set it for the database or the instance. A database with the setting turned on starts its collector within about 10 seconds.
+
 ## Read-only transactions
 
-The `database` client stores telemetry with an `INSERT`, which a read-only transaction rejects. In a read-only transaction, including one on a hot standby or under `default_transaction_read_only`, AIDB doesn't store the span and doesn't fail your call. Instead it writes one `LOG` line to the server log that names the signal, the number of records, the span names, and the trace and span IDs. The payloads are never logged. A session that is read-only for its whole life therefore has no rows in `aidb_otel`.
+The `database` client stores telemetry with an `INSERT`, which a read-only transaction rejects. In a read-only transaction, including one on a hot standby or under `default_transaction_read_only`, AIDB doesn't store the span and doesn't fail your call. Instead it writes one `LOG` line to the server log that names the signal, the number of records, the span names, and the trace and span IDs. The payloads are never logged. A session that is read-only for its whole life therefore has no rows in `aidb_otel`. With the [internal collector](#collector-background-worker) on, AIDB stores the spans of a read-only transaction through the collector instead.
 
 #### SQL query tracing
 

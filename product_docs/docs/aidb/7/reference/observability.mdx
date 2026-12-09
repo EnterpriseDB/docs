@@ -34,7 +34,7 @@ Every row in all three tables carries these columns:
 |--------------------------|-------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `id`                     | bigint      | Row identity.                                                                                                                                                                                                                                                                                    |
 | `recorded_at`            | timestamptz | When the row was written.                                                                                                                                                                                                                                                                        |
-| `payload_json`           | jsonb       | The item as an OTLP protojson `Export{Metrics,Logs,Trace}ServiceRequest`. Populated when `aidb.otel_client_storage_format` is `json` or `both`. Rows from [external senders](#receiving-telemetry-from-external-agents) keep the format they were sent in.                                       |
+| `payload_json`           | jsonb       | The item as an OTLP protojson `Export{Metrics,Logs,Trace}ServiceRequest`. Populated when `aidb.otel_client_storage_format` is `json` or `both`. Rows from [external senders](#receiving-telemetry-from-external-agents) keep the format they were sent in. A NUL character in a string or key becomes U+FFFD, because `jsonb` can't store it. `payload_binary` keeps the exact bytes. Starting in AIDB 7.11.0.                                       |
 | `payload_binary`         | bytea       | The same item as raw OTLP protobuf wire bytes. Populated when `aidb.otel_client_storage_format` is `binary` or `both`.                                                                                                                                                                           |
 | `export_status`          | text        | `pending`, `exported`, or `failed`. Only meaningful when the [exporter worker](#exporting-traces-logs-and-metrics) is enabled — stays `pending` forever otherwise.                                                                                                                               |
 | `export_attempts`        | integer     | Number of export attempts made so far.                                                                                                                                                                                                                                                           |
@@ -115,6 +115,139 @@ The `aidb.otel_client_storage_format` GUC controls which payload column the `dat
 When exporting a row that has both payloads populated (`storage_format = both`), the [exporter worker](#exporting-traces-logs-and-metrics) sends only `payload_binary`, since it's cheaper to have produced.
 
 Starting in 7.9.0, telemetry ingested from external senders retains the format received: JSON or protobuf. `aidb.otel_client_storage_format` controls AIDB's own telemetry, not these incoming records.
+
+## Storing telemetry through the collector
+
+By default, the `database` client stores each backend's telemetry in the transaction of the call that produced it. If that transaction rolls back, the spans roll back with it. A read-only transaction can't store them at all. The spans of a failed or denied call are often the ones you most want to keep.
+
+The internal collector avoids this. It's a background worker, one for each database, that stores telemetry in a transaction of its own. A backend hands its buffered telemetry to the collector through a ring in shared memory, and the collector inserts the rows into `aidb_otel`. With the collector on, AIDB stores the spans of rolled-back, rolled-back-to-savepoint, failing, and read-only transactions. The collector is off by default. It isn't available on WarehousePG.
+
+### Enabling the collector
+
+1. In `postgresql.conf`, make sure `aidb` is in `shared_preload_libraries`, and set the number of slots. Each database with the collector on uses one slot, and each slot reserves `aidb.otel_collector_slot_size` of shared memory:
+
+   ```ini
+   shared_preload_libraries = 'aidb'
+   aidb.otel_collector_slots = 4
+   ```
+
+2. Restart Postgres. The server reserves the memory at startup.
+
+3. For each database, set `aidb.otel_client` to `database` and turn the collector on:
+
+   ```sql
+   ALTER DATABASE mydb SET aidb.otel_client = 'database';
+   ALTER DATABASE mydb SET aidb.otel_collector_enabled = on;
+   ```
+
+   The collector starts within about 10 seconds. New sessions use it. Sessions that already recorded telemetry keep storing directly.
+
+4. Optionally set `aidb.otel_collector_mode`. See [Choosing a mode](#choosing-a-mode).
+
+To check that a collector runs, look for its process:
+
+```sql
+SELECT pid, backend_type FROM pg_stat_activity WHERE backend_type LIKE 'aidb otel collector%';
+```
+
+For the parameters, see [Collector background worker](../install/configure#collector-background-worker).
+
+### Choosing a mode
+
+`aidb.otel_collector_mode` sets how long a backend waits after it hands telemetry to the collector:
+
+| Mode    | The call returns                                            | Use it when                                                                                          |
+|---------|-------------------------------------------------------------|------------------------------------------------------------------------------------------------------|
+| `sync`  | After the collector stores the backend's telemetry.          | You read `aidb_otel` right after a call, as tests and dashboards often do. The default.               |
+| `async` | After the queue has space for the telemetry.                 | You want the lowest cost for the call. The collector stores the rows shortly after.                   |
+
+In `sync` mode, a call waits for the collector's commit while it holds the caller's transaction open. A caller that holds a lock the collector needs, such as `LOCK TABLE aidb_otel.traces`, waits up to 2 seconds, and later calls in the session then skip the wait for 5 seconds. `statement_timeout` and a query cancel end the wait, and AIDB keeps the telemetry that it had already handed over.
+
+"Stored" in `sync` mode means that the collector finished with the entries. A record that the database rejects for a data error is dropped and counted in `records_dropped`. See [Reading the collector's counters](#reading-the-collectors-counters).
+
+### Understanding when AIDB stores telemetry directly
+
+If the collector can't take telemetry, the backend stores it directly, as with the plain `database` client, so telemetry isn't lost. The first time this happens in a session, AIDB writes a line to the server log that gives the reason. The reasons are:
+
+- `aidb` isn't in `shared_preload_libraries`.
+- No slot is free, because more databases than `aidb.otel_collector_slots` use the collector.
+- The session turned `aidb.otel_collector_enabled` on, but the database didn't.
+- The ring is full, or a single span, log record, or metric data point is larger than `aidb.otel_collector_slot_size`.
+- No collector process is running, for example while it restarts.
+
+Background workers always store directly. A backend stores directly only at the outermost AIDB call, never in the middle of one.
+
+A direct write lives in the caller's transaction, so a rollback removes it. To make the loss visible, AIDB logs a summary each time a transaction, or a savepoint, rolls back rows that it stored directly. The summary has the signal, the number of records, and the trace IDs, and one line for each lost `purpose_decision` span with its trace and span IDs, `decision_id`, status, agent, principal, and denial class. It never logs the payload. See [Reading the collector's log lines](#reading-the-collectors-log-lines).
+
+### Reading the collector's counters
+
+Members of `aidb_admins` and superusers can read the counters of the current database's collector with `aidb.otel_collector_stats()`:
+
+```sql
+SELECT jsonb_pretty(aidb.otel_collector_stats());
+```
+
+The function returns a `jsonb` object. The counters cover the time since the server started:
+
+| Key                           | Description                                                                                                       |
+|-------------------------------|-------------------------------------------------------------------------------------------------------------------|
+| `available`                   | Whether `aidb` is preloaded with slots, so the shared memory exists.                                              |
+| `slot_claimed`                | Whether a slot serves this database.                                                                              |
+| `slot_size_bytes`             | The size of the slot.                                                                                             |
+| `collector_pid`               | The process ID of the collector, or `null` when none runs.                                                        |
+| `queued_entries`, `queued_bytes` | The entries and bytes that backends handed over and the collector hasn't stored.                              |
+| `lag_seconds`                 | The age of the oldest entry that isn't stored yet, or `null` when the queue is empty.                             |
+| `entries_handed_off`, `bytes_handed_off` | The entries and bytes that backends handed over.                                                       |
+| `entries_stored`              | The entries that the collector stored.                                                                            |
+| `entries_skipped`             | The entries that a backend never completed, for example because it exited while it wrote one.                     |
+| `entries_malformed`           | The entries that the collector couldn't decode.                                                                   |
+| `entries_reset`               | The entries that the collector discarded when it reset a broken ring.                                             |
+| `entries_discarded`           | The entries that AIDB discarded because the database or the extension was dropped.                                |
+| `entries_abandoned`           | The entries that the collector gave up on after repeated failures at the same position.                           |
+| `records_dropped`             | The records that the database rejected with a data error. The collector logs their IDs.                           |
+| `offers_taken`, `offers_kept` | The times that a backend's periodic offer of buffered telemetry was taken, or left in the buffer.                  |
+| `fallbacks_ring_full`, `fallbacks_too_large`, `fallbacks_no_collector`, `fallbacks_database_disabled` | The times that a backend stored directly, by reason. |
+
+`entries_handed_off` equals `entries_stored`, `entries_skipped`, `entries_malformed`, `entries_reset`, `entries_discarded`, `entries_abandoned`, and `queued_entries` added together.
+
+To wait until the collector stores everything that backends queued so far, call `aidb.otel_collector_flush()`. It first flushes the telemetry that the current session buffered:
+
+```sql
+SELECT aidb.otel_collector_flush(timeout_ms => 5000);
+__OUTPUT__
+        otel_collector_flush
+-------------------------------------
+ {"finished": true, "waited_entries": 3}
+(1 row)
+```
+
+`finished` is `false` when the timeout passed before the collector stored the entries. `timeout_ms` defaults to `5000` and can't be negative. Both functions are granted to `aidb_admins` only, and raise an error on WarehousePG.
+
+### Reading the collector's log lines
+
+The collector and the backends log in fixed formats, so you can match them in log tools. Lines that a backend writes use the level `LOG_SERVER_ONLY`, which never reaches the client.
+
+| Message starts with                                                                    | Level             | Meaning                                                                                                        |
+|----------------------------------------------------------------------------------------|-------------------|----------------------------------------------------------------------------------------------------------------|
+| `aidb otel collector: started for database`, `stopped for database ... on shutdown`    | `LOG`             | The collector started, or finished its 5-second drain at shutdown. The second line gives the bytes still queued. |
+| `aidb bgworker: otel collector for db_name(...) stopped, N time(s) in a row`           | `WARNING`         | The collector stopped while the database still has it on. AIDB waits longer before each restart, up to 120 seconds. |
+| `aidb bgworker: otel collector for db_name(...) could not start: no free background worker slot` | `WARNING` | Raise `max_worker_processes`.                                                                                  |
+| `aidb otel collector: dropped a <signal> record of principal "..." that failed to store` | `LOG_SERVER_ONLY` | A record failed with a data error. The line names the IDs, never the payload.                                  |
+| `aidb otel collector: skipped entry`, `the ring was broken at position`, `aidb is not installed in database` | `LOG_SERVER_ONLY` | An entry that couldn't be decoded, a reset ring, or queued data discarded after `DROP EXTENSION`.        |
+| `aidb: the internal OTel collector is unavailable in this session`                     | `LOG_SERVER_ONLY` | Once for each backend: it stores directly, and the line gives the reason.                                      |
+| `aidb otel loss: signal=... writes=... count=...`, `aidb otel loss decision: ...`      | `LOG_SERVER_ONLY` | A transaction or savepoint rolled back telemetry that was stored directly. One line for each signal and savepoint, then one for each lost `purpose_decision` span, up to 100. |
+
+### Sizing and operating the collector
+
+- **Worker processes.** Each database with the collector on runs one more background worker. Make sure `max_worker_processes` covers them, together with the other AIDB workers and any parallel query workers. See [Default footprint](../install/default-footprint#background-workers).
+- **Memory.** The server reserves `aidb.otel_collector_slots` times `aidb.otel_collector_slot_size` at startup whenever `aidb` is preloaded with slots above 0. Without huge pages, an unused ring commits little memory. With `huge_pages = on`, the server commits it all at startup.
+- **Large records.** A single span, log record, or metric data point larger than the slot size is stored directly, and a rollback loses it. Raise `aidb.otel_collector_slot_size` to keep such records on the collector path.
+- **What the collector can lose.** Queued telemetry survives a backend's error, `FATAL`, normal exit, or `pg_terminate_backend()`, and a collector error followed by a restart. A server process that dies from a signal, such as a segmentation fault, `kill -9`, or the out-of-memory killer, restarts the cluster and loses what was queued. In containers with tight memory limits, the out-of-memory killer is the most common cause. A shutdown loses what the collector can't store in its 5-second drain. In `sync` mode, a call that returned has its telemetry stored.
+- **Data errors.** The collector isolates a record that the database rejects, drops only that record, and stores the rest. A failure that keeps recurring at one position, after three attempts, is retried one entry at a time, and then the collector abandons the entry.
+- **Dropped databases and extensions.** AIDB discards the queued data of a dropped database or a dropped `aidb` extension, and frees the slot, so a later `CREATE EXTENSION` never receives old entries.
+- **Rows and principals.** Each row keeps the `principal` of the login that produced it, not the collector's role.
+
+On a test server with one instrumented call in each transaction, `async` mode raised throughput from 1,035 to 1,767 transactions per second with 8 clients, and halved the latency of a single call, from 5.6 ms to 3.1 ms. `sync` mode matched the plain `database` client with one client and was 21% slower with 8. Your results depend on your hardware and workload.
 
 ## Receiving telemetry from external agents
 
