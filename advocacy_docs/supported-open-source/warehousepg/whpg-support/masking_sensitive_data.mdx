@@ -1,144 +1,122 @@
 ---
 title: Masking sensitive data
 navTitle: Masking sensitive data
-description: Learn how to mask passwords, IP addresses, and personal data in a WarehousePG Support bundle before you send it to EDB Support.
+description: Learn how to mask passwords, IP addresses, personal data, statement values, and object names in a WarehousePG Support bundle, and how to write your own masking rules.
 ---
 
-WarehousePG Support always masks passwords and other secrets in configuration files, command output, the `pg_settings` output, and the logs of the cluster management utilities. By default, server logs are collected unchanged. Mask IP addresses with `-mask ip`, personal data with `-mask pii`, or both with `-mask ip,pii`. Use `-mask all` to mask IP addresses, personal data, the string values in logged SQL statements, and the names of your databases, tables, columns, roles, and hosts. Masking applies to every collected file.
+WarehousePG Support can replace sensitive values in a bundle before you send it to EDB Support. Masking can't recognize every sensitive value, so review a masked bundle before you send it.
 
 !!! Note
 Compressed logs, such as `.gz`, `.bz2`, `.xz`, and `.zst` files, aren't masked, and the utility warns you when it adds one to the bundle. Unpack them before the run so the utility can mask them.
 !!!
 
-## Masking IP addresses
+## Choosing what to mask
 
-Use `-mask ip` to replace each IP address with a masked name such as `msk-3fa91c20`. The same address always gets the same name, so the relationships between hosts stay visible in the logs. The option also masks a port in the places where a log names one, such as the value after `port=` or a port joined to an address, as in `10.1.2.3:5432`.
+- **No `-mask` option.** WarehousePG Support always masks passwords and other secrets that follow a known key, such as `password=`, in configuration files, command output, the `pg_settings` output, and the logs of the cluster management utilities. [Server logs are collected unchanged](#collecting-without-masking).
+- **`-mask ip`.** Masks [IP addresses and ports](#masking-ip-addresses), in every file.
+- **`-mask pii`.** Masks [personal data](#masking-personal-data) with a recognizable format, such as email addresses, card numbers, identity numbers, phone numbers, and AWS access key IDs, in every file.
+- **`-mask all`.** Masks everything `ip` and `pii` mask, [the string values in logged SQL statements, and the names you gave to databases, tables, columns, roles, hosts, and other objects](#masking-everything).
+- **`-mask all,./rules`.** Masks the same data, and the values that your own [rules file](#writing-masking-rules) names.
+
+You can combine options, as in [`-mask ip,pii`](#masking-ip-addresses-and-personal-data). For the `-mask` syntax, see the [`whpg-support` reference](reference/whpg-support#options).
+
+A masked value becomes a masked name such as `msk-3fa91c20`. The same value always gets the same masked name, in every file, so you can still follow one host or one table through the logs. The utility writes what the masked names stand for to a [map file](#inspecting-the-masked-output), `<bundle name>.mask-map.txt`, next to the bundle and never inside it. Two different values can share a masked name, which becomes likely above about 80,000 different values. The [map file](#inspecting-the-masked-output) lists two names or addresses that share a masked name together.
+
+## Masking server logs
+
+Mask the logs you collect to replace sensitive values before you share the bundle. For example, a server log on the host holds the following statement, which contains a table name, a number, a person's name, an email address, a phone number, and an IP address:
+
+```text
+statement: insert into hr.staff values (1042, 'Alice Chen', 'alice@example.com', '415-555-1234', '10.9.8.7')
+```
+
+### Collecting without masking
+
+Collect without `-mask` to keep server logs unchanged, so the line in the bundle matches the line on the host.
+
+```bash
+whpg-support log_collector
+```
+
+The line in the bundle reads as follows:
+
+```text
+insert into hr.staff values (1042, 'Alice Chen', 'alice@example.com', '415-555-1234', '10.9.8.7')
+```
+
+WarehousePG Support still masks passwords in other files. For example, a cluster management utility logs the line `plugin config: password=Sup3rS3cret`. Without any `-mask` option, the line in the bundle reads as follows:
+
+```text
+plugin config: password=********
+```
+
+### Masking IP addresses
+
+Use `-mask ip` to mask the IP address, `10.9.8.7`.
 
 ```bash
 whpg-support log_collector -mask ip
 ```
 
-The utility writes a map file, `<bundle name>.mask-map.txt`, next to the bundle, not inside it. The file pairs each masked name with the real address or port it replaces. Keep that file, and send it to EDB Support only if the real addresses are needed.
+The line in the bundle reads as follows:
 
-`-mask ip` masks IP addresses and ports only. Host names and other text stay unmasked, including a host name in a log line. Loopback addresses, `0.0.0.0`, and netmasks aren't masked. A number that looks like an address, such as version `1.2.3.4`, is masked.
+```text
+insert into hr.staff values (1042, 'Alice Chen', 'alice@example.com', '415-555-1234', 'msk-2b5b985c')
+```
 
-## Masking personal data
+### Masking personal data
 
-Use `-mask pii` to replace personal data with a masked name such as `msk-3fa91c20`. The name doesn't show what kind of data it replaces, but [`mask_hits` in the manifest](#manifest) counts each kind. The option recognizes the following data by its format:
-
-- Email addresses
-- Card numbers
-- China resident identity numbers
-- International Bank Account Numbers (IBANs)
-- US Social Security numbers
-- Phone numbers
-- AWS access key IDs, bearer tokens, and passwords in URLs, which `mask_hits` counts as `secret`
+Use `-mask pii` to mask the email address and the phone number, because each has a recognizable format. The person's name has no format, so it stays, and so does the IP address.
 
 ```bash
 whpg-support log_collector -mask pii
 ```
 
-WarehousePG Support recognizes values by format only, so a masked bundle can still contain personal data. It misses names, postal addresses, and table and column names. Some kinds of data are masked only under specific conditions:
+The line in the bundle reads as follows:
 
-- Card numbers are masked only when they have 13 to 19 digits, start with 3, 4, 5, 6, or 22 to 27, and have valid check digits. A made-up test number often has invalid check digits, so it stays unmasked.
-- IBANs are masked only when they have valid check digits and come from one of 17 countries (AT, BE, CH, DE, DK, ES, FI, FR, GB, IE, IT, LU, NL, NO, PL, PT, and SE).
-- China resident identity numbers are masked when they hold a region, a date of birth, and a serial in 18 characters. The check character isn't tested, so a mistyped one is masked too.
-- Any number written `ddd-dd-dddd` is masked as a US Social Security number, including a taxpayer identification number, which starts with 9.
-- Phone numbers are masked only when they start with a country code, such as `+1 (415) 555-1234`, or use punctuation, such as `415-555-1234`. A phone number written as plain digits isn't masked.
+```text
+insert into hr.staff values (1042, 'Alice Chen', 'msk-de9a664d', 'msk-197003f6', '10.9.8.7')
+```
 
-Server logs often hold the statements your applications run, along with the values in them. To keep those statements out of the bundle, [leave out the server logs](collecting_diagnostics#leaving-items-out) with `-exclude server_logs`.
+### Masking IP addresses and personal data
 
-## Masking everything
+Use `-mask ip,pii` to mask the IP address, the email address, and the phone number.
 
-Use `-mask all` to mask the IP addresses and personal data that `-mask ip,pii` masks, and to mask the following additional data:
+```bash
+whpg-support log_collector -mask ip,pii
+```
 
-- The string values in the SQL statements that the server logs, such as `'Alice Chen'`, including bind parameters, the rows in error details, and the plans that `auto_explain` logs. Numbers stay unmasked.
-- The names of the databases, schemas, tables, views, columns, indexes, sequences, functions, types, constraints, triggers, and roles that you created, in every database.
-- The names of the cluster's hosts.
+The line in the bundle reads as follows:
+
+```text
+insert into hr.staff values (1042, 'Alice Chen', 'msk-de9a664d', 'msk-197003f6', 'msk-2b5b985c')
+```
+
+### Masking everything
+
+Use `-mask all` to mask the table name, because it's a name in the catalog, and the person's name, because it's a string in a statement. It masks the email address, the phone number, and the IP address too. The number stays, because numbers stay unmasked. The schema `hr` stays too, because the server uses `hr` as a word of its own.
 
 ```bash
 whpg-support log_collector -mask all
 ```
 
-The same name always gets the same masked name, in every file. With `-mask all`, host names are masked outside the collected files too. The bundle's name, each host's folder, `manifest.json`, and the run log show the host's masked name.
-
-`-mask all` can't recognize every sensitive value. Review the bundle before you send it. See [Unmasked data](#unmasked-data).
-
-When the [coordinator is stopped](advanced_scenarios#collecting-when-the-coordinator-is-stopped), the utility can't read names from the catalog. In this scenario, `-mask all` masks the strings in statements and the names of hosts, and no other name. The utility prints a warning, and `masked` in `manifest.json` lists `host_names` where it otherwise lists `names`. To mask the other names, collect again when the coordinator is running, or name them in a [rules file](#writing-masking-rules).
-
-## Inspecting the masked output
-
-Verify the masking before you attach the bundle to your support case. A run with `-mask` produces the following files:
-
-- The bundle, `whpg-support_<coordinator>_<date>_<time>.tar.gz`, which holds the masked copy of every collected file.
-- The manifest, `manifest.json`, inside the bundle. It counts the values masked by kind and identifies the salt that the masked names come from.
-- The map file, `<bundle name>.mask-map.txt`, which pairs each masked name with the real address, port, name, host, or rule match it replaces. It doesn't list personal data or the values in statements. The utility writes it next to the bundle only when masking replaced something it lists, such as an IP address.
-- The salt file, `~/.whpg-support/salt`, a private file the utility computes every masked name from. The utility creates it the first time you use `-mask`.
-
-### Logs
-
-Open a log from the bundle and look for masked names where the original values were. For example, if the coordinator log contains the statement `select 'alice@example.com' as a, '203.0.113.77' as b`, the bundle's copy shows it with both values masked:
+The line in the bundle reads as follows:
 
 ```text
-2026-12-05 06:32:05.800442 UTC,"gpadmin","postgres",p9515,th-1371181024,"[local]",,2026-12-05 06:32:05 UTC,0,con35,cmd1,seg-1,,,,sx1,"LOG","00000","statement: select 'msk-d50c5d51' as a, 'msk-63c46a35' as b",,,,,,,0,,"postgres.c",1732,
+insert into hr.msk-003d0a83 values (1042, 'msk-87e33c64', 'msk-8bdd2034', 'msk-f0bf9031', 'msk-56507bab')
 ```
 
-### Manifest
-
-For any `-mask` option, `manifest.json` records what masking replaced. To print it without unpacking the bundle, run the following command:
-
-```bash
-tar xzOf whpg-support_cdw_20261205_063207.tar.gz --wildcards "*/manifest.json"
-__OUTPUT__
-...
-  "mask_salt_id": "b02abb46",
-  "mask_hits": {
-    "email": 1,
-    "ip": 49,
-    "port": 79
-  },
-...
-```
-
-The `mask_hits` field counts the values masked for each kind, repeats included. In the example, masking replaced one email address, 49 IP addresses, and 79 ports. The `mask_salt_id` field identifies the salt that the masked names come from. Two bundles with the same ID give the same masked name to the same value.
-
-With `-mask all`, `mask_hits` also counts the strings in statements and each kind of name, such as databases and tables. The `mask_check` field then reports the result of a second look at the masked files. Its `leftover` count is how many names that should be masked still stand as whole words. The count should be 0, and the utility prints a warning if it isn't. The check doesn't read files stored as they were, such as compressed logs. For all the fields, see [Bundle contents](reference/bundle#manifest-file).
-
-### Salt file
-
-The utility computes every masked name from a salt file, `~/.whpg-support/salt`. Keep the file so a value gets the same masked name in every bundle, and EDB Support can follow one value across several bundles from your cluster. The utility creates the file the first time you use `-mask` and prints a message only that once.
-
-The salt belongs to one user on one host. Another host, another user, or a removed salt file gives different masked names. To share masked names between hosts or users, copy `~/.whpg-support/salt` by hand. Keep the file private, because it's what links a masked name to the original value.
-
-### Unmasked data
-
-`-mask all` can't recognize every sensitive value, so some data stays unmasked in the bundle. To mask it, create a [rule](#writing-masking-rules) and add it to a rules file. Review the bundle before you send it.
-
-| What stays | Rule or action |
-|---|---|
-| A name that isn't in the catalog, such as a dropped table. | `mask: stg_20261130` |
-| A name that's also a word the server uses, such as the column names `id`, `name`, and `status`, a schema called `hr`, or a host called `master`. | `mask: hr` |
-| A name that's also a plain word, outside a statement, such as the table `users` in `permission denied for table users`. The utility masks it inside statements. | `mask: users`, or avoid plain words as names. |
-| A name inside a longer word, such as `staff` in `old_staff_copy`. | `mask: /\w*staff\w*/` |
-| A number. | `mask: /\b[0-9]{10}\b/` |
-| A value the server quotes in an error message. | Search the server logs in the bundle for such errors, or use `-exclude server_logs`. |
-| A value outside a statement, such as a person's name in a utility's log. | `mask: /Alice Chen/` |
-| A host that isn't in the cluster, and the domain of a host. | `mask: /[a-z0-9.-]+\.corp\.example\.com/` |
-| A compressed log. | Unpack it before the run. |
-| A secret that follows a key the utility doesn't know, such as `token=` or `api_key=`, with any `-mask` option or without. | `mask: /(?i)(?:token\|api_key)=(?<mask>\S+)/` |
-| Two values that share a masked name, which becomes likely above about 80,000 different values. | Check the [map file](#inspecting-the-masked-output), which lists two names or addresses that share a masked name together. |
-
-Masking never stops a collection, except when the rules file or the salt file can't be used. For anything else that masking couldn't do, the utility prints a warning and records it in `manifest.json`, and the exit code doesn't change.
+With `-mask all`, host names are masked outside the collected files too. The [bundle's name and each host's folder](reference/bundle), [`manifest.json`](reference/bundle#manifest-file), and the run log show the host's masked name.
 
 ## Writing masking rules
 
-Use a rules file to mask [data the utility doesn't recognize](#unmasked-data) or to exclude specific values from masking. Give the path of the file to `-mask`, alone or with other masks. Write the path with a slash, such as `./rules`, so the utility doesn't read it as a mask name. For example, run the following command:
+Use a rules file to mask [data the utility doesn't recognize](#data-that-stays-unmasked) or to exclude specific values from masking. Give the path of the file to `-mask`, alone or with other masks. Write the path with a slash, such as `./rules`, so the utility doesn't read it as a mask name. For example, run the following command:
 
 ```bash
 whpg-support log_collector -mask all,./rules
 ```
 
-For example, the file `./rules` can hold the following rules:
+The file `./rules` can hold the following rules:
 
 ```text
 # never mask this
@@ -148,21 +126,122 @@ mask: acme
 mask: /CUST-[0-9]{6}/
 ```
 
-The `unmask: etl_batch` rule keeps the word `etl_batch` readable. The `mask: acme` rule replaces the word `acme`, in upper or lower case. The `mask: /CUST-[0-9]{6}/` rule replaces `CUST-` followed by six digits, such as `CUST-104233`.
+The `unmask: etl_batch` rule keeps the word `etl_batch` readable. The `mask: acme` rule masks the word `acme`, in upper or lower case. The `mask: /CUST-[0-9]{6}/` rule masks `CUST-` followed by six digits, such as `CUST-104233`.
 
 A rules file works as follows:
 
 - A rules file holds one rule on each line. The utility reads the file only when you give its path to `-mask`.
-- A rule is a word or a regular expression between two slashes. A word matches as a whole word in any case. An expression matches as written.
-- `mask:` replaces each match with a masked name, in every collected text. The map file lists what each name replaces.
-- `unmask:` keeps a match as it is when a mask is about to replace it and the whole match is the word or matches the expression. When a `mask:` rule and an `unmask:` rule apply to the same text, the utility doesn't mask it.
-- The utility applies the rules before the masks. A rule doesn't apply to the server's own columns of a log record, such as the time, process, and session, or to file names.
-- A `mask:` expression can name the part of its match to replace with a group called `mask`. For example, `mask: /(?i)(?:token|api_key)=(?<mask>\S+)/` leaves the key and replaces only what follows it. Without such a group, the utility replaces the whole match.
+- A rule is a word or a regular expression between two slashes. A word matches as a whole word in any case. An expression matches as written, in the [syntax of the Rust `regex` crate](https://docs.rs/regex/latest/regex/#syntax).
+- `mask:` replaces every match with a masked name, in every collected text.
+- `unmask:` keeps a value that a mask is about to replace. When a `mask:` rule and an `unmask:` rule apply to the same text, the utility doesn't mask it.
+- To replace only part of a match, name that part with a group called `mask`. For example, `mask: /token=(?<mask>\S+)/` keeps `token=` and replaces what follows.
+- Look-around and back-references aren't supported. To ignore case, start the expression with `(?i)`.
 
-Write expressions in the [syntax of the Rust `regex` crate](https://docs.rs/regex/latest/regex/#syntax), with the following differences from other tools:
+If the utility can't read the file, or a line isn't a rule, the run stops with exit code 2 before it collects anything. To check your rules first, add [`-dryrun`](collecting_diagnostics#previewing-a-collection), which prints the rules as the utility read them.
 
-- To ignore case, write `(?i)` at the start of the expression. Nothing may follow the closing slash except a comment.
-- Look-around and back-references aren't supported. Use the `mask` group to name the part to replace.
-- Don't rely on `^` and `$` in a `mask:` rule. Use `\b` instead.
+### Rule examples
 
-If the utility can't read the file, or a line isn't a rule, it stops the run with exit code 2 before it collects anything, and names the line. To check the rules, add [`-dryrun`](collecting_diagnostics#previewing-a-collection), which prints the rules as the utility read them.
+**Mask a word.** With `-mask all`, the schema `hr` and the column `status` stay, because the server uses both words itself. Two word rules mask them:
+
+```text
+mask: hr
+mask: status
+```
+
+```text
+-mask all:           select id, name, status, msk-6b97e407 from hr.msk-83dbdc88
+-mask all,./rules:   select id, name, msk-e68b0c73, msk-6b97e407 from msk-cf843688.msk-83dbdc88
+```
+
+**Mask a format of your own.** `-mask pii` doesn't know a Korean resident registration number or a Korean mobile number. Two expressions describe them:
+
+```text
+mask: /\b[0-9]{6}-[1-4][0-9]{6}\b/
+mask: /\b01[016789]-[0-9]{3,4}-[0-9]{4}\b/
+```
+
+```text
+-mask ip,pii:           Report sent to msk-a54bbe0c, id 900101-1234567, tel 010-1234-5678
+-mask ip,pii,./rules:   Report sent to msk-a54bbe0c, id msk-880d792a, tel msk-4ee3fac3
+```
+
+**Mask only part of a match.** The group called `mask` is the part that is replaced, so the key stays readable:
+
+```text
+mask: /(?i)(?:token|api_key|pwd)=(?<mask>\S+)/
+```
+
+```text
+no -mask:        plugin config: token=Sup3rS3cret api_key=Sup3rS3cret pwd=Sup3rS3cret
+-mask ./rules:   plugin config: token=msk-a6cefa0f api_key=msk-a6cefa0f pwd=msk-a6cefa0f
+```
+
+**Keep a value readable.** With `-mask all`, a date in a string is a value and gets a masked name. An `unmask:` rule keeps such dates:
+
+```text
+unmask: /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/
+```
+
+```text
+-mask all:           select 'msk-d277ac3b'::date, 'msk-7938dbb1'
+-mask all,./rules:   select '2026-12-05'::date, 'msk-7938dbb1'
+```
+
+### Data that stays unmasked
+
+`-mask all` can't recognize every sensitive value, so some data stays unmasked in the bundle. To mask it, add a rule to your rules file.
+
+| What stays | With `-mask all` | Rule to add to the rules file | With `-mask all,./rules` |
+|---|---|---|---|
+| A name that isn't in the catalog, such as a dropped table. | `select * from hr.stg_20261130` | `mask: stg_20261130` | `select * from hr.msk-f2941023` |
+| A name that's also a word the server uses, such as `id`, `name`, `status`, or a schema called `hr`. | `select name from hr.msk-003d0a83` | `mask: hr` | `select name from msk-85a09959.msk-003d0a83` |
+| A name that's also a plain word, outside a statement. | `permission denied for table users` | `mask: users` | `permission denied for table msk-f0bc67d4` |
+| A number. | `where msk-124478cb = 4155551234` | `mask: /\b[0-9]{10}\b/` | `where msk-124478cb = msk-b1bef23b` |
+| A value outside a statement, such as a person's name in a utility's log. | `Backing up table hr.msk-003d0a83 for Alice Chen` | `mask: /Alice Chen/` | `Backing up table hr.msk-003d0a83 for msk-38a0cdd0` |
+| A host that isn't in the cluster. | `host dev etl ldap.corp.example.com md5` | `mask: /[a-z0-9.-]+\.corp\.example\.com/` | `host dev etl msk-20a55a6e md5` |
+| A secret after a key the utility doesn't know, with any `-mask` option or without. | `plugin config: token=Sup3rS3cret` | `mask: /(?i)(?:token\|api_key)=(?<mask>\S+)/` | `plugin config: token=msk-fcd2c414` |
+
+Loopback addresses, `0.0.0.0`, and netmasks, such as `127.0.0.1` and `255.255.255.0`, stay unmasked, because they name no host. They need no rule.
+
+A word rule masks the word wherever it stands, not only where it's a name. For example, `mask: hr` masks `hr` in messages and in other files too.
+
+To keep statements out of the bundle entirely, [leave out the server logs](collecting_diagnostics#leaving-items-out) with `-exclude server_logs`.
+
+When the [coordinator is stopped](advanced_scenarios#collecting-when-the-coordinator-is-stopped), the utility can't read names from the catalog. In this scenario, `-mask all` masks the strings in statements and the names of hosts, and no other name. The utility prints a warning, and `masked` in `manifest.json` lists `host_names` where it otherwise lists `names`. To mask the other names, collect again when the coordinator is running, or name them in a [rules file](#writing-masking-rules).
+
+## Inspecting the masked output
+
+Review the bundle before you attach it to your support case.
+
+- **Logs.** Open a log from the bundle and look for masked names where the original values were.
+- **Manifest.** `manifest.json` counts what masking replaced in `mask_hits`. With `-mask all`, `mask_check` reports how many names that should be masked are still readable, and its `leftover` count should be 0. See [Bundle contents](reference/bundle#manifest-file).
+
+    To print the fields without unpacking the bundle, run the following command:
+
+    ```bash
+    tar xzOf whpg-support_msk-1f7318db_20261205_063216.tar.gz --wildcards "*/manifest.json"
+    __OUTPUT__
+    ...
+      "mask_check": {
+        "leftover": 0
+      },
+      "mask_hits": {
+        "col": 5,
+        "db": 13,
+        "host": 2333,
+        "idx": 1,
+        "ip": 49,
+        "port": 79,
+        "role": 1,
+        "str": 1135,
+        "tbl": 6
+      },
+    ...
+    ```
+
+    A `leftover` of 0 means the utility found no name that should be masked still readable. The `mask_hits` field counts the replacements for each kind of value, repeats included. In the example, `str` counts masked strings in statements, and `db`, `tbl`, and `col` count masked database, table, and column names.
+
+- **Map file.** `<bundle name>.mask-map.txt` lists the addresses, ports, names, hosts, and rule matches that the masked names stand for. It never lists personal data or statement values. When two names or addresses share a masked name, the file lists them together. Send it only if EDB Support needs the real values. If your rules mask secrets, the file holds those secrets, so never send it.
+- **Salt file.** The utility computes every masked name from `~/.whpg-support/salt`, which it creates the first time you use `-mask`. Keep the file, and keep it private. With the same salt, a value gets the same masked name in every bundle. To share masked names between hosts or users, copy the file by hand.
+
+Masking never stops a collection, except when the rules file or the salt file can't be used. For anything else that masking couldn't do, the utility prints a warning and records it in `manifest.json`.
