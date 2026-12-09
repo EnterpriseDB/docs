@@ -17,6 +17,7 @@ import remarkMdxEmbeddedHast from "./lib/mdast-embedded-hast.mjs";
 import rehypeParse from "rehype-parse";
 import fs from 'node:fs/promises';
 import { optimize } from 'svgo';
+import { svgSizing } from './lib/svg-size.mjs';
 import toVfile from "to-vfile";
 const { read, write } = toVfile;
 import replacer, { expressionRE } from "../../src/constants/expression-replacement.js";
@@ -417,60 +418,72 @@ const svgoPlugins = [
   'removeXMLNS',
 ];
 
+// The largest an inlined SVG is drawn, in CSS px: about the text column, and
+// a page's height less room for a caption. wkhtmltopdf's WebKit can't size an
+// inline <svg> from its viewBox ratio alone (one without a width and height
+// drew nothing), so every SVG gets both, in px.
+const MAX_SVG_WIDTH = 800;
+const MAX_SVG_HEIGHT = 800;
+
+// The size an SVG is drawn at (lib/svg-size.mjs has the rule, shared with the
+// site): an intrinsic one at its own size, a dimensionless one at the full
+// width, either scaled down to fit. `override` is a raw <img>'s own width and
+// height, which win over the file's. Null for one there's nothing to go on.
+export function svgDrawSize(sizing, override = {}) {
+  const ratio = sizing.viewBox ? sizing.viewBox.height / sizing.viewBox.width : sizing.height / sizing.width;
+  let width = parseFloat(override.width) || null;
+  let height = parseFloat(override.height) || null;
+  if (width && !height && ratio) height = width * ratio;
+  if (height && !width && ratio) width = height / ratio;
+  if (!width || !height) {
+    if (sizing.kind === 'intrinsic') ({width, height} = sizing);
+    else if (sizing.kind === 'dimensionless') [width, height] = [MAX_SVG_WIDTH, MAX_SVG_WIDTH * ratio];
+    else return null;
+  }
+  const scale = Math.min(1, MAX_SVG_WIDTH / width, MAX_SVG_HEIGHT / height);
+  return {width: Math.round(width * scale), height: Math.round(height * scale)};
+}
+
 // adapted from https://github.com/alvinometric/remark-inline-svg to suit the specific needs of this pipeline
 async function convertSvgNode(node) {
   const url = new URL(node.url || node.properties.src);
   const image = await fs.readFile(url.pathname, 'utf-8');
+  // From the file as written: svgo's preset can drop a viewBox.
+  const sizing = svgSizing(image);
   const result = optimize(image, { path: url.pathname, multipass: true, plugins: svgoPlugins });
+  const hast = unified()
+    .use(rehypeParse, {
+      emitParseErrors: true,
+      verbose: true,
+      fragment: true,
+    })
+    .parse(result.data);
+  const svg = hast.children.find((child) => child.tagName === 'svg');
+  const isHtmlImg = Boolean(node.properties?.src);
+  const size = svg && svgDrawSize(sizing, isHtmlImg ? node.properties : {});
+  if (size) {
+    if (!svg.properties.viewBox) {
+      const box = sizing.viewBox ?? {width: sizing.width, height: sizing.height};
+      svg.properties.viewBox = `0 0 ${box.width} ${box.height}`;
+    }
+    svg.properties.width = String(size.width);
+    svg.properties.height = String(size.height);
+  }
+  // An SVG with neither a size nor a viewBox is left as it is. Lint reports
+  // it (and a viewBox-only one) on the page that shows it: docs-build-
+  // docusaurus's svg-size rule, which content PRs run.
 
-  if (node.properties?.src) {
-    let hast = unified()
-      .use(rehypeParse, {
-        emitParseErrors: true,
-        verbose: true,
-        fragment: true,
-      })
-      .parse(result.data);  
-    node.tagName = "figure";
-    let style = node.properties.style;
-    if (node.properties.width)
-      style = `${style ? style + '; ' : ''}width: ${node.properties.width}`;
-    delete node.properties;
-    if (style)
-      node.properties = {style};
+  if (isHtmlImg) {
+    // An inline box, as the <img> was, so images written side by side stay
+    // that way; the <img>'s own style (a max-width, say) stays with it.
+    const style = node.properties.style;
+    node.tagName = "span";
+    node.properties = {style: `display: inline-block; max-width: 100%${style ? '; ' + style : ''}`};
     node.children = hast.children;
   }
   else {
-    node.type = "jsx";
-    node.value = result.data;
-    let hast = unified()
-      .use(rehypeParse, {
-        emitParseErrors: true,
-        verbose: true,
-        fragment: true,
-      })
-      .parse(result.data);
-    // avoid images with width / height but no viewbox from breaking layout
-    if (hast.children[0]?.properties?.width) {
-      node.type = "jsx-hast";
-      node.children = hast.children;
-      const width = parseFloat(hast.children[0].properties.width);
-      const height = parseFloat(hast.children[0].properties.height);
-      if (!hast.children[0].properties.viewBox) {
-        hast.children[0].properties.viewBox = `0 0 ${width} ${height}`;
-      }
-      const ratio = height / width;
-      if ( ratio > 1 ) {
-        node.children[0].properties.width = Math.ceil(800*(1/ratio));
-        node.children[0].properties.height = '800';
-      }
-      else {
-        node.children[0].properties.width = '800';
-        node.children[0].properties.height = Math.ceil(800*ratio);
-      }
-    }
-
+    node.type = "jsx-hast";
+    node.children = hast.children;
     delete node.url;
   }
-
 }
