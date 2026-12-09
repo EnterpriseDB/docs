@@ -1,0 +1,296 @@
+---
+title: Preparing an Oracle source database
+navTitle: Oracle source
+description: Configure ARCHIVELOG mode and supplemental logging, and create the migration user the DMS agent needs to read and stream an Oracle source.
+deepToC: true
+---
+
+Prepare an Oracle source so the DMS agent can extract its schema, read a consistent snapshot of the data, and stream the changes made during the migration with LogMiner. You migrate an Oracle source to EDB Postgres Advanced Server (EPAS).
+
+What you need depends on the journey:
+
+-   **Snapshot and streaming** (the **Database migration with EDB DMS** template): complete all the preparation steps.
+-   **Snapshot only** (the **Database migration with EDB DMS, snapshot only** template): the database can stay in `NOARCHIVELOG` mode, with no supplemental logging and no LogMiner privileges. Skip the steps marked as snapshot and streaming only, and use the snapshot-only privileges in [Create the migration user](#create-the-migration-user).
+
+For the Oracle versions you can migrate from, see [Supported versions](../planning/supported-versions).
+
+## Before you start
+
+Collect:
+
+-   The host name and port of the Oracle listener.
+-   For a multitenant database, the name of the container database (CDB) and the service name of the pluggable database (PDB) that holds your data. In `migration.yaml`, the source `catalog` is `<CDB_NAME>/<PDB_SERVICE_NAME>`, for example `ORCLCDB/ORCLPDB1`. For a non-CDB database, it's the service name.
+
+<!-- TODO(eng): from the code, Debezium connects to the CDB part as a service (jdbc:oracle:thin:@host:port/<CDB>) and uses the PDB part both as a service (reader, verification, sqlplus) and as a container name (ALTER SESSION SET CONTAINER). So the PDB part must be a PDB whose default service has the PDB's name; a db_domain or a custom service would break one of the two. Not tested. Confirm, and say so here. -->
+-   The schemas and tables to migrate. In Oracle, a schema is the user that owns the objects.
+-   Access to the database as `SYSDBA`, to change the database configuration and create the migration user.
+
+The examples use SQL\*Plus.
+
+## Enable ARCHIVELOG mode
+
+!!!note Snapshot and streaming only
+A snapshot-only journey doesn't read the redo logs, so the database can stay in `NOARCHIVELOG` mode.
+!!!
+
+LogMiner reads the archived redo logs, so the database must run in `ARCHIVELOG` mode, with a local archive destination such as the fast recovery area.
+
+!!!important
+Enabling `ARCHIVELOG` mode restarts the database. Schedule it in a maintenance window, and consult your DBA about the fast recovery area settings.
+!!!
+
+1.  On the database server, as the `oracle` operating system user, connect locally as `SYSDBA`. For a multitenant database, set `ORACLE_SID` to the SID of the CDB:
+
+    ```shell
+    export ORACLE_SID=<SID>
+    sqlplus / as sysdba
+    ```
+
+    Use a local connection. A connection through the listener is closed when the database shuts down, so you can't start it again from that session.
+
+1.  Check the log mode:
+
+    ```sql
+    ARCHIVE LOG LIST;
+    ```
+
+    If it shows `Archive Mode`, skip to [Enable supplemental logging](#enable-supplemental-logging).
+
+1.  Set the size and location of the fast recovery area, where Oracle keeps the archived logs:
+
+    ```sql
+    ALTER SYSTEM SET db_recovery_file_dest_size = <RECOVERY_FILE_DEST_SIZE> SCOPE=BOTH;
+    ALTER SYSTEM SET db_recovery_file_dest = '<RECOVERY_FILE_DEST>' SCOPE=BOTH;
+    ```
+
+    Where:
+
+    -   `<RECOVERY_FILE_DEST_SIZE>` is the space for the fast recovery area, for example `100G`. Make it large enough for the archived logs of your busiest period while the migration runs.
+    -   `<RECOVERY_FILE_DEST>` is an existing directory for the fast recovery area.
+
+    If your DBA already archives to another local destination (`LOG_ARCHIVE_DEST_n`), you can keep it instead.
+
+1.  Restart the database in `ARCHIVELOG` mode. Run each statement separately and wait for it to finish:
+
+    ```sql
+    SHUTDOWN IMMEDIATE;
+    STARTUP MOUNT;
+    ALTER DATABASE ARCHIVELOG;
+    ALTER DATABASE OPEN;
+    ```
+
+1.  For a multitenant database, open the PDBs and save their state, so they open after later restarts:
+
+    ```sql
+    ALTER PLUGGABLE DATABASE ALL OPEN;
+    ALTER PLUGGABLE DATABASE ALL SAVE STATE;
+    ```
+
+1.  Confirm the change:
+
+    ```sql
+    ARCHIVE LOG LIST;
+    ```
+
+## Enable supplemental logging
+
+!!!note Snapshot and streaming only
+A snapshot-only journey doesn't need supplemental logging.
+!!!
+
+Supplemental logging adds the information LogMiner needs to identify each changed row to the redo logs. Enable it on the database and on every migrated table.
+
+1.  Connect as `SYSDBA` to the root container of a multitenant database, or to a non-CDB database, and enable minimal supplemental logging:
+
+    ```sql
+    ALTER DATABASE ADD SUPPLEMENTAL LOG DATA;
+    ```
+
+1.  For a multitenant database, switch to the PDB that holds your data:
+
+    ```sql
+    ALTER SESSION SET CONTAINER = <PDB_NAME>;
+    ```
+
+1.  Enable full-row supplemental logging on each table to migrate:
+
+    ```sql
+    ALTER TABLE <SCHEMA_NAME>.<TABLE_NAME> ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS;
+    ```
+
+!!!tip
+To generate the statements for every table in a schema, run this query and then run its output:
+
+```sql
+SELECT 'ALTER TABLE ' || owner || '.' || table_name || ' ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS;'
+FROM dba_tables
+WHERE owner = '<SCHEMA_NAME>';
+```
+!!!
+
+## Size the redo logs
+
+!!!note Snapshot and streaming only
+A snapshot-only journey doesn't read the redo logs, so their size doesn't matter for it.
+!!!
+
+LogMiner reads a change from the online redo logs or the archived logs. Small online redo logs switch often, which slows the stream. If they're too small for the change rate, LogMiner can try to read a log that was already overwritten and the stream stops with `ORA-01368`.
+
+Check the size and number of the online redo log groups:
+
+```sql
+SELECT group#, archived, bytes/1024/1024 AS mb, status FROM v$log;
+```
+
+If the groups are small for your change volume, add larger groups and drop the small ones once they're inactive and archived:
+
+```sql
+ALTER DATABASE ADD LOGFILE GROUP <N> ('<REDO_LOG_PATH>') SIZE <SIZE>;
+-- repeat for each new group, then switch logs until the old groups are INACTIVE
+ALTER SYSTEM SWITCH LOGFILE;
+ALTER SYSTEM CHECKPOINT;
+ALTER DATABASE DROP LOGFILE GROUP <OLD_N>;
+```
+
+Consult your DBA for the right size and number of groups for your production workload.
+
+## Create the migration user
+
+The DMS agent connects to the source as one user for all its work: schema extraction, snapshot, streaming, and comparison.
+
+For a multitenant database, create a common user in the root container. Its name starts with `C##`. The DMS agent connects to the root container to run LogMiner and then switches to the PDB, so a user local to the PDB can't log in for the data move. For a non-CDB database, create a regular user and leave out the `CONTAINER=ALL` clauses and the `SET CONTAINER` privilege.
+
+Connect as `SYSDBA` to the root container (or to the non-CDB database) for the following statements.
+
+### Snapshot and streaming
+
+```sql
+CREATE USER <MIGRATION_USER> IDENTIFIED BY <MIGRATION_USER_PASSWORD> DEFAULT TABLESPACE <TABLESPACE_NAME> CONTAINER=ALL;
+ALTER USER <MIGRATION_USER> QUOTA UNLIMITED ON <TABLESPACE_NAME> CONTAINER=ALL;
+GRANT CREATE SESSION, SET CONTAINER TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT SELECT ON V_$DATABASE TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT FLASHBACK ANY TABLE TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT SELECT ANY TABLE TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT SELECT_CATALOG_ROLE TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT EXECUTE_CATALOG_ROLE TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT SELECT ANY TRANSACTION TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT SELECT ANY DICTIONARY TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT LOGMINING TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT CREATE TABLE TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT LOCK ANY TABLE TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT CREATE SEQUENCE TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT EXECUTE ON DBMS_LOGMNR TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT EXECUTE ON DBMS_LOGMNR_D TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT SELECT ON V_$LOGMNR_LOGS TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT SELECT ON V_$LOGMNR_CONTENTS TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT SELECT ON V_$LOGFILE TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT SELECT ON V_$ARCHIVED_LOG TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT SELECT ON V_$ARCHIVE_DEST_STATUS TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT SELECT ON V_$TRANSACTION TO <MIGRATION_USER> CONTAINER=ALL;
+```
+
+Where:
+
+-   `<MIGRATION_USER>` is the user the DMS agent connects as, for example `C##DMS_MIGRATION`. You set it as `source.username` in `migration.yaml`.
+-   `<TABLESPACE_NAME>` is the user's default tablespace, for example `USERS`. It must exist in the root container and in the PDB. The DMS agent creates a small LogMiner flush table in the user's default tablespace in the PDB, and without a quota on it the stream fails with `ORA-01950`. If the user already exists, set its default tablespace in the PDB with `ALTER USER <MIGRATION_USER> DEFAULT TABLESPACE <TABLESPACE_NAME>;`.
+
+<!-- TODO(eng): the grant list is the one in dms-demo/hr-studio-mp/init/oracle-free/01-cdc.sh (verified end to end on Oracle Free 23ai, CDB FREE / PDB FREEPDB1), which matches Hybrid Manager's list. Confirm whether to recommend a dedicated LogMiner tablespace as Hybrid Manager's guide does, and that the list holds on Oracle 19c Enterprise Edition. -->
+
+### Snapshot only
+
+A snapshot-only migration doesn't use LogMiner. These privileges are enough:
+
+```sql
+CREATE USER <MIGRATION_USER> IDENTIFIED BY <MIGRATION_USER_PASSWORD> CONTAINER=ALL;
+GRANT CREATE SESSION, SET CONTAINER TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT SELECT ON V_$DATABASE TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT SELECT ON V_$ARCHIVE_DEST_STATUS TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT SELECT_CATALOG_ROLE TO <MIGRATION_USER> CONTAINER=ALL;
+GRANT CREATE TABLE TO <MIGRATION_USER> CONTAINER=ALL;
+```
+
+The user needs no tablespace quota, no `LOCK ANY TABLE`, and no LogMiner privilege. The DMS agent still reads `V_$ARCHIVE_DEST_STATUS` when it starts a snapshot.
+
+<!-- TODO(eng): the snapshot-only setup was verified on Oracle Free in NOARCHIVELOG mode, where LOG_ARCHIVE_DEST_1 is still VALID/LOCAL, so Debezium's archive-destination check at start passes. Confirm on Oracle Enterprise Edition in NOARCHIVELOG mode with no valid archive destination. -->
+
+### Privileges for schema extraction
+
+`SELECT_CATALOG_ROLE` and `CREATE TABLE` in both lists are for schema extraction, not for the data move. During **Assess the source database**, the DMS agent runs an extraction script with SQL\*Plus that reads the `DBA_*` views and `V$INSTANCE`. The script creates global temporary tables whose names start with `EDB$TMP_` in the migration user's own schema, and drops them when it finishes. Without either privilege, the assessment fails with `ORA-00942`.
+
+## Grant access to the migrated tables
+
+The DMS agent finds the tables to migrate through the grants made to the migration user by name. The system privilege `SELECT ANY TABLE` doesn't show in that list, so grant `SELECT` and `FLASHBACK` on each table explicitly. The snapshot reads the tables as of one system change number (SCN), which needs `FLASHBACK`.
+
+Connect to the PDB (or to the non-CDB database) as `SYSDBA` or as the schema owner, and run for each table:
+
+```sql
+GRANT SELECT, FLASHBACK ON <SCHEMA_NAME>.<TABLE_NAME> TO <MIGRATION_USER>;
+```
+
+Grant `SELECT` on the views that your control queries read, too.
+
+!!!tip
+To generate the grants for every table in a schema:
+
+```sql
+SELECT 'GRANT SELECT, FLASHBACK ON ' || owner || '.' || table_name || ' TO <MIGRATION_USER>;'
+FROM dba_tables
+WHERE owner = '<SCHEMA_NAME>';
+```
+!!!
+
+If a table is missing from the migration, check the grant as the migration user, not as `SYS`. `ALL_TAB_PRIVS` shows only the grants that apply to the session's user:
+
+```sql
+SELECT table_schema, table_name, privilege FROM all_tab_privs WHERE grantee = USER;
+```
+
+## Check the undo retention
+
+The snapshot reads each table as of one SCN, which uses the undo data. If the snapshot of a large table takes longer than the undo the database keeps, the read fails with `ORA-01555: snapshot too old`. Check `UNDO_RETENTION` and the size of the undo tablespace against the time you expect the largest table to take, and consult your DBA.
+
+```sql
+SHOW PARAMETER undo_retention;
+```
+
+## Install SQL\*Plus on the data plane host
+
+The DMS agent runs the schema extraction with SQL\*Plus on the data plane host. Install Oracle Instant Client with the SQL\*Plus package, and make sure `sqlplus` is on the `PATH` of the user that runs the agent. See [Installing the data plane](../install/installing-data-plane).
+
+Check that the migration user can connect from the data plane host to the PDB service, and for a multitenant database to the CDB service too. The DMS agent connects to both:
+
+```shell
+sqlplus <MIGRATION_USER>/<MIGRATION_USER_PASSWORD>@<HOST>:<PORT>/<PDB_SERVICE_NAME>
+sqlplus <MIGRATION_USER>/<MIGRATION_USER_PASSWORD>@<HOST>:<PORT>/<CDB_NAME>
+```
+
+## Encrypt the connection
+
+By default, the DMS agent requires Oracle native network encryption on its connections to the source. If the server rejects native network encryption, set the source `sslmode` to `WEAK` in `migration.yaml`, which accepts what the server allows. See [sslmode](../reference/migration-yaml#sslmode).
+
+## Check the setup
+
+Before you start the journey, check the configuration as `SYSDBA` in the root container:
+
+```sql
+-- ARCHIVELOG for a streaming migration
+SELECT log_mode FROM v$database;
+
+-- database supplemental logging for a streaming migration (YES)
+SELECT supplemental_log_data_min FROM v$database;
+```
+
+In the PDB, check the table-level supplemental logging:
+
+```sql
+SELECT owner, table_name, log_group_type
+FROM dba_log_groups
+WHERE owner = '<SCHEMA_NAME>';
+```
+
+Each migrated table shows `ALL COLUMN LOGGING` for a streaming migration.
+
+## More information
+
+-   [Debezium Oracle connector](https://debezium.io/documentation/reference/stable/connectors/oracle.html), which the DMS agent uses to stream changes
+-   [Oracle LogMiner](https://docs.oracle.com/en/database/oracle/oracle-database/19/sutil/oracle-logminer-utility.html)

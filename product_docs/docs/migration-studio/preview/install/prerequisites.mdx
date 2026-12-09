@@ -1,5 +1,136 @@
 ---
 title: Prerequisites for installing Migration Studio
 navTitle: Prerequisites
-description: What you need in place before you install Migration Studio.
+description: Hosts, operating systems, network access, repositories, and software you need before you install Migration Studio.
 ---
+
+Check these requirements before you install the control plane and the data plane.
+
+## Hosts and roles
+
+| | Control plane host | Data plane host |
+|---|---|---|
+| Runs | Migration Studio, DMS APIServer, Migration Portal, Migration Copilot, PostgreSQL 18 for the state databases | `dms` command-line tool and the DMS agent |
+| How many | One | One or more |
+| Where | Reachable by your users and by every data plane host | Close to the source and target databases, with network access to both |
+| Package | `migration-studio-control-plane` | `migration-studio-data-plane` |
+
+A data plane host can serve several migrations. Each migration you launch on it runs its own DMS agent process.
+
+You can put the control plane and a data plane on the same host for an evaluation. Keep them on separate hosts for anything larger.
+
+## Operating system and architecture
+
+The preview supports RPM packages on Red Hat Enterprise Linux (RHEL) 9 and 10 and compatible distributions, on these architectures:
+
+- x86_64
+- arm64 (aarch64)
+- ppc64le
+
+Debian, Ubuntu, and SUSE Linux Enterprise Server (SLES) packages aren't part of the preview. For the supported database versions and runtimes, see [Supported versions](../planning/supported-versions).
+
+## Sizing
+
+<!-- TODO(eng): No official sizing exists yet. Confirm minimum CPU, memory, and disk for both hosts. Evidence found: the agent JVM gets no -Xmx from dms (internal/lifecycle/agentlaunch.go), so its heap is the JVM default; EDB's hr-studio-mp test stack runs Migration Portal with mem_limit 3g and -XX:MaxRAMPercentage=75; Copilot's settings.py says "100 concurrent conversations per 1GB of RAM"; the Copilot knowledge base dump is about 166 MB (packaging TEP). Nothing found for Studio itself. -->
+
+Size the hosts for the work they do:
+
+- **Control plane.** Migration Portal is the largest service on the host. Give it at least 3 GB of memory. Migration Studio and the DMS APIServer keep their state in PostgreSQL and need little memory of their own.
+- **Data plane.** Each DMS agent is a Java process. Unless you set the heap size, Java uses its default maximum heap, a quarter of the host's memory. Plan memory for every migration that runs on the host at the same time, and set the heap for large tables with `agent.jvmOptions` (see [Configuring the DMS agent](../configure/dms-agent)). The agent also keeps the extracted schema, reports, and logs in the home directory of the user that launches the migration (`~/.dms`), so leave disk space there.
+
+## Network and ports
+
+The control plane accepts connections from users and from data plane hosts. A data plane host accepts no connections at all: it only connects out.
+
+| From | To | Port (default) | Used for |
+|---|---|---|---|
+| Users' browsers | Control plane | `7070` | Migration Studio web application and API. Studio listens on `127.0.0.1` by default. |
+| Data plane hosts | Control plane | `8080` | DMS APIServer: the agent launches its migration, pulls work, and reports progress and results. |
+| Data plane hosts | Control plane | `9090` | Migration Portal: the agent sends the extracted source schema for assessment and conversion. |
+| Data plane hosts | Source database | Source listener port, for example `5432` (PostgreSQL), `1521` (Oracle), `1433` (SQL Server) | Schema extraction, snapshot, and change data capture. |
+| Data plane hosts | Target database | Target listener port, for example `5432` (PostgreSQL) or `5444` (EDB Postgres Advanced Server) | Schema and data load, and the agent's state database `edb_dms_state` on the same server. |
+| Control plane services | PostgreSQL 18 server of the state databases | `5432` | State of Migration Studio and the DMS APIServer (`studio_cp`), Migration Portal's metadata database, and Migration Copilot's database. Local to the control plane, or an external server. |
+| Migration Portal | Its execution database | `5433` (PostgreSQL 19, on the control plane host), or the EPAS listener port for Oracle sources | Running the converted DDL to check it. |
+| Migration Portal | Migration Copilot | `8075` | AI fix suggestions. Both run on the control plane, so this connection stays on the host. |
+| Migration Copilot | Your LLM endpoint | `443` (HTTPS), or the port of a self-hosted model | AI fix. See [Configuring the LLM](../configure/llm). |
+
+Migration Studio reaches the DMS APIServer (port `8080`) and Migration Portal (port `9090`) on the same host, and the DMS APIServer calls Migration Studio back on port `7070`. Migration Portal listens on all addresses because data plane hosts call it. Open port `9090` to your data plane hosts only.
+
+Run the control plane host and the data plane hosts on a trusted, controlled network. See [Limitations](../planning/limitations#what-isnt-in-the-preview).
+
+## EDB repository access
+
+The packages come from the EDB repositories. You need an EDB account with access to the repository that publishes the Migration Studio preview packages, on every control plane and data plane host.
+
+<!-- TODO(eng): OPEN-3. Confirm the EDB repository (Cloudsmith channel: enterprise or staging) and the token preview customers use. -->
+
+If your hosts can't reach the EDB repositories, mirror them first. See [Building local mirrors](https://www.enterprisedb.com/docs/repos/working_with_repos/building_local_mirrors/) and [Installing in an air-gapped environment](https://www.enterprisedb.com/docs/repos/working_with_repos/installing_airgapped/).
+
+## Control plane software
+
+### PostgreSQL 18 for the state databases
+
+Migration Studio and the DMS APIServer keep their state in one PostgreSQL 18 database, `studio_cp`, with one role per service. Migration Portal keeps its metadata in a database of its own on the same PostgreSQL 18 server, with its own role, and so does Migration Copilot if you install it. You can use:
+
+- **A local server.** The `migration-studio-control-plane` package recommends `postgresql18-server` and `postgresql18-contrib`, so `dnf` installs them by default from whichever enabled repository provides them.
+- **An external server.** Point the services at it instead, and skip the local server with `--setopt=install_weak_deps=False` when you install. Install `postgresql18-contrib` on that server: the DMS APIServer creates the `pg_trgm` extension in its database when it first starts. For Migration Copilot, also install `pgvector_18` on it.
+
+### Migration Portal databases
+
+Migration Portal uses two databases, in separate PostgreSQL clusters:
+
+- **A metadata database**, `migration_portal`, on the PostgreSQL 18 server of the state databases, with its own role.
+- **An execution database**, where Migration Portal runs the converted DDL to check it. It creates a database there for each assessed project, so it holds your schemas, without data. The Migration Portal package installs PostgreSQL 19 for it, which you run as a second cluster on the control plane host, on port `5433`. In the preview, Migration Portal connects to it as a superuser.
+
+For Oracle sources, Migration Portal also needs an EPAS execution database of the same major version as your target, which you provide. See [Oracle sources: an EPAS execution database](installing-control-plane#oracle-sources-an-epas-execution-database).
+
+### Migration Copilot database and LLM
+
+Migration Copilot stores its knowledge base and its requests in the `migration_copilot` database, on the PostgreSQL 18 server of the state databases, with the `vector` (pgvector) and `pgcrypto` extensions. Its package installs `pgvector_18` on the control plane host. It also needs an LLM that you choose: a third-party service or a self-hosted model with an OpenAI-compatible API. See [Configuring the LLM](../configure/llm).
+
+<!-- TODO(eng): the database and package names follow migration-copilot-packaging branch MS-226 (unmerged on 8 Dec 2026). Confirm when it merges. -->
+
+### Java
+
+Migration Portal runs on Java 17, or Java 21 on RHEL 10, which its package installs as a dependency. Migration Studio and the DMS APIServer don't need Java.
+
+<!-- TODO(eng): confirm the Java dependency of the Migration Portal package (packaging TEP: distro Java 17). -->
+
+## Data plane software
+
+### Java
+
+The DMS agent runs on Java 17, or Java 21 on RHEL 10. You don't install it separately: the `cdcagent` package, which `migration-studio-data-plane` pulls in, depends on it.
+
+### Client tools for the source database
+
+The DMS agent runs a client tool on the data plane host to extract the source schema. Install the one for each source engine you migrate from:
+
+| Source | Tool | Notes |
+|---|---|---|
+| PostgreSQL | `pg_dump` | Same major version as the source, or newer. It must be on the `PATH`. |
+| Oracle | Oracle Instant Client (Basic and SQL\*Plus packages) | `sqlplus` must be on the `PATH`, and its libraries must load without extra environment variables. |
+| SQL Server | Microsoft `sqlpackage` | x86_64 hosts only. Set its path for the agent (`schema.sqlpackage.path`). See [Configuring the DMS agent](../configure/dms-agent#sql-server-schema-extraction-with-sqlpackage). |
+
+The DMS agent doesn't always start from your login shell: a systemd unit, or an agent restarted after the host restarts, doesn't read settings in your shell profile, such as `PATH` or `LD_LIBRARY_PATH`. [Installing the data plane](installing-data-plane#install-the-client-tools-for-your-sources) shows how to install the tools so the agent finds them.
+
+## Database access
+
+The DMS agent connects to the source and target databases with accounts you create. Prepare them before you run a migration.
+
+The DMS agent doesn't keep its state in your target database. It creates a separate database, `edb_dms_state`, on the target server, connecting through the `postgres` maintenance database. The rehearsal also creates a throwaway database, `dms_rehearsal_<migration>`, on the target server and drops it afterward. So the target user needs the `CREATEDB` privilege. Your target database only receives the migrated objects and rows.
+
+See:
+
+- [Preparing a PostgreSQL source](../prepare/postgres-source)
+- [Preparing an Oracle source](../prepare/oracle-source)
+- [Preparing a SQL Server source](../prepare/sql-server-source)
+- [Preparing the target database](../prepare/target-database)
+
+## Privileges
+
+- You need root access, or `sudo`, on every host to install the packages, create the state database, and manage the systemd services.
+- On a data plane host, choose the operating system user that launches migrations. The agents run as that user, and their files are in its home directory. See [Keeping the agent running](../configure/dms-agent#keeping-the-agent-running).
+
+<!-- TODO(eng): Confirm the recommended user for dms migrate launch on a data plane host (root system unit or a dedicated user with linger). launch_cp.go installs /etc/systemd/system units as root, ~/.config/systemd/user units otherwise, and nothing in rw-service enables linger (docs/tep.md TBD-11). -->
+

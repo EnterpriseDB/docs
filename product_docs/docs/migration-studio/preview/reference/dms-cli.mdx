@@ -1,0 +1,269 @@
+---
+title: dms command reference
+navTitle: dms commands
+description: The dms commands you use on a data plane host to connect a migration to Migration Studio, keep its agent running, inspect it, and build a fleet inventory.
+---
+
+`dms` is the command-line tool on a data plane host. The `migration-studio-data-plane` package installs it as `/usr/bin/dms`. It reads a [`migration.yaml`](migration-yaml) file, starts the DMS agent, and shows the state of the migrations on the host.
+
+Once a migration is connected to a Migration Studio journey with [`dms migrate launch`](#dms-migrate-launch), Migration Studio runs every step through the DMS agent: assessment, rehearsal, data movement, cutover, and verification. On the host, you use `dms` to connect the migration, keep its agent running, and look at what it does. `dms` refuses the commands that would change the migration, such as `dms migrate start` or `dms delete`, and tells you to run the step in Migration Studio.
+
+## Common options
+
+| Option | Description |
+|---|---|
+| `-m`, `--migration <file>` | The `migration.yaml` to use. Default: `$DMS_MIGRATION`, then `./migration.yaml`. |
+| `-o`, `--output <format>` | On the commands that print a result: `table` (default) or `json`. `dms list` also takes `wide`. |
+| `-h`, `--help` | Help for any command. A command group without a subcommand, such as `dms migrate`, prints its help. |
+
+Commands that act on an existing migration take an optional `NAME` argument: the migration's `migration.name`. When two targets on the host have a migration with the same name, write `TARGET/NAME`, where `TARGET` is the target's `resourceId`. Without `NAME`, the command uses the migration in `-m`, `$DMS_MIGRATION`, or `./migration.yaml`.
+
+`dms` loads `./.env` before it reads `migration.yaml`. See [Environment variables in values](migration-yaml#environment-variables-in-values).
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | The command failed |
+| `2` | A usage error, such as an unknown option or argument |
+| `130` | Interrupted with Ctrl-C |
+
+## Connecting to Migration Studio
+
+### dms migrate launch
+
+Connects the migration in `migration.yaml` to a control plane and a Migration Studio journey, and starts its DMS agent.
+
+```shell
+DMS_CP_TOKEN=<bootstrap token> dms migrate launch -m migration.yaml \
+    --server <CP_PUBLIC_URL> \
+    --studio-journey <journey id> \
+    --studio-database <fleet database id> \
+    [--host-id <name>] [--no-systemd]
+```
+
+Migration Studio shows this command, with the values filled in, on the database's card when a step needs an agent that hasn't been started, which is first the case for step 1.1, **Assess the source database**. Run it before the assessment, because the assessment runs on the agent. See [Connecting the migration to its journey](../configure/dms-agent#connecting-the-migration-to-its-journey) and [Fleet and journeys](../migrating/fleet-and-journeys).
+
+For a journey from the snapshot-only template, the migration needs `migration.snapshotOnly: true` in `migration.yaml` before you launch it.
+
+| Option | Description |
+|---|---|
+| `--server <url>` | Required. The DMS APIServer's URL, `CP_PUBLIC_URL` on the control plane, for example `http://cp.example.com:8080`. |
+| `--studio-journey <id>` | The Migration Studio journey this migration serves. |
+| `--studio-database <id>` | The fleet database this migration moves. Give it together with `--studio-journey`. |
+| `--host-id <name>` | A name for this host. Default: the host name. |
+| `--no-systemd` | Run the agent as a detached process instead of installing a systemd unit, on a host without systemd such as a container. |
+
+The bootstrap token comes from the `DMS_CP_TOKEN` environment variable. When it isn't set, `dms` prompts for it on the terminal.
+
+The command:
+
+1. Registers the migration with the DMS APIServer, bound to the journey and the database, and receives a runner token for it.
+1. Creates the agent's state database, `edb_dms_state`, on the target server if it doesn't exist, and records there which control plane manages the migration.
+1. Saves a copy of `migration.yaml` and the binding (`cp-binding.json`) in the migration's directory, `~/.dms/local-<target resourceId>/<migration name>/`.
+1. Starts the agent: as a systemd unit, `dms-agent-local-<target resourceId>-<migration name>.service`, or with `--no-systemd`, as a detached process. Run as `root`, the unit is a system unit. Run as another user, it's a user unit.
+
+It reads no data from the source. Running it again with the same migration reconnects it, replaces the runner token, and restarts the agent.
+
+`dms migrate launch` doesn't appear in `dms migrate --help`.
+
+### dms agent
+
+Starts the DMS agent of a migration that's connected to a control plane.
+
+```shell
+dms agent --all
+dms agent TARGET/NAME
+```
+
+| Option | Description |
+|---|---|
+| `--all` | Start an agent for every connected migration on the host that has none running, then exit: through its systemd unit when `dms migrate launch` installed one, else as a detached process. Migrations the control plane deleted are skipped. |
+
+`dms agent TARGET/NAME` runs the agent of one migration in the foreground. It's what the systemd unit runs. A second agent for the same migration doesn't start.
+
+Run `dms agent --all` as the user that launched the migrations: on a host without systemd after the host restarts, or when systemd stopped restarting an agent. Migration Studio shows this command when a connected agent stops reporting.
+
+`dms agent` doesn't appear in `dms --help`.
+
+## Inspecting migrations
+
+### dms list
+
+Lists every migration on the host, across all targets, and where each one is.
+
+```shell
+dms list [-o table|wide|json]
+```
+
+`-o wide` adds the source, the target database, and the path of the original `migration.yaml`.
+
+### dms migrate status
+
+Shows the migration's status, its stages, and its live errors.
+
+```shell
+dms migrate status [NAME | TARGET/NAME] [-o table|json]
+```
+
+### dms migrate tables
+
+Shows the snapshot progress of each table.
+
+```shell
+dms migrate tables [NAME | TARGET/NAME] [--status loading|done] [--name <glob>] [-o table|json]
+```
+
+| Option | Description |
+|---|---|
+| `--status` | Only tables whose snapshot is `loading` or `done`. |
+| `--name` | Only tables whose `schema.table` matches the pattern, for example `'hr.*'`. |
+
+### dms migrate errors
+
+Shows the migration's recorded errors, live and cleared, newest first. The table shows the first line of each message. `-o json` shows the full messages.
+
+```shell
+dms migrate errors [NAME | TARGET/NAME] [--active] [--source <source>] [--since <duration>] [--limit <n>] [-o table|json]
+```
+
+| Option | Description |
+|---|---|
+| `--active` | Only errors that are still live. |
+| `--source` | Only errors from `reader`, `writer`, `source-db`, or `target-db`. Repeat it for more than one. |
+| `--since` | Only errors newer than this, for example `1h` or `30m`. |
+| `--limit` | At most this many errors. Default `50`. |
+
+### dms migrate logs
+
+Shows the migration's agent log.
+
+```shell
+dms migrate logs [NAME | TARGET/NAME] [-f] [-n <lines>] [--no-pager]
+```
+
+| Option | Description |
+|---|---|
+| `-f`, `--follow` | Keep printing new lines until Ctrl-C. |
+| `-n`, `--tail` | Print only the last N lines. |
+| `--no-pager` | Print the log instead of opening the log viewer. |
+
+In a terminal, without `-f` or `-n`, the log opens in a full-screen viewer. Press `f` to follow, `/` to search, `e` to open it in `$PAGER`, and `q` to quit.
+
+The log is `~/.dms/logs/local-<target resourceId>/agent-<migration name>.log`.
+
+### dms tui
+
+A live terminal dashboard of every migration on the host: the list on the left and a tab per command group on the right.
+
+```shell
+dms tui [--once]
+```
+
+`--once` prints the dashboard once and exits.
+
+### dms assess, dms rehearse, and dms verify
+
+Show the results of the assessment, rehearsal, and verification runs that Migration Studio started on the agent.
+
+```shell
+dms <stage> status [NAME] [-o table|json]
+dms <stage> report [NAME] [-o table|json]
+dms <stage> logs [NAME] [-f] [-n <lines>] [--no-pager]
+```
+
+`<stage>` is `assess`, `rehearse`, or `verify`. `status` summarizes the last run, `report` prints its report, and `logs` shows its log, with the same options as [`dms migrate logs`](#dms-migrate-logs).
+
+<!-- TODO(eng): Confirm that dms assess/rehearse/verify status, report and logs show the runs the agent made for a Studio-managed migration (stage logs are written to ~/.dms/logs/<projectID>/<stage>-<name>.log by the CP agent). -->
+
+## Other commands
+
+### dms coverage
+
+Checks whether the schema extracted from a SQL Server source is complete. It reads the source's catalog and compares it with the schema dump that the assessment wrote. It reads no table data and needs the same rights as the extraction (`VIEW DEFINITION`).
+
+```shell
+dms coverage [--fresh] [--fail-on-gap] [--out <folder>]
+```
+
+| Option | Description |
+|---|---|
+| `--fresh` | Extract the schema again into a temporary file and check that, instead of the cached dump. |
+| `--fail-on-gap` | Exit with code `3` when the report has a gap that isn't a known limitation of the extraction, or the catalog couldn't be read completely. |
+| `--out <folder>` | Where to write `coverage.md` and `coverage.json`. Default: `coverage/` in the migration's directory. |
+
+`dms coverage` works only with SQL Server sources.
+
+### dms inventory
+
+Reads the catalog of each source instance in a list file and writes one row per database in Migration Studio's fleet import format, ready to import with **Fleet > Import** in Migration Studio. It reads no table data. It supports PostgreSQL 9.6 and later, EPAS, SQL Server, and Oracle 12c and later. On Oracle, each schema is a row.
+
+```shell
+dms inventory --targets <list.yaml> [--out fleet.csv] [--errors <file>] [--parallel 4] [--timeout 60s]
+```
+
+| Option | Description |
+|---|---|
+| `--targets <file>` | Required. The list of source instances. |
+| `--out <file>` | The CSV file to write. Default `fleet.csv`. |
+| `--errors <file>` | The error report. Default: next to `--out`, as `<name>-errors.csv`. |
+| `--parallel <n>` | How many instances to read at the same time. Default `4`. |
+| `--timeout <duration>` | The longest that listing the databases of an instance, or reading one database, can take, in whole seconds. Default `60s`. |
+
+The list file uses the keys of the `source` section of `migration.yaml` (`type`, `host`, `port`, `catalog`, `username`, `password`, `sslmode`), plus `environment`, `server`, `include`, and `exclude`, and an optional `defaults:` section merged into every instance:
+
+```yaml
+defaults:
+  username: inventory_reader
+  password: ${PG_INVENTORY_PASSWORD}
+  environment: production
+instances:
+  - host: pg-orders-01.example.com
+  - type: sqlserver
+    host: sql-01.example.com
+    password: ${MSSQL_INVENTORY_PASSWORD}
+  - type: oracle
+    host: ora-01.example.com
+    catalog: ORCLPDB1          # the service: one PDB, or a database without containers
+    password: ${ORA_INVENTORY_PASSWORD}
+```
+
+An instance that can't be read goes to the error report and the console, never to the CSV. The others are still read. Both files are written at the end.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Every instance was read. |
+| `1` | The list file was refused. Every mistake is reported with its line before any instance is read. |
+| `2` | A usage error. |
+| `3` | Some instances or databases couldn't be read. The others are in the CSV. See the error report. |
+| `4` | Nothing could be read. The previous CSV is left as it was. See the error report. |
+
+The login needs to read only the catalog:
+
+- **PostgreSQL and EPAS:** `LOGIN` and `CONNECT` on the databases. `CONNECT` is granted to `PUBLIC` by default.
+- **SQL Server:** `GRANT CONNECT ANY DATABASE` and `GRANT VIEW ANY DEFINITION`. Without `VIEW DEFINITION`, a database goes to the error report instead of the CSV. To report scheduled jobs, also add the login to `SQLAgentReaderRole` in `msdb`. Otherwise the run warns that it didn't check them.
+- **Oracle:** `CREATE SESSION` and `SELECT_CATALOG_ROLE` in each PDB.
+
+Keep `host`, `port`, `server`, and on Oracle `catalog` the same on every run. Migration Studio identifies a database by its engine, server, and name, so a changed server text adds a copy of each database instead of updating it.
+
+<!-- TODO(eng): rw-service docs/dms-inventory.md has the full list-file reference (defaults per engine, include/exclude rules, named SQL Server instances, TLS). Decide whether to bring it into the preview docs. -->
+
+### dms version
+
+Prints the versions of `dms` and of the DMS agent it runs.
+
+```shell
+dms version
+```
+
+## Environment variables
+
+| Variable | Description |
+|---|---|
+| `DMS_MIGRATION` | The `migration.yaml` file to use when `-m` isn't given. |
+| `DMS_CP_TOKEN` | The bootstrap token for `dms migrate launch`. |
+| `DMS_JAVA` | The `java` binary that runs the agent. Without it, `dms` picks the installed Java 17, or Java 21 on RHEL 10. Set it only to run the agent on another Java 17 or later installation. |
+| `DMS_JAVA_OPTS` | Java options added to every agent `dms` starts, after `agent.jvmOptions`. See [jvmOptions](migration-yaml#jvmoptions). |
+
+<!-- TODO(eng): DMS_AGENT_JAR (overrides the agent jar; the data-plane package points dms at /opt/cdcagent/quarkus-run.jar) is left out as a developer setting. Confirm customers never set it. -->

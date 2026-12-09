@@ -1,0 +1,226 @@
+---
+title: Preparing a PostgreSQL source database
+navTitle: PostgreSQL source
+description: Configure logical replication, create the migration role, and grant the privileges the DMS agent needs to read and stream a PostgreSQL source.
+deepToC: true
+---
+
+Prepare a PostgreSQL source so the DMS agent can extract its schema, read a consistent snapshot of the data, and stream the changes made during the migration.
+
+What you need depends on the journey:
+
+-   **Snapshot and streaming** (the **Database migration with EDB DMS** template): complete all the preparation steps.
+-   **Snapshot only** (the **Database migration with EDB DMS, snapshot only** template): create a role with read access, allow the data plane host to connect, and skip the logical replication steps. See [Snapshot only](#snapshot-only).
+
+Prepare an EDB Postgres Advanced Server (EPAS) source the same way. You migrate it to EPAS of the same major version or newer. In `migration.yaml`, an EPAS source has `type: postgres`.
+
+For the PostgreSQL and EPAS versions you can migrate from, see [Supported versions](../planning/supported-versions).
+
+<!-- TODO(eng): EPAS sources are in scope per product intent (EPAS -> EPAS, same or newer major). The agent reports an EPAS source to Migration Portal as "PostgreSQL <major>" (MpDatabaseVersionResolver.postgresSourceVersion), and PgDumpExtractor notes a known gap: pg_dump of an EPAS source emits the types of built-in packages (dbms_aq, utl_http, and others), which then shadow the packages on the target. Confirm EPAS sources work end to end in the preview, and whether the preparation differs. -->
+
+## Before you start
+
+Collect:
+
+-   The host name and port of the source server, and the name of the database to migrate.
+-   The schemas and tables to migrate.
+-   A login with administrative privileges on the source, to change server settings and create roles.
+
+Run the SQL statements with `psql` or a similar client, connected to the source database as the administrative user:
+
+```shell
+psql -h <PG_HOST> -p <PG_PORT> -U <ADMIN_USER> -d <PG_DB_NAME>
+```
+
+## Enable logical replication
+
+!!!note Snapshot and streaming only
+A snapshot-only journey reads no change stream, so it needs no change to the server settings.
+!!!
+
+The DMS agent streams changes with PostgreSQL logical decoding and the `pgoutput` plugin. Set these parameters in `postgresql.conf`:
+
+| Parameter | Value |
+|---|---|
+| `wal_level` | `logical` |
+| `max_replication_slots` | At least `1` for each streaming migration from this server, plus the slots that other clients use |
+| `max_wal_senders` | At least `1` for each streaming migration from this server, plus the connections that other replication clients use |
+| `max_wal_size` | Large enough that most checkpoints are timed checkpoints, not requested ones. A value of at least `8GB` is a good starting point for a busy source. |
+
+Changing `wal_level`, `max_replication_slots`, or `max_wal_senders` requires a restart of the database server. Schedule it in a maintenance window.
+
+Check the current values:
+
+```sql
+SHOW wal_level;
+SHOW max_replication_slots;
+SHOW max_wal_senders;
+SHOW max_wal_size;
+```
+
+!!!important
+A logical replication slot keeps the write-ahead log (WAL) that the migration hasn't consumed yet. While a streaming migration runs, or while it's stopped, the source retains WAL from the slot's position. Monitor the free space in the WAL directory. If you set `max_slot_wal_keep_size`, PostgreSQL can invalidate the slot when the migration falls too far behind, and the migration then can't continue.
+!!!
+
+## Create the migration role
+
+The DMS agent connects to the source with one role for all its work: schema extraction, snapshot, streaming, and comparison.
+
+### Snapshot and streaming
+
+Create a role with the `LOGIN` and `REPLICATION` attributes:
+
+```sql
+CREATE ROLE <MIGRATION_ROLE> WITH LOGIN REPLICATION PASSWORD '<MIGRATION_ROLE_PASSWORD>';
+GRANT CONNECT ON DATABASE <PG_DB_NAME> TO <MIGRATION_ROLE>;
+```
+
+The DMS agent creates the publication for the migrated tables and the logical replication slot itself when the data move starts. To create a publication, the role needs the `CREATE` privilege on the database:
+
+```sql
+GRANT CREATE ON DATABASE <PG_DB_NAME> TO <MIGRATION_ROLE>;
+```
+
+PostgreSQL also requires the role that adds a table to a publication to own that table. The source tables already have an owner, so create a group role that owns the tables, and make both the current owner and the migration role members of it:
+
+```sql
+CREATE ROLE <REPLICATION_GROUP>;
+GRANT <REPLICATION_GROUP> TO <ORIGINAL_OWNER>;
+GRANT <REPLICATION_GROUP> TO <MIGRATION_ROLE>;
+ALTER TABLE <SCHEMA_NAME>.<TABLE_NAME> OWNER TO <REPLICATION_GROUP>;
+```
+
+Run the `ALTER TABLE` statement for each table to migrate.
+
+Where:
+
+-   `<MIGRATION_ROLE>` is the role the DMS agent connects as. You set it as `source.username` in `migration.yaml`.
+-   `<PG_DB_NAME>` is the source database.
+-   `<REPLICATION_GROUP>` is a new role that owns the migrated tables.
+-   `<ORIGINAL_OWNER>` is the role that owns the tables now.
+-   `<SCHEMA_NAME>.<TABLE_NAME>` is a table to migrate. Names are case sensitive.
+
+Alternatively, use a superuser as the migration role.
+
+<!-- TODO(eng): the end-to-end demos (hr-studio-mp-multi-db stream mode) read the PostgreSQL source as the superuser postgres. The non-superuser setup above follows PostgreSQL's rules for CREATE PUBLICATION (CREATE on the database, ownership of each table: PostgresDialect.createPublication runs CREATE PUBLICATION ... FOR TABLE) and Hybrid Manager's documented setup, but wasn't run end to end in combined mode. Confirm. -->
+
+### Snapshot only
+
+A snapshot-only migration creates no publication and no replication slot. A role with `LOGIN` and read access is enough. It doesn't need the `REPLICATION` attribute, superuser, or ownership of any table:
+
+```sql
+CREATE ROLE <MIGRATION_ROLE> WITH LOGIN PASSWORD '<MIGRATION_ROLE_PASSWORD>';
+GRANT CONNECT ON DATABASE <PG_DB_NAME> TO <MIGRATION_ROLE>;
+```
+
+Then grant read access as described in [Grant read access](#grant-read-access).
+
+## Grant read access
+
+Grant `USAGE` on the schemas and `SELECT` on the tables:
+
+```sql
+GRANT USAGE ON SCHEMA <SCHEMA_NAME> TO <MIGRATION_ROLE>;
+GRANT SELECT ON ALL TABLES IN SCHEMA <SCHEMA_NAME> TO <MIGRATION_ROLE>;
+```
+
+Run these statements for every schema in the database, not only the schemas of the migrated tables. The DMS agent extracts the schema with `pg_dump`, which dumps every schema except the system schemas and takes a lock on each table it dumps. A table the role can't select from stops the extraction with a `permission denied` error. `SELECT` on views is needed only for the control queries that read them. No grant on sequences or functions is needed.
+
+`GRANT SELECT ON ALL TABLES` covers only the tables that exist now. Repeat it for tables you create later, or set default privileges for the table owner.
+
+## Give every migrated table a replica identity
+
+!!!note Snapshot and streaming only
+A snapshot-only migration creates no publication, so it doesn't need a replica identity.
+!!!
+
+When a table is in a publication that publishes `UPDATE` and `DELETE`, PostgreSQL rejects `UPDATE` and `DELETE` on that table from every connection unless the table has a usable replica identity. To protect your application, the DMS agent checks each table before it creates the publication, and refuses to start the stream if a table has no usable replica identity.
+
+A table is ready when it has:
+
+-   A primary key (the default replica identity uses it), or
+-   `REPLICA IDENTITY USING INDEX` on a unique, non-partial, non-deferrable index over `NOT NULL` columns, with no expressions, or
+-   `REPLICA IDENTITY FULL`.
+
+Find the tables without a primary key:
+
+```sql
+SELECT n.nspname AS schema, c.relname AS table, c.relreplident
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND NOT EXISTS (SELECT 1 FROM pg_constraint
+                  WHERE conrelid = c.oid AND contype = 'p');
+```
+
+For each of them, in order of preference:
+
+1.  If the table has a unique index on `NOT NULL` columns, use it:
+
+    ```sql
+    ALTER TABLE <SCHEMA_NAME>.<TABLE_NAME> REPLICA IDENTITY USING INDEX <UNIQUE_INDEX>;
+    ```
+
+    The DMS agent then uses the index columns as the row key, so writes to the target are idempotent.
+
+2.  Otherwise, log the full row:
+
+    ```sql
+    ALTER TABLE <SCHEMA_NAME>.<TABLE_NAME> REPLICA IDENTITY FULL;
+    ```
+
+    The DMS agent then treats the table as keyless. It applies updates and deletes on the target by matching every column value, but it can't tell a repeated insert from a new row, so an insert delivered twice, for example after a restart, creates a duplicate row.
+
+3.  Leave the table out of the migration.
+
+For a partitioned table, set the replica identity on each partition, too. `ALTER TABLE ... REPLICA IDENTITY` on the partitioned table doesn't apply to its partitions, and PostgreSQL checks the replica identity of the partition that a change is made in. The DMS agent checks only the partitioned table, so a partition without a usable replica identity rejects `UPDATE` and `DELETE` after the stream starts. A primary key on the partitioned table is on every partition already, so it needs no change.
+
+!!!warning
+On PostgreSQL 18, a replica identity must not include a generated column, because the publication doesn't publish generated columns. PostgreSQL 18 then rejects `UPDATE` and `DELETE` on the table from every connection, including your application's. That happens with `REPLICA IDENTITY FULL` on a table with a stored generated column, and with a primary key or a `USING INDEX` index that includes a generated column. The DMS agent's check doesn't catch it. Use `REPLICA IDENTITY USING INDEX` on an index over ordinary columns, or leave the table out of the migration.
+!!!
+
+## Allow the data plane host to connect
+
+Add a line for the data plane host to `pg_hba.conf` on the source server, and reload the configuration:
+
+```
+host    <PG_DB_NAME>    <MIGRATION_ROLE>    <DATA_PLANE_HOST_IP>/32    scram-sha-256
+```
+
+The logical replication connection that streams the changes names a database, so this `host` line covers it. You don't need a line with the `replication` keyword, which applies only to physical replication.
+
+By default, the DMS agent requires TLS on its connections to the source, so configure the server to [accept SSL connections](https://www.postgresql.org/docs/current/ssl-tcp.html). To also check the server's certificate, set the source `sslmode` to `STRICT` in `migration.yaml`. To connect without TLS to a server that doesn't offer it, set it to `WEAK`. See [sslmode](../reference/migration-yaml#sslmode).
+
+## Install pg_dump on the data plane host
+
+The DMS agent extracts the source schema by running `pg_dump --schema-only` on the data plane host. Install a PostgreSQL client package whose `pg_dump` major version is the same as the source server's or newer, and make sure `pg_dump` is on the `PATH` of the user that runs the agent. See [Installing the data plane](../install/installing-data-plane).
+
+Check it:
+
+```shell
+pg_dump --version
+```
+
+## Caveats
+
+-   **Generated columns.** The DMS agent doesn't write generated columns. The target computes them from the converted column definitions. Leave a table whose primary key includes a generated column out of a streaming migration: before PostgreSQL 18 its changes arrive without a key, and on PostgreSQL 18 the source rejects `UPDATE` and `DELETE` on it. See the warning in [Give every migrated table a replica identity](#give-every-migrated-table-a-replica-identity).
+
+-   **Partitioned tables.** The DMS agent creates the publication with `publish_via_partition_root = true`, so changes to a partition arrive under the name of the partitioned table, the same as in the snapshot.
+
+-   **Leftover slots and publications.** When the migration completes, the DMS agent drops the publication and the replication slot it created. If you abandon a migration that's stopped, no agent is left to drop them, and the slot keeps retaining WAL. Drop them by hand:
+
+    ```sql
+    SELECT slot_name, active FROM pg_replication_slots WHERE slot_type = 'logical';
+    SELECT pg_drop_replication_slot('<SLOT_NAME>');
+    SELECT pubname FROM pg_publication;
+    DROP PUBLICATION "<PUBLICATION_NAME>";
+    ```
+
+    Check with your DBA before you drop a slot or a publication that another application might own.
+
+## More information
+
+-   [Debezium PostgreSQL connector](https://debezium.io/documentation/reference/stable/connectors/postgresql.html), which the DMS agent uses to stream changes
+-   [PostgreSQL logical replication](https://www.postgresql.org/docs/current/logical-replication.html)
+-   [PostgreSQL replication settings](https://www.postgresql.org/docs/current/runtime-config-replication.html)

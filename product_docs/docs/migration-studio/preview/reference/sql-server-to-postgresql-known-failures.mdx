@@ -1,5 +1,111 @@
 ---
 title: "SQL Server to PostgreSQL: known failures and runtime differences"
-navTitle: Known failures and runtime differences
+navTitle: SQL Server known failures
 description: Known failures when you convert SQL Server objects to PostgreSQL, and runtime differences between SQL Server and PostgreSQL, with workarounds where they exist.
+deepToC: true
 ---
+
+When you migrate a SQL Server database, the DMS agent extracts the schema with `sqlpackage` and Migration Portal converts it, translating T-SQL code to PL/pgSQL. Most tables, keys, indexes, and views convert without help. The objects below don't, and some converted code behaves differently on PostgreSQL even when it applies cleanly.
+
+Use these lists together with the [SQL Server to PostgreSQL or EPAS](../migration-guides/sql-server-to-postgres) guide:
+
+- Before you start, check the source for the objects and features in the first table, and plan the workaround for each.
+- During **Assess** and **Rehearse**, fix the objects that fail on the Workbench **Objects** page (**Edit target DDL**, then **Reassess**). See [Assessing and converting the schema](../migrating/assessing-and-converting).
+- Before cutover, test the application against the target with the runtime differences in mind.
+
+## Objects that don't convert automatically
+
+An object in this table falls into one of three groups:
+
+- **Not migrated.** The DMS agent doesn't extract it, or doesn't send it to Migration Portal, so it never reaches the target. Nothing fails: re-create it yourself if you need it.
+- **Left as written.** Migration Portal keeps the T-SQL as it is and reports a warning. The object fails on Migration Portal's execution database and in the rehearsal until you fix it.
+- **Changed.** The object reaches the target in a different form than on SQL Server.
+
+| Object or feature | What happens | Workaround |
+|---|---|---|
+| Permissions (`GRANT`, `REVOKE`, `DENY`) | Not migrated. The DMS agent leaves them out of what it sends to Migration Portal, because Migration Portal can't yet convert most of them. A permission statement inside a procedure body or an `IF` or `BEGIN` block goes to Migration Portal as written. | Re-create the permissions on the target with `GRANT`. |
+| Database users, database roles, application roles, and role membership | Not migrated. | Create PostgreSQL roles for the application, and grant them what they need. |
+| System-versioned temporal tables | Changed. The period columns become plain columns, and the link to the history table is lost: the base table and the history table become two unrelated tables. SQL Server refuses to enable CDC on a history table, so it can't be streamed. | Keep the current rows in the base table. If you need the history on the target, maintain it with triggers, and copy the old history once. |
+| Full-text catalogs, stoplists, and indexes | Not migrated. Queries that use `CONTAINS`, `FREETEXT`, `CONTAINSTABLE`, or `FREETEXTTABLE` are left as written. | Use PostgreSQL full-text search: a `tsvector` column or expression, a GIN index, and `@@` queries. |
+| Dynamic data masking | Not migrated. The `MASKED WITH` clause is dropped, and the column holds the real values. | Restrict access with views or column privileges. |
+| Row-level security (security policies and predicates) | Not migrated. | Re-create the rules with `CREATE POLICY` and `ALTER TABLE ... ENABLE ROW LEVEL SECURITY`. |
+| CLR assemblies, types, functions, procedures, triggers, and aggregates | Not migrated. | Rewrite the logic in PL/pgSQL or in another language PostgreSQL supports. |
+| Columnstore indexes | Not migrated. A table with a clustered columnstore index also can't be captured by CDC. | Create the indexes your queries need on the target. |
+| Indexes on views (indexed views) | Changed. The view is created without its indexes. | Use a materialized view with an index, and refresh it on a schedule. |
+| Partition functions and partition schemes | Changed. Tables and indexes are created without partitions. | Partition the large tables on the target with declarative partitioning. |
+| XML schema collections | Changed. Typed `xml` columns become untyped. PostgreSQL checks that a value is well-formed XML, not that it matches a schema. | Validate the XML in the application or with a check constraint. |
+| XML methods (`value()`, `nodes()`, `query()`, `exist()`) | Left as written when the XQuery isn't XPath 1.0. | Rewrite with `xpath()` and `XMLTABLE`. |
+| Graph tables (`AS NODE`, `AS EDGE`) and edge constraints | Changed. Node and edge tables become plain tables that keep their internal graph columns. | Model the graph as relational tables with foreign keys. |
+| Memory-optimized tables | Changed. They become ordinary tables. CDC can't capture memory-optimized tables. | For `SCHEMA_ONLY` tables, consider `UNLOGGED` tables on the target. |
+| Service Broker queues, message types, contracts, services, and routes | Not migrated. | Use a queue table or a messaging system outside the database. |
+| Synonyms of objects in another database or server | Left as written. | Use views, or `postgres_fdw` for a remote server. |
+| Rules and bound defaults (`CREATE RULE`, `CREATE DEFAULT`) | Not migrated. | Use check constraints and column defaults. |
+| Extended properties (`MS_Description` and others) | Not migrated. | Add comments with `COMMENT ON`. |
+| Statistics created with `CREATE STATISTICS` | Not migrated. | Run `ANALYZE` on the target, and create extended statistics where your queries need them. |
+| Numbered procedures (`proc;2` and up) | Not migrated. Only the first procedure of the group is extracted. | Create the other procedures under their own names. |
+| Ledger tables and change tracking | Changed. The options are dropped and the tables become ordinary tables. | Implement auditing on the target if you need it. |
+| Foreign keys and check constraints that are disabled or not trusted (`WITH NOCHECK`) | Changed. They're created as enforced constraints, so the target checks rows that the source never checked. Completing the migration validates the foreign keys and fails if a row breaks one. | Fix the rows on the source before cutover, or drop the constraint on the target and add it back with `NOT VALID`. |
+| Disabled indexes and triggers | Changed. They're created enabled. | Disable the trigger on the target (`ALTER TABLE ... DISABLE TRIGGER`), or drop the index. |
+| Column collations | Changed. Columns take the target database's default collation. | See case-insensitive comparison in [Runtime differences](#runtime-differences). |
+| Sequence cache settings | Changed. `NO CACHE` and explicit cache sizes are dropped. | Set the cache with `ALTER SEQUENCE ... CACHE` if it matters. |
+| Computed columns | Changed. A computed column becomes a generated column. One that calls a user function, or converts text to a date with a style, becomes a plain column that a trigger keeps up to date. CDC doesn't record computed values, so the target computes them. | If the generated column fails because of `CONCAT()`, rewrite the expression. See [Runtime differences](#runtime-differences). |
+| `sql_variant` and `hierarchyid` columns | The DMS agent refuses to move a table that has one, and names the table and columns. | Change the column's type on the source, or list the table in `migration.exclude` and move it another way. |
+| `geography` and `geometry` columns | Changed. They become PostGIS columns. Spatial methods other than `Point` and `STDistance` are left as written. | Install PostGIS in the target database. Rewrite the other methods with PostGIS `ST_` functions. |
+| Dynamic SQL (`EXEC` of a string, `sp_executesql`) | Changed. The statement runs, but the T-SQL inside the string isn't translated. | Rewrite the SQL text in the string for PostgreSQL. |
+| SQL Server system procedures and functions with no PostgreSQL counterpart | Left as written. | Replace each call with the PostgreSQL equivalent or with your own function. |
+| `FOR JSON`, `OPENJSON`, `STRING_SPLIT`, and JSON path forms that Migration Portal doesn't translate | Left as written. | Rewrite with the `jsonb` functions and `string_to_table()` or `regexp_split_to_table()`. |
+| Database-level and server-level DDL triggers | Left as written. | Use PostgreSQL event triggers. |
+| Alias types (`CREATE TYPE ... FROM`) | Can fail to convert. | Create a domain (`CREATE DOMAIN`). |
+| Defaults that call `SYSUTCDATETIME()`, `NEWSEQUENTIALID()`, or `SUSER_SNAME()` | Can fail to convert. | Use `now() AT TIME ZONE 'utc'`, `gen_random_uuid()`, and `current_user`. |
+| Column names that are reserved words in PostgreSQL | Can fail to convert. | Quote the name in the target DDL. |
+| Schema names with special characters, such as `&` | Can fail in the rehearsal and in the migration. | Rename the schema on the source before the migration, or leave its tables out of the migration. |
+| Features that need a newer PostgreSQL release than the target, such as `MERGE` (PostgreSQL 15 and later) | Left as written, with a warning. | Upgrade the target, or rewrite the statement. |
+| Names longer than 63 bytes | Changed. PostgreSQL cuts identifiers to 63 bytes. | Make sure the cut names stay unique. |
+
+<!-- TODO(eng): Rows from the agent's extractor known gaps (transporter-agent main, schema-engine/src/main/resources/census/sqlserver-coverage-known-gaps.yaml, ET-8397/8398/8402) apply to the default JDBC extractor. Rows "Permissions" are from MpUploadFilter and rw-service docs/dms-coverage.md. Rows marked "Left as written" or "Changed" by Portal come from the notice and repair-handler texts of plte.jar on Migration Portal main (2.53.4, 4 Dec). Confirm the list against the extractor the preview ships (JDBC or sqlpackage, still being decided) before release. The docs present sqlpackage as the only extraction path, so re-check which of the JDBC extractor rows still apply with sqlpackage, and add the gaps of the sqlpackage path (census ExtractionPath.SQLPACKAGE, KnownGaps). -->
+<!-- TODO(eng): Row "System-versioned temporal tables": confirm whether the history table can be moved with a snapshot-only migration, and whether Portal's handler (plain table, period columns with defaults) is what the user sees. -->
+<!-- TODO(eng): Row "Full-text catalogs": confirm that CONTAINS/FREETEXT predicates are left as written by plte (only "T-SQL function with no PostgreSQL counterpart left as written" was found). -->
+<!-- TODO(eng): Row "Memory-optimized tables": natively compiled procedures are not covered. Check what Portal does with them. -->
+<!-- TODO(eng): Row "Computed columns": the 19 Nov run (rw-service dms-demo/sqlserver-2016-datasets/README.md) had computed columns failing in Portal; plte 2.53.4 adds more forms. Confirm the current behavior and how the trigger-kept plain column interacts with the agent, which doesn't read computed columns at discovery (SqlServerDialect). -->
+<!-- TODO(eng): Row "geography and geometry": confirm whether the exported DDL creates the postgis extension or the user does. -->
+<!-- TODO(eng): Row "Database-level and server-level DDL triggers": seen left as T-SQL in the 19 Nov run; plte's notice names only "trigger switch on a database or server". Verify on main. -->
+<!-- TODO(eng): Rows "Alias types", "Defaults that call SYSUTCDATETIME()...", "Column names that are reserved words": failures from the 19 Nov run (MS-195); agent#697 (MIG-13096) and plte 2.53.4 changed the dump and the translator since. Re-run Datasets2016 and remove the rows that no longer fail. -->
+<!-- TODO(eng): Row "Features that need a newer PostgreSQL release": supported targets are PostgreSQL 19 and EPAS 16 to 18, so MERGE never hits this. Replace the example with a feature that a supported target lacks, or drop the row. -->
+<!-- TODO(eng): Names. plte lower-cases every SQL Server name for a case-insensitive source database (TSQLCommonVisitor.resolveBracketedText), and keeps the case when caseSensitiveNames() is on, while rw-service always lower-cases SQL Server target names (identifier.PGCompatibleName). Confirm that a source with a case-sensitive collation loads, and that a table whose name is longer than 63 bytes is found under its cut name by the data path. -->
+<!-- TODO(eng): Row "Schema names with special characters": the agent runs SET search_path unquoted for a non-PostgreSQL source (MS-190, PostgresSqlExecuter, SchemaManager). Confirm whether it's fixed for the preview. -->
+
+## Runtime differences
+
+These objects convert and apply cleanly, but behave differently on PostgreSQL. A passing data comparison doesn't catch them, so test the application and write control queries for the cases that matter to you.
+
+| Behavior in SQL Server | Behavior in PostgreSQL | What to do |
+|---|---|---|
+| String comparisons follow the column's collation, which is usually case-insensitive (for example `SQL_Latin1_General_CP1_CI_AS`). | Comparisons are case-sensitive by default. `CHARINDEX`, `LIKE`, and `PATINDEX` patterns match case-sensitively after translation. A case-insensitive `COLLATE` becomes a nondeterministic collation, which PostgreSQL refuses in `LIKE`, regular expressions, and some searches. | Find the queries that rely on case-insensitive matching. Use `lower()` on both sides, `ILIKE`, or the `citext` type, and test searches and joins on text keys. |
+| Text sorts by the column's collation. | Text sorts by the target database's collation. The order of mixed-case and accented values can change. | Choose the target database's locale deliberately, and add `COLLATE` to `ORDER BY` where the order matters. |
+| Trailing blanks in `char(n)` and `nchar(n)` values are kept when you concatenate them. An `N'...'` literal is a Unicode string. | Trailing blanks in `char(n)` values aren't significant and are removed when the value is cast to text or concatenated. `N'...'` is a `character` literal, so `'x' || N' ' || 'y'` gives `'xy'`. | Use `varchar` or `text` where trailing blanks matter, and drop the `N` prefix from string literals. |
+| `CONCAT()` can be used in a computed column or an index expression. | `concat()` isn't immutable, so a generated column or an index expression that uses it fails with "generation expression is not immutable". | Use the `||` operator, with `coalesce()` around each operand that can be `NULL`, because `||` returns `NULL` when an operand is `NULL`. |
+| An empty string converts to 0 in a numeric context. | Converting an empty string to a number raises an error. For a PostgreSQL target, translated code calls helper functions in an `edb_sys` schema to keep SQL Server's behavior. The DMS agent doesn't install `edb_sys` on the target, so these objects fail when they run until it exists. SQL your application sends isn't translated. | Check the converted DDL for calls to `edb_sys` (see the [SQL Server guide](../migration-guides/sql-server-to-postgres#6-assess-and-convert-the-schema)). Change application SQL that sends `''` for numeric values. |
+| `SET IDENTITY_INSERT ON` lets you insert explicit values in an identity column. `SCOPE_IDENTITY()` returns the last identity value of the current scope. | An identity column becomes `GENERATED ALWAYS AS IDENTITY`, so an explicit value needs `OVERRIDING SYSTEM VALUE`. `SCOPE_IDENTITY()` and `@@IDENTITY` become a read of the identity sequence's current value, which isn't limited to the current scope. | Use `INSERT ... RETURNING` to get generated keys, and add `OVERRIDING SYSTEM VALUE` where the application inserts its own key values. |
+| A procedure returns result sets to the caller. | A procedure that returns a result set becomes a function that returns a table, or a procedure that returns cursors. | Call it with `SELECT * FROM proc(...)`, or fetch from the returned cursors. Update the application's data access code. |
+| A procedure returns a status value with `RETURN n`. | The procedure gets an `INOUT` parameter for the status value. | Pass a variable for the status parameter in every call. |
+| `TRY...CATCH`, `XACT_ABORT`, and transaction statements inside procedures control what's rolled back. | An exception rolls back the work of the block that caught it. Transaction statements in a converted procedure act on the procedure's own work only, and keep different data than SQL Server in some cases. | Review the error handling of procedures that change data, and test their failure paths. |
+| `ERROR_NUMBER()`, `ERROR_SEVERITY()`, `ERROR_STATE()`, `ERROR_PROCEDURE()`, and `ERROR_LINE()` describe the error. | These are approximated. `ERROR_LINE()` returns a line of the converted body. | Don't rely on SQL Server error numbers in the application. Check the SQLSTATE instead. |
+| A trigger fires once per statement and reads all affected rows from `inserted` and `deleted`. | An `INSTEAD OF` trigger on a table becomes a `BEFORE` row trigger, which runs once per row. Triggers run with the privileges of the calling user. | Review triggers whose logic depends on seeing all rows of a statement at once. |
+| `DATEFIRST`, `DATEFORMAT`, and `LANGUAGE` session settings change week numbers, date parsing, and month names. | Week and weekday numbers assume `DATEFIRST 7`. Month names from `to_char()` are always English. | Check date-part logic and date formatting in converted code and reports. |
+| `datetime2(7)`, `time(7)`, and `datetimeoffset(7)` store 100-nanosecond precision. | Timestamps store microseconds, so the seventh fractional digit is lost. | Don't compare or key on the seventh digit. |
+| `datetimeoffset` keeps the time zone offset of each value. | `timestamp with time zone` stores an instant and shows it in the session's time zone. The original offset isn't kept. | Store the offset in a separate column if the application needs it. |
+| Table hints such as `NOLOCK`, `UPDLOCK`, `HOLDLOCK`, and `ROWLOCK` control locking. | Readers don't block writers, and most hints have no counterpart. | Use `SELECT ... FOR UPDATE` where the code relies on a hint that holds locks. |
+| `OPTION (MAXRECURSION n)` stops a recursive query. | `WITH RECURSIVE` has no recursion limit. | Add a depth column and a condition to stop the recursion. |
+| Object names are case-insensitive, and you can quote them with brackets (`[Order Details]`). | Every name is created in lower case. A name that isn't a plain identifier, such as one with a space, must be quoted with double quotes (`"order details"`). `QUOTENAME()` lower-cases the name, as the migrated names are. | Update application SQL that quotes names with brackets or relies on mixed-case names. |
+| `HASHBYTES()` on an `nvarchar` value hashes its UTF-16 bytes. | Converted `HASHBYTES()` calls use the `pgcrypto` extension, and PostgreSQL hash functions hash the UTF-8 bytes of a text value. | Don't compare hashes computed on the two systems. Compare the values themselves, or convert the encoding first. |
+| A `bit` column takes 0 and 1. | A `bit` column becomes `boolean`. | Change application code that writes or reads 0 and 1. |
+| Character data can contain NUL characters (`CHAR(0)`). | Text values can't contain NUL characters. | Set `agent.config.transformation.enable.nullchar.replacement` to `"true"` in `migration.yaml`, so the DMS agent removes them. |
+| Not applicable. | On an EPAS target in Oracle-compatible mode, the default `DateStyle` is `Redwood`, so a timestamp cast to text looks different than on PostgreSQL. | Format timestamps explicitly in queries and reports that compare or display them as text. |
+
+<!-- TODO(eng): Rows "Text sorts", "Trailing blanks", "CONCAT()", "HASHBYTES()" and "EPAS DateStyle" are PostgreSQL and EPAS behavior verified during the WideWorldImporters work (EPAS 15 and postgres:16), not Portal-specific. Rows on identity, result-set procedures, status values, transactions, error functions, triggers, dates, locking hints, MAXRECURSION, names and the empty string come from plte's notice and repair-handler texts on Migration Portal main (2.53.4) and EdbSysSupport. -->
+<!-- TODO(eng): Row "An empty string": edb_sys isn't installed on the DMS path (open). Update the row when it is. -->
+<!-- TODO(eng): Row "HASHBYTES()": confirm that the converted call hashes the UTF-8 text (pgcrypto digest), so the results differ from SQL Server's for nvarchar. -->
+<!-- TODO(eng): Row "datetime2(7)...": confirm whether the writer rounds or truncates the seventh digit (SqlServerDialect notes TIME(7) maps to nanosecond precision that the writer doesn't support). -->
+<!-- TODO(eng): Row "datetimeoffset": confirm the target type Portal and the writer use for datetimeoffset. -->
+<!-- TODO(eng): Row "bit": confirm that plte maps bit to boolean for a PostgreSQL target (inferred from the repair handlers "0/1 for a bit column" and "0/1 passed to a bit procedure parameter -> quoted literal '0' / '1'"). -->
+<!-- TODO(eng): Row "EPAS DateStyle": applies only once SQL Server to EPAS works end to end (OPEN-1: Migration Portal allows SQL Server sources only with a PostgreSQL 19 target today). -->

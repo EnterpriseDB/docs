@@ -1,0 +1,231 @@
+---
+title: migration.yaml reference
+navTitle: migration.yaml
+description: Every key of the migration.yaml file that describes one migration on a data plane host, with its type, default, and meaning.
+---
+
+A `migration.yaml` file describes one migration: one source database, one target database, and the tables moved between them. The `dms` command on a data plane host reads it. For how to write one and connect it to a Migration Studio journey, see [Configuring the DMS agent](../configure/dms-agent).
+
+`dms` finds the file in this order: the `-m` (`--migration`) option, the `DMS_MIGRATION` environment variable, then `./migration.yaml`.
+
+## Structure
+
+```yaml
+source:            # required: the database to migrate from
+  type: oracle
+  host: oracle.example.com
+  port: 1521
+  catalog: ORCLCDB/ORCLPDB1
+  username: c##dms_reader
+  password: ${HR_SOURCE_PASSWORD}
+  sslmode: STRICT
+  resourceId: hr-oracle
+target:            # required: the PostgreSQL or EPAS database to migrate to
+  type: postgres
+  host: epas.example.com
+  port: 5444
+  catalog: hr
+  username: dms_writer
+  password: ${HR_TARGET_PASSWORD}
+  sslmode: STRICT
+  resourceId: hr-epas
+migration:         # required: what to move and how
+  name: hr
+  snapshotOnly: false
+  include:
+    - HR.*
+  exclude:
+    - HR.TMP_*
+  schemaTransformationHandlers:
+    - kind: mp
+      mpEndpoint: http://<control-plane-host>:9090
+  verification:
+    controlChecks: hr-checks.yaml
+agent:             # optional: how dms starts the DMS agent
+  jvmOptions: "-Xms4g -Xmx8g"
+```
+
+`dms` checks the file every time it reads it. An error names the file and the key that's wrong. Keys `dms` doesn't know are ignored.
+
+## Environment variables in values
+
+Any value can hold `${NAME}`, which `dms` replaces with the value of the environment variable `NAME`. Use it for passwords, so they're never written in the file.
+
+| Form | Result |
+|---|---|
+| `${NAME}` | The value of `NAME`. If `NAME` isn't set, reading the file fails and the error lists every unset variable with its line. A variable that's set but empty is accepted. |
+| `$${` | A literal `${`. |
+| `$` in any other form | Kept as written. `$HOME` and `pa$$word` aren't replaced. |
+
+A replaced value takes the type of its text when it isn't quoted, so `port: ${PORT}` reads as a number.
+
+`dms` reads variables from its environment and from a `.env` file of `NAME=value` lines: `./.env` in the directory you run `dms` in, and the `.env` file next to the original `migration.yaml` when it restarts an agent. A variable that's already set in the environment wins.
+
+`${NAME}` isn't allowed in the `agent.config` section, and YAML aliases and merge keys (`*name`, `<<:`) aren't allowed in the `agent` section. See [agent](#agent).
+
+## source and target
+
+`source` and `target` have the same keys.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `type` | string | `postgres` | The database engine. For `source`: `postgres`, `oracle`, or `sqlserver` (`sql_server` and `mssql` also work). For `target`: `postgres`, for both PostgreSQL and EPAS targets. An unknown value is treated as `postgres`. |
+| `host` | string | | Required. The database server's host name or IP address. |
+| `port` | integer | | Required. The database server's port. |
+| `catalog` | string | | Required. The database to connect to. See [catalog](#catalog). |
+| `username` | string | | Required. The login. |
+| `password` | string | | The login's password. Write it as `${NAME}`. |
+| `sslmode` | string | Engine default | How the connection is encrypted: `STRICT`, `WEAK`, or not set. See [sslmode](#sslmode). |
+| `resourceId` | string | `<host>_<port>_<catalog>` | The database's identity. See [resourceId](#resourceid). |
+
+### catalog
+
+| Engine | Value |
+|---|---|
+| PostgreSQL and EPAS | The database name, for example `sales`. |
+| SQL Server | The database name, for example `Sales`. |
+| Oracle, container database | `<CDB>/<PDB>`: the container database's name, a slash, and the pluggable database's service name, for example `ORCLCDB/ORCLPDB1`. The agent connects to the pluggable database and captures changes through the container database. |
+| Oracle, database without containers | The service name, for example `ORCL`. |
+
+### sslmode
+
+| Engine | Not set | `STRICT` | `WEAK` |
+|---|---|---|---|
+| PostgreSQL and EPAS | Requires TLS without checking the certificate (`require`) | Requires TLS and checks the certificate and host name (`verify-full`) | Uses TLS if the server offers it (`prefer`) |
+| SQL Server | Encrypts without checking the certificate | Encrypts and checks the certificate | Doesn't ask for encryption |
+| Oracle | Requires Oracle native network encryption | Requires native network encryption and checks the server's DN | Accepts what the server allows |
+
+On Oracle, `sslmode` controls Oracle native network encryption, not TLS.
+
+`dms` itself also connects to the target server to create and use the agent's state database. For those connections, `sslmode` not set means `prefer`.
+
+<!-- TODO(eng): migration.yaml has no keys for an Oracle wallet (walletLocation, walletTnsAlias), TLS over TCPS, or extra JDBC options (jdbcOptions). The agent supports them as dbconfig.databases[N].* properties, but agent.config refuses every dbconfig.databases key. Confirm whether Oracle wallet or TCPS connections are supported in the preview and how to configure them. -->
+
+### resourceId
+
+`resourceId` is the database's logical identity. The DMS APIServer and the agent know the database by it, and the host keeps the migration's files under the target's `resourceId` (`~/.dms/local-<target resourceId>/<migration name>/`).
+
+- Use letters, digits, `.`, `_`, and `-`, starting with a letter or a digit.
+- The source and target `resourceId` must differ. The same source and target database names on two servers are fine, because `resourceId` tells them apart.
+- When it isn't set, `dms` derives it from `host`, `port`, and `catalog`, with every character that isn't a letter or a digit replaced by `_`.
+
+Set it explicitly, and don't change it after you start or launch the migration. A different target `resourceId` is a different migration to `dms`.
+
+## migration
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `name` | string | | Required. The migration's name. Use letters, digits, `.`, `_`, and `-`, starting with a letter or a digit. `dms` commands take it as `NAME`. |
+| `include` | list | | Required, at least one entry. The source tables to move, as `SCHEMA.TABLE` patterns. See [include and exclude](#include-and-exclude). |
+| `exclude` | list | | The tables to leave out of `include`, written the same way. |
+| `snapshotOnly` | boolean | `false` | `true` loads the data once and never streams changes. Fixed when the migration is created: changing it on an existing migration is refused. A Migration Studio journey from the snapshot-only template needs `true`, and one from the streaming template needs `false`. |
+| `schemaTransformationHandlers` | list | Engine default | How the schema is converted for the target. See [Schema handlers](#schema-handlers). |
+| `schemaAssessmentHandler` | mapping | Engine default | How the schema is assessed. See [Schema handlers](#schema-handlers). |
+| `verification` | mapping | | How the migration is verified. See [verification](#verification). |
+
+<!-- TODO(eng): Left out of the table as keys a preview customer never sets: migration.schemaFixes (seeds fix-kb.md; SchemaRehearser on agent main skips HumanFixStore when the handler is mp, so it has no effect on Oracle and SQL Server sources) and migration.routines.applyMode (read only by the test-only llm handler, RoutineReviewStore in LlmSchemaDdlProvider). With kind: mp, converted routines are applied as Portal converted them and reviewed on the Objects page before the DDL sign-off. Decide whether the Portal path needs a review mode for SQL Server routines. -->
+
+### include and exclude
+
+`include` lists the source tables to move. `exclude` takes tables out of it:
+
+```yaml
+  include:
+    - SALES.*
+    - APP.ORDERS
+  exclude:
+    - SALES.TMP_*
+```
+
+- Write each entry as `SCHEMA.TABLE`, one table or pattern per entry.
+- The schema is a name. To move tables of several schemas, list each schema, for example `HR.*` and `SALES.*`. A pattern in the schema is refused.
+- In the table, `*` matches any run of characters and `?` matches one character.
+- Names match ignoring case, so `sales.orders` matches the Oracle table `SALES.ORDERS`.
+- A table that matches both lists isn't moved: `exclude` wins. `exclude` without `include` is refused.
+
+The two lists choose whose data moves. The schema steps assess and convert every schema that `include` names, whole, so a table you exclude is still created on the target, empty. Drop it after the migration if you don't need it. The tables are matched against the source when the migration starts, and they stay the migration's tables: a table created on the source later isn't added.
+
+Each table is loaded into the target table of the same name, as the schema conversion creates it. When Migration Portal converts the schema, an Oracle name created without quotes becomes lower case, and so does every SQL Server name. `dms` records the target schema, table, and column names the same way. A PostgreSQL source's names stay as they are.
+
+If `include` matches no table of the source, `dms` waits for one, then stops with an error that names the patterns. Check the schema names and the patterns.
+
+### Schema handlers
+
+A schema handler assesses or converts the source schema. `schemaTransformationHandlers` is a list of handlers that convert the schema. `schemaAssessmentHandler` is the one handler that assesses it.
+
+| Key | Type | Description |
+|---|---|---|
+| `kind` | string | Required. `mp` or `pg-passthrough`. |
+| `mpEndpoint` | string | Required with `kind: mp`, and only allowed with it. Migration Portal's base URL, for example `http://<control-plane-host>:9090`. The data plane host must be able to reach it. |
+
+| Kind | What it does | Sources |
+|---|---|---|
+| `mp` | Sends the whole extracted schema to Migration Portal, which assesses it and converts it for the target. Naming `mp` in either key routes both assessment and conversion to Migration Portal, unless the other key names another handler. | Oracle, SQL Server, and PostgreSQL 16 to 18. A PostgreSQL schema passes through unchanged. |
+| `pg-passthrough` | Applies a PostgreSQL schema to the target unchanged, without Migration Portal. Migration Studio's object pages and Reassess don't work with it. | PostgreSQL |
+
+For a Migration Studio journey, set `kind: mp` for every source. When neither key is set, the agent doesn't use Migration Portal: it uses `pg-passthrough` for a PostgreSQL source.
+
+```yaml
+  schemaTransformationHandlers:
+    - kind: mp
+      mpEndpoint: http://<control-plane-host>:9090
+```
+
+<!-- TODO(eng): Without a handler, the agent's default for Oracle and SQL Server sources is the test-only llm handler (kind: llm, keys llmProvider and maxFixAttempts). The kind plte is accepted by dms (internal/lifecycle/config.go) but the agent throws "not implemented". Both are left out of the customer docs. Confirm what an Oracle or SQL Server migration without kind: mp does in the preview (fails, or calls an LLM with ANTHROPIC_API_KEY), and document it here. -->
+
+### verification
+
+Verification compares the source and target after the data is moved. Migration Studio's verification steps run the tiers they need. These keys set the defaults.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `tiers` | list | `[data-gate, control-queries]` | The verification tiers, in the order they run. `data-gate` compares row counts, non-null counts per column, and sums of numeric columns of every table. `control-queries` runs your control queries. |
+| `gate` | string | `run-all` | `run-all` runs every tier. `fail-fast` stops after the first tier that fails. |
+| `controlChecks` | string | | A file of control queries, relative to `migration.yaml`, installed as the migration's control-query suite. An installed suite is kept: a later run doesn't replace it. |
+
+<!-- TODO(eng): OPEN-5. dms also accepts the tier live-compare (LiveCompare row-level comparison), which is planned, not in the preview, so it's left out of the table. Confirm the agent refuses or skips the tier. The control-query file format is documented in migrating/verifying-and-cutover. -->
+
+## agent
+
+The optional `agent` section sets how `dms` starts the DMS agent's Java process.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `jvmOptions` | string or list | | Extra Java options, for example `"-Xms4g -Xmx8g"`. A string is split as a shell splits it, honoring quotes. A list is used as written. |
+| `config` | mapping | | Advanced agent settings, by the agent's own property names. |
+
+### jvmOptions
+
+`dms` starts the agent with its own required options first, then `agent.jvmOptions`, then the options in the `DMS_JAVA_OPTS` environment variable. Before it starts the agent, it checks the options by running `java` with them.
+
+These options are refused:
+
+- `-jar`, `-cp`, `-classpath`, and `--class-path`: `dms` sets the agent's jar and class path.
+- Options that make Java print something and exit, or run something else, such as `-version`, `--help`, `--dry-run`, and `-m`.
+- Argument files (`@file`).
+- Anything that isn't an option, except the value of a preceding `--long-option` written without `=`.
+
+A `-D` option that sets a property `dms` also sets gets a warning, because a system property overrides the agent's settings file.
+
+### config
+
+`agent.config` sets agent properties. Nested mappings and dotted keys mean the same thing, and lists become indexed properties:
+
+```yaml
+agent:
+  config:
+    schema.sqlpackage.path: /opt/sqlpackage/sqlpackage
+    transformation.enable.nullchar.replacement: "true"
+```
+
+`schema.sqlpackage.path` is the `sqlpackage` the DMS agent extracts a SQL Server schema with. See [SQL Server schema extraction with sqlpackage](../configure/dms-agent#sql-server-schema-extraction-with-sqlpackage). `transformation.enable.nullchar.replacement` removes NUL characters from text values, which PostgreSQL doesn't accept.
+
+- Values are written to the agent's settings file on disk, so `${NAME}` isn't allowed. Set a secret as an environment variable of the agent instead.
+- An empty value is an error. Give it a value or remove it.
+- Keys with a profile prefix (`%name.`) are refused. `dms` always starts the agent with its own profile.
+- An environment variable of the agent that sets the same property overrides `agent.config`.
+- A key that `dms` sets itself, or that has its own key in `migration.yaml`, is refused, and the error says what to use instead. For example, set the connections in the `source` and `target` sections, not under `dbconfig.databases`, and the schema handlers in `migration.schemaTransformationHandlers`, not in `schema.transform`.
+
+<!-- TODO(eng): Full refused-key list (internal/lifecycle/agentspec.go refusedAgentKeys), kept out of the customer docs because it names internal agent properties: run.mode, cloud.provider, dbconfig.id, dbconfig.databases, credential.directory.path, credential.validation.disabled, schema.dump.dir, rw.service.host, command, verify.action, verify.import.file, coverage.out, coverage.fresh, coverage.fail-on-gap, schema.force, schema.convert.on.miss, quarkus.profile, quarkus.config.locations, config_ordinal, schema.transform, schema.assess.handler, schema.verify, schema.routines.apply-mode. Also confirm which agent.config properties a preview customer is expected to set (only schema.sqlpackage.path and transformation.enable.nullchar.replacement are documented). -->
+
+For the commands that read `migration.yaml`, and the environment variables `dms` reads, see the [dms command reference](dms-cli#environment-variables).

@@ -1,0 +1,197 @@
+---
+title: Control plane settings
+navTitle: Control plane settings
+description: Every setting of the DMS APIServer, Migration Studio, Migration Portal, and Migration Copilot on the control plane host.
+---
+
+The control plane services read their settings from these files:
+
+| Service | File | Read by |
+|---|---|---|
+| DMS APIServer | `/etc/dms/apiserver.env` | The `dms-apiserver` unit and launcher |
+| DMS APIServer | `/etc/dms/rw-config.json` | The DMS APIServer, at startup |
+| Migration Studio | `/etc/sysconfig/edb/migration-studio/migration-studio.conf` | The `edb-migration-studio` unit |
+| Migration Portal | `/etc/sysconfig/edb/migration-portal/application-dms.properties` | Migration Portal, at startup |
+| Migration Portal | `/etc/sysconfig/edb/migration-portal/migration-portal.conf` (database credentials) | The `edb-migration-portal` unit |
+| Migration Copilot | `/etc/sysconfig/edb/migration-copilot/migration-copilot.conf` | The `edb-migration-copilot` unit |
+
+After you change a file, restart the service that reads it. `migration-studio-setup` sets the database connections, the bootstrap token, `CP_PUBLIC_URL`, and the endpoints when you [install the control plane](../install/installing-control-plane#set-up-and-start-the-control-plane). To set them yourself, see [Setting up the control plane by hand](manual-control-plane-setup).
+
+## DMS APIServer environment file
+
+`/etc/dms/apiserver.env` is owned by root with mode `0600`. Write one `KEY=value` per line, with no spaces around `=` and no shell syntax. Lines that start with `#` are comments. A variable set in the environment of `dms-apiserver` wins over the file.
+
+| Setting | Required | Default | Description |
+|---|---|---|---|
+| `DB_URL` | Yes | None | The state database, as a PostgreSQL URL, for example `postgres://cp_admin:<password>@localhost:5432/studio_cp?sslmode=disable`. URL-encode special characters in the password. |
+| `CP_BOOTSTRAP_TOKEN` | Yes | None | The token a data plane host presents, as `DMS_CP_TOKEN`, when it launches a migration. Use a long random value, for example from `openssl rand -hex 32`. The token only allows launching a migration. Each launch gets a token of its own for its agent. |
+| `CP_PUBLIC_URL` | No | `http://localhost:8080` | The URL data plane hosts use to reach the DMS APIServer. Migration Studio builds the launch command it shows users from it. Set it to the host's real address. |
+| `CP_ID` | No | `dms-cp` | The name of this control plane. The DMS agent records it in the agent's state database, `edb_dms_state`, on each target server. A launch is refused when that database already holds a migration of the same name for another control plane. Don't change it after you launch migrations. |
+| `CP_AGENT_LOST_AFTER` | No | `10m` | How long an agent can go without polling before the DMS APIServer fails its commands with `agent_lost`. A duration such as `15m` or `1h`. The minimum is `1m`. It isn't in the shipped file: add it to change the default. |
+
+The DMS APIServer refuses to start while `DB_URL` or `CP_BOOTSTRAP_TOKEN` is unset or still contains the shipped `CHANGE_ME` placeholder.
+
+<!-- TODO(eng): Left out as settings a preview customer never sets: RW_STANDALONE_PROJECT_ID (default dms-cp, the project that holds every migration in the state database), RW_CONFIG_PATH (default /etc/dms/rw-config.json), and DMS_APISERVER_ENV (another settings file when you run dms-apiserver by hand). Confirm none of them is needed. -->
+
+## DMS APIServer server settings
+
+`/etc/dms/rw-config.json` is a JSON file that holds the server's port and logging. Keep the other settings in the file as shipped.
+
+| Setting | Default | Description |
+|---|---|---|
+| `service.HTTPPortExternal` | `8080` | The port the DMS APIServer listens on, on all addresses. It serves the DMS agents, Migration Studio, and the readiness check `/api/v1/ready`. If you change it, change `CP_PUBLIC_URL` and the DMS APIServer endpoints in `STUDIO_PLUGIN_ENDPOINTS` to match. |
+| `logger.level` | `info` | The log level: `debug`, `info`, `warning`, `error`, or `fatal`. |
+| `logger.format` | `json` | The log format: `json` or `text`. |
+
+The log goes to the journal: `journalctl -u dms-apiserver`.
+
+<!-- TODO(eng): The shipped file also holds service.HTTPPort (8080), service.GRPCPort (9090), service.Apicurio (localhost:8070), logger.output (stdout, the only value), database ({}; the state database comes from DB_URL), and upstream.migration_portal and upstream.upm-beacon-server-frontend (url empty, use_mock true; Hybrid Manager connections). They're left out as internal. Confirm that HTTPPort, GRPCPort, Apicurio, and upstream.* are unused when RW_CP=true. Evidence: cmd/apiserver/main.go starts initGrpcServer only when !standaloneMode() (cpMode implies standalone), the HTTP server listens on HTTPPortExternal (listenAddr in standalone_ui.go), and upstream.migration_portal is a gRPC client that mocks when url is empty (internal/lib/upstream). -->
+
+## Migration Studio configuration file
+
+`/etc/sysconfig/edb/migration-studio/migration-studio.conf` is owned by `root:enterprisedb` with mode `0640`, because it holds the database password. Write one `KEY=value` per line, with no spaces around `=`. Put double quotes around values that contain spaces or `#`. The shipped file lists the optional settings, commented out, with their defaults.
+
+After you change it, restart the service:
+
+```shell
+sudo systemctl restart edb-migration-studio
+```
+
+### Database and listener
+
+| Setting | Required | Default | Description |
+|---|---|---|---|
+| `DATABASE_URL` | Yes | None | The state database, `studio_cp`, on the PostgreSQL 18 server, for example `"postgres://migration_studio:<password>@localhost:5432/studio_cp"`. URL-encode special characters in the password. Without it, the service stops at once with `configuration error: DATABASE_URL is not set` and isn't restarted. |
+| `STUDIO_DB_POOL_MAX` | No | `10` | The size of the PostgreSQL connection pool. |
+| `STUDIO_HOST` | No | `127.0.0.1` | The address the service listens on. Keep `127.0.0.1` and put a reverse proxy that terminates TLS in front, or set `0.0.0.0` deliberately to listen on every address. |
+| `STUDIO_PORT` | No | `7070` | The port the service listens on. |
+
+### Connections to the DMS APIServer and Migration Portal
+
+| Setting | Default | Description |
+|---|---|---|
+| `STUDIO_PLUGIN_ENDPOINTS` | Empty | A comma-separated list of the endpoints of the DMS APIServer and Migration Portal. Migration Studio connects to one the first time a step needs it. List the three DMS APIServer endpoints and Migration Portal's two endpoints. `migration-studio-setup` sets it. See [Connect Migration Studio to the DMS APIServer and Migration Portal](manual-control-plane-setup#connect-migration-studio-to-the-dms-apiserver-and-migration-portal). |
+| `STUDIO_SOVEREIGN` | `true` | Sovereign mode. While it's `true`, Migration Studio refuses a service that declares it sends data outside your network, unless its ID is in `STUDIO_ALLOW_INTERNET_PLUGINS`. Any value other than `false` keeps it on. |
+| `STUDIO_ALLOW_INTERNET_PLUGINS` | Empty | A comma-separated list of IDs that Migration Studio accepts in sovereign mode although they declare internet access. Set it to `edb.mp.ai.fix`, the ID of the AI fix, when Migration Copilot uses a hosted model. |
+| `STUDIO_HEALTH_INTERVAL_MS` | `30000` | How often, in milliseconds, Migration Studio checks the health of every connection. `0` turns the check off. |
+
+### Job dispatch
+
+Migration Studio sends each job of a step to the DMS APIServer or Migration Portal, and sends it again until the service accepts it.
+
+| Setting | Default | Description |
+|---|---|---|
+| `STUDIO_DISPATCH_LIMIT_MS` | `600000` | How long, in milliseconds, Migration Studio keeps sending a job that the service hasn't accepted before the job fails with `dispatch_timeout`. |
+
+<!-- TODO(eng): Internal tuning left out of the customer docs (services/app/src/migration/config.ts): STUDIO_DISPATCH_RETRY_MS (1000, first retry wait, doubles up to 30 s), STUDIO_DISPATCH_SWEEP_MIN_MS (1000) and STUDIO_DISPATCH_SWEEP_MAX_MS (30000), the pauses between sweeps of due jobs, and STUDIO_RECONCILE_INTERVAL_MS (60000, 0 = off, as in tests). Confirm that customers never need them. -->
+
+### AI fix spending
+
+| Setting | Default | Description |
+|---|---|---|
+| `MP_AI_FIX_BUDGET_USD` | `20` | The budget, in US dollars, that an AI fix spend approval asks an administrator to approve for a journey. |
+| `MP_AI_FIX_DEFAULT_COST_USD` | `0.05` | The estimated cost, in US dollars, of one AI fix request when Migration Portal doesn't declare one. Migration Portal declares its own estimate (`dms.studio-plugin.ai-fix.estimate-usd`). |
+
+These two settings aren't in the shipped file. Add them to change the defaults.
+
+### Identity
+
+| Setting | Default | Description |
+|---|---|---|
+| `STUDIO_DEFAULT_ACTOR` | `local-admin` | The person a request acts as when it names nobody in an `X-Studio-Actor` header. |
+
+<!-- TODO(eng): Left out as settings a preview customer never sets: STUDIO_WEB_DIR, STUDIO_WORKBENCH_DIR, and STUDIO_TEMPLATES_DIR (asset overrides, found under /usr/edb/migration-studio by default), and NODE_ENV and STUDIO_BUILD (set by the unit). The shipped file also lists STUDIO_MP_URL, LLM_JOURNEY_BUDGET_USD, and STUDIO_DEMO_MIN_RUN_SECONDS, commented out, which Migration Studio doesn't use in the preview (see the next TODO). Confirm that customers never need any of them. -->
+
+<!-- TODO(eng): migration-studio-packaging common/config/migration-studio.conf (origin/main) lists STUDIO_MP_URL and STUDIO_DEMO_MIN_RUN_SECONDS, which services/app/src on controller/main never reads (demo pacing was removed in MS-122, and Studio reaches Portal through the edb.mp and edb.mp.ai.fix plugins), and LLM_JOURNEY_BUDGET_USD with a default of 50 while llm-cycle.ts defaults to 100 (and the LLM cycle needs a conversion plugin the preview doesn't ship). Confirm and remove them from the shipped file, or correct this paragraph. MP_AI_FIX_BUDGET_USD and MP_AI_FIX_DEFAULT_COST_USD are read by core/ai-fix.ts but missing from the shipped file. -->
+
+## Migration Portal
+
+<!-- TODO(eng): settings below are from migration-portal-packaging main (common/config/application-dms.properties and migration-portal.conf) and edb-migration-portal main (portal-rest/src/main/resources/application-dms.properties). -->
+
+Migration Portal's settings come from its bundled settings and from `/etc/sysconfig/edb/migration-portal/application-dms.properties`, which the package installs. That file can override bundled settings, not remove them. The database credentials are in `migration-portal.conf`, in the same directory. After a change, restart Migration Portal with `sudo systemctl restart edb-migration-portal`.
+
+### Listener
+
+| Setting | Default | Description |
+|---|---|---|
+| `server.port` | `9090` | The port Migration Portal listens on. Migration Studio calls Migration Portal on it, and DMS agents send it the source schema. |
+| `server.address` | `0.0.0.0` | The address Migration Portal listens on. DMS agents on the data plane hosts call it, so it listens on all addresses. To limit it, set one address of the control plane host. |
+
+### Databases
+
+| Setting | Description |
+|---|---|
+| `spring.ds-persistent.jdbc-url` | Migration Portal's metadata database, a database of its own on the PostgreSQL 18 server of the state databases. Default: `jdbc:postgresql://127.0.0.1:5432/migration_portal`. See [Configure and start Migration Portal](manual-control-plane-setup#configure-and-start-migration-portal). |
+| `spring.ds-persistent.username`, `spring.ds-persistent.password` | Read from `DB_PERSISTENT_USERNAME` and `DB_PERSISTENT_PASSWORD`. |
+| `spring.liquibase.url` | The same metadata database, as a `jdbc:postgresql://` URL. |
+| `spring.liquibase.user`, `spring.liquibase.password` | Read from `DB_PERSISTENT_USERNAME` and `DB_PERSISTENT_PASSWORD`. |
+| `spring.ds-epas-v16.jdbc-url`, `spring.ds-epas-v17.jdbc-url`, `spring.ds-epas-v18.jdbc-url` | The EPAS execution database for each target major version, for Oracle sources. Fill in only the versions your targets use, and leave the others as in the template (`jdbc:edb://<hostname>:<port>/<dbname>`) so Migration Portal skips them. Migration Portal stops at startup if a filled-in database is unreachable. You provide these databases, and `migration-studio-setup` sets the URL and credentials from `EPAS<version>_EXEC_DB_URL` in `setup.conf`. See [Oracle sources: an EPAS execution database](../install/installing-control-plane#oracle-sources-an-epas-execution-database). |
+| `spring.ds-epas-v<version>.username`, `spring.ds-epas-v<version>.password` | Read from `DB_EPAS<version>_USERNAME` and `DB_EPAS<version>_PASSWORD`. |
+| `spring.ds-pg-v19.jdbc-url` | The PostgreSQL 19 execution database. Default: `jdbc:postgresql://127.0.0.1:5433/postgres`. Migration Portal skips it while `DB_PG19_USERNAME` isn't set. It creates a database in it for each project, and in the preview its user is a superuser. |
+| `spring.ds-pg-v19.username`, `spring.ds-pg-v19.password` | Read from `DB_PG19_USERNAME` and `DB_PG19_PASSWORD`. |
+
+Migration Portal needs at least one execution database to start. An assessment for a target version with no execution database fails with `Unsupported migration path`.
+
+### AI fix
+
+| Setting | Default | Description |
+|---|---|---|
+| `dms.ai-fix.enabled` | `true` | Turns the AI fix on. Set it to `false` to turn the AI fix off. Failing objects in Migration Studio then no longer offer it. |
+| `spring.ragchew.url` | `http://127.0.0.1:8075` | The Migration Copilot address. |
+| `dms.ai-fix.connect-timeout-seconds` | `10` | The connect timeout for calls to Migration Copilot. |
+| `dms.ai-fix.read-timeout-seconds` | `240` | The read timeout for calls to Migration Copilot. Keep it under 300 seconds, Migration Studio's wait for an AI fix request. |
+| `dms.studio-plugin.ai-fix.egress` | `local-network` | The network access the AI fix declares to Migration Studio. Set it to `internet` when Migration Copilot uses a hosted model, and allow the AI fix in Migration Studio with `STUDIO_ALLOW_INTERNET_PLUGINS=edb.mp.ai.fix`. |
+| `dms.studio-plugin.ai-fix.estimate-usd` | `0.05` | The estimated cost, in US dollars, of one AI fix request, which Migration Studio uses for spend approvals. |
+
+## Migration Copilot
+
+<!-- TODO(eng): the settings below follow migration-copilot-packaging branch MS-226 (unmerged on 8 Dec 2026). Confirm when it merges. -->
+
+`/etc/sysconfig/edb/migration-copilot/migration-copilot.conf` is owned by `root:enterprisedb` with mode `0640`, because it holds the database password and the model keys. Write one `KEY="value"` per line. The shipped file lists the settings, with one commented-out block for each kind of chat model. After you change it, restart the service:
+
+```shell
+sudo systemctl restart edb-migration-copilot
+```
+
+If a required setting is missing or wrong, the service doesn't start, and `journalctl -u edb-migration-copilot` names the setting. For the chat model settings and examples, see [Configuring the LLM](../configure/llm).
+
+### Database
+
+| Setting | Default | Description |
+|---|---|---|
+| `COPILOT_DB_HOST`, `COPILOT_DB_PORT` | `127.0.0.1`, `5432` | The PostgreSQL 18 server of Migration Copilot's database, the server of the state databases. |
+| `COPILOT_DB_NAME` | `migration_copilot` | Migration Copilot's database. |
+| `COPILOT_DB_USER`, `COPILOT_DB_PASSWORD` | None | The database user and its password. Required. `edb-migration-copilot-setup` creates the user with this password. |
+| `RAGCHEW_POSTGRES_DATABASE_URL` | Built from the settings above | The whole database URL, as `postgresql://<user>:<password>@<host>:<port>/<database>`, instead of the five settings above. URL-encode the user and the password. |
+| `RAGCHEW_POSTGRES_CONNECTION_POOL_SIZE` | `25` | The number of database connections Migration Copilot keeps open. |
+
+### Chat model
+
+| Setting | Default | Description |
+|---|---|---|
+| `AI_VENDOR` | None | The kind of chat model: `OPENAI`, `AZURE_OPENAI`, `OPENAI_COMPATIBLE`, or `NIM`. Required. |
+| `OPENAI_API_KEY`, `OPENAI_ORG_ID` | None | The API key and organization ID for OpenAI. With `OPENAI_COMPATIBLE`, the key the endpoint expects, or empty. |
+| `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT` | None | The key and endpoint for Azure OpenAI. |
+| `RAGCHEW_OPENAI_API_BASE` | None | The base URL of the chat model's endpoint, for `OPENAI_COMPATIBLE` and `NIM`. |
+| `RAGCHEW_DEFAULT_CHAT_MODEL` | `gpt-5.2` | The chat model. With Azure OpenAI, the name of the chat deployment. |
+| `RAGCHEW_CHAT_MODEL_PROFILE` | `default` | `llama3` for chat models of the Llama 3 family. |
+
+The embeddings model comes with Migration Copilot and isn't configured. Embeddings settings in the file are ignored, with a warning in the journal.
+
+### Costs and limits
+
+| Setting | Default | Description |
+|---|---|---|
+| `RAGCHEW_MODEL_PRICING` | Current OpenAI models | The price per 1,000,000 tokens by model name, as JSON. See [Setting costs and limits](../configure/llm#setting-costs-and-limits). |
+| `RAGCHEW_DDL_REPAIR_TIMEOUT_SECONDS` | `150` | The time limit of one AI fix request. Keep it under Migration Portal's `dms.ai-fix.read-timeout-seconds`. |
+| `RAGCHEW_DDL_REPAIR_LLM_CALL_TIMEOUT_SECONDS` | `60` | The time limit of each call to the chat model within an AI fix request. |
+| `RAGCHEW_DDL_REPAIR_MAX_TOKENS` | `4096` | The most tokens the chat model can return for one call. |
+
+### Listener
+
+| Setting | Default | Description |
+|---|---|---|
+| `COPILOT_HTTP_HOST` | `127.0.0.1` | The address Migration Copilot listens on. It has no authentication, so keep it on `127.0.0.1`, where Migration Portal reaches it. Another address also needs `COPILOT_ALLOW_NETWORK_LISTEN="1"`. |
+| `COPILOT_HTTP_PORT` | `8075` | The port Migration Copilot listens on. If you change it, change `spring.ragchew.url` in Migration Portal to match. |
+
+The embeddings server of Migration Copilot listens on `127.0.0.1:11435`. It starts with Migration Copilot.

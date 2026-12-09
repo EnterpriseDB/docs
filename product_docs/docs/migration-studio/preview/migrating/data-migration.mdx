@@ -1,5 +1,165 @@
 ---
 title: Performing a data migration
 navTitle: Performing a data migration
-description: Start a data migration in Migration Studio and confirm the result.
+description: Approve access to the source data, load the target with a snapshot, stream changes, finish the target schema, and follow the data move live in Migration Studio.
 ---
+
+After the DDL sign-off, the Migrate phase moves the data. What happens depends on the journey's template:
+
+- **Database migration with EDB DMS**: the DMS agent loads a consistent snapshot of the source into the target, then streams every change from the source's change log. While the stream runs, you finish the target schema. The stream keeps running until you complete the migration at cutover. See [Verifying data and cutting over](verifying-and-cutover).
+- **Database migration with EDB DMS, snapshot only**: you confirm that the source takes no writes, and one run loads the data, finishes the target schema, and completes the migration.
+
+## Before you start
+
+- The **DDL sign-off** is approved. See [Assessing and converting the schema](assessing-and-converting).
+- The source is prepared for the template you use. A streaming migration needs change capture on the source: logical replication on PostgreSQL, archive log mode and supplemental logging on Oracle, and CDC on SQL Server. See [Preparing your databases](../prepare).
+- The target role can create databases and set `session_replication_role`. The DMS agent creates its `edb_dms_state` database on the target server, so your target database receives only the migrated objects and rows. See [Preparing the target database](../prepare/target-database).
+- For a snapshot-only journey, each database's `migration.yaml` sets `snapshotOnly: true` under `migration`. A migration keeps the mode it was launched with. See [Configuring the DMS agent](../configure/dms-agent).
+
+## Approve access to the source data
+
+Reading the schema didn't need any approval. Reading the data does: the snapshot, the change stream, every data comparison, and the control queries wait for the **Data access approval**. It needs one DBA.
+
+1.  Open step **3.1 Data access approval**, or the approval on the **Approvals** page.
+1.  Select **Approve**. If the approval isn't open yet, select **Request approval** first.
+
+Migration Studio sends the approval with each job that reads source rows, and the DMS APIServer refuses such a job unless a person approved it.
+
+## Move the data with change streaming
+
+In the streaming template, step **3.2 Move the data and finish the target schema** has two parts: you start the move, and when the snapshot is complete and the stream is healthy, you finish the target schema. The step needs the DDL sign-off and the data access approval. You need the DBA or Admin role.
+
+### Start the data move
+
+1.  Open step **3.2 Move the data and finish the target schema**.
+1.  Select **Run**.
+
+For each database, the DMS agent:
+
+1.  Creates the tables on the target from the signed-off schema. It holds back the indexes, constraints, foreign keys, views, triggers, and routines so the load is fast.
+1.  Copies the existing data of every table with a consistent snapshot. Each table's primary key is added as soon as that table's snapshot is done.
+1.  Streams every change made on the source since the snapshot started, from the source's change log, and applies it to the target.
+
+The step's card for each database shows **Starting the data move**, then the data movement panel.
+
+### Watch the data move
+
+The **Data movement** panel shows the live state of each database. Migration Studio reads it from the DMS agent every five seconds while the page is open. Nothing is stored: the panel shows what the agent reports now.
+
+| The panel says | What's happening |
+|---|---|
+| The data move has not started. | Nothing has started for this database yet. |
+| Starting the migration… | The agent is creating the target tables and starting the snapshot. |
+| Snapshot loading: 3 of 7 tables | The snapshot is loading. The panel shows the rows migrated, rows per second, tables done, and live errors, with a table of each source table's status, rows, and rows per second. |
+| Snapshot complete. Streaming changes. | Every table is loaded and the change stream is applying changes. The rows migrated keep growing as changes arrive. |
+| Completed: the migration was completed | The migration was completed at cutover. |
+| The migration failed | The agent stopped with an error. The panel lists the errors. |
+
+The panel also warns when something is wrong:
+
+- **The stream reports an error**: the agent reported an error, shown with the warning.
+- **The agent has not reported for 2 min**, with the time since the agent's last report: the last report is more than 30 seconds old.
+- **The agent is not connected**: the control plane has lost contact with the agent. See [If the DMS agent isn't running](#if-the-dms-agent-isnt-running).
+
+While a data move is live, the top bar of the journey's pages shows a short status of the worst database, such as **Snapshot: 3 of 7 tables**, **Streaming: 120 rows/s**, **Streaming: quiet**, or **Stream: 1 error**. Select it to open the step where the next action is.
+
+<!-- TODO(docs): screenshot of the Data movement panel of step 3.2 while the snapshot loads. -->
+
+### Finish the target schema
+
+When a database's snapshot is complete and its stream is healthy, finish its target schema. Finishing the target schema creates what the load held back:
+
+- The indexes, built concurrently, so the stream keeps applying changes
+- The unique, check, and not-null constraints
+- The foreign keys, created as not validated. Completing the migration validates them.
+- The views, materialized views, triggers, and routines
+
+It takes minutes to hours and loads the target. The source stays live, and the stream keeps running. Do it well before the cutover, not in the freeze window. If writes are already frozen, Migration Studio warns you that finishing the target schema runs inside the freeze window, so the application stays down until it finishes.
+
+<!-- TODO(eng): The template text of step 3.2 says finishing the target schema "cannot start once writes are frozen", but work.ts (FROZEN_PREPARE_WARNING) allows it with a warning. Align the template text with the code. -->
+
+1.  In the database's card on step 3.2, optionally write **A note** about the decision.
+1.  Select **Finish the target schema**.
+
+The button is unavailable until the database is ready, and the reason shows next to it, for example "The data move has not started" or "The stream reports an error". Migration Studio checks the stream again when you select the button, and refuses if it isn't ready.
+
+Selecting the button also records the decision that the stream keeps up: who decided, when, your note, and the figures Migration Studio read from the stream at that moment. When the target schema is finished, the card says so with those figures. The step is done when the target schema is finished for every database of the journey.
+
+## Move the data once (snapshot only)
+
+In the snapshot-only template, the data is loaded once, with no change stream. A row written to the source after the load starts isn't moved.
+
+### Confirm the source takes no writes
+
+Migration Studio can't tell a quiet source from a live one, so a person confirms it for each database. Confirm only when the application was stopped for the migration, or the source never takes writes. You need the DBA or Admin role.
+
+1.  Open step **3.2 Confirm the source takes no writes**.
+1.  In the database's card, select **Confirm no writes**.
+1.  Check the sentence to confirm, then select **Yes, confirm no writes**.
+
+The card says who confirmed it and when. If the source takes writes again before you move the data, select **Undo: the source takes writes**, and confirm again once the source is quiet. You can move a database that's confirmed while another isn't yet.
+
+### Run the move
+
+1.  Open step **3.3 Move the data**.
+1.  In the database's card, select **Run**.
+
+The run does the whole move for the database: it loads every table with a consistent snapshot, finishes the target schema (the indexes, the constraints, the validated foreign keys, the sequences, the views, the triggers, and the routines), and completes the migration. It takes minutes to hours and loads the target.
+
+While it runs, the card shows **Moving the data** with the tables loaded so far, and the panel shows **Snapshot loading**, then **Data loaded**, then **Completing the migration**. When the run finishes, the card says when and by whom the data was loaded and the migration was completed, with the number of rows and tables. A completed move can't be run again.
+
+## If the DMS agent isn't running
+
+A step whose database has no running agent shows **Blocked**, not **Failed**. The database's card says what to do:
+
+- When the agent was never launched for this database, the card says that the agent hasn't been started, and gives the command to run on the database's host.
+- When the control plane has lost contact with the agent, the card asks you to check that the agent is running on the database's host and can reach the control plane, and gives the command to start it if it isn't. When the agent was lost while it worked, a further sentence says whether its work carries on once it's back.
+
+To start the agent, select **Copy** next to the command in the card, run it on the data plane host of that database as described in [Attach a DMS agent to each database](fleet-and-journeys#attach-a-dms-agent-to-each-database), then select **Retry** in the card. After a restart of the data plane host, you can instead start the agents of every migration on the host with `dms agent --all`. See [Keeping the agent running](../configure/dms-agent#keeping-the-agent-running).
+
+Launching again re-attaches the migration and restarts its agent. A data move in progress resumes from the position the agent last committed. The DMS agent keeps that position in the `edb_dms_state` database it creates on the target server, apart from your target database. Check also that the data plane host can reach the control plane on port 8080, and the source and target databases.
+
+<!-- TODO(eng): confirm that a relaunch during the change stream resumes from the committed offset without reloading tables (offsets are kept in edb_dms_state on the target server, EDB$TMP_dbz_offset_*). -->
+
+## Failures and retries
+
+When a run fails, the database's card shows the error and a **Retry** button. Fix the cause, then select **Retry**. In a workload with several databases, each database has its own card and its own button, so you can retry one database without the others.
+
+When you run a step again for a database that's already done and the new run fails, the database stays **Done**. Its card adds "It was run again on (date) and failed: (the error)." and offers **Run again**.
+
+Migration Studio sets no time limit on a run. It learns that a run ended only from the DMS APIServer, which reports a lost agent itself. If a run shows as running long after its work stopped, and you confirmed on the data plane host and in the DMS APIServer log that nothing is working on it any more, a person with the Admin role can fail its job through the API. On the control plane host, run:
+
+```shell
+curl -s "http://127.0.0.1:7070/v1/jobs?status=running&journey_id=<journey id>" -H "X-Studio-Actor: <admin id>"
+curl -s -X POST "http://127.0.0.1:7070/v1/jobs/<job id>/fail" -H "X-Studio-Actor: <admin id>" \
+  -H "content-type: application/json" -d '{"reason": "the agent was rebuilt and lost the job"}'
+```
+
+Failing a job doesn't stop the DMS agent. The step can then run again.
+
+## Abandon a journey
+
+To stop a journey for good, abandon it. You can abandon an open journey (not started, in progress, or paused) if you're a space admin or a journey admin.
+
+1.  Open the journey in **Journeys > Journeys**.
+1.  Select **Journey actions > Abandon journey**.
+1.  Optionally, give a reason, then select **Abandon the journey**.
+
+When you abandon a journey:
+
+- Its steps, results, and audit trail are kept. Its plan and people can't change. Comments stay open.
+- Its open approvals are withdrawn.
+- Its workload is free for a new journey. Its databases go back to **migrated** if an earlier journey completed them, otherwise to **planned**.
+- Nothing is done to the target database.
+
+You can't undo it. The journey shows as **Abandoned** in the Journeys list, on its page, on the workload's page, and on the Waves page.
+
+Migration Studio refuses to abandon a journey while it still runs something for it: a job, a step run, or a data move whose change stream is live. Migration Studio can't stop a live change stream, so you complete the migration first, or wait for the run to finish.
+
+<!-- TODO(eng): with the streaming template, a journey whose data move started can't be abandoned until Complete (Repository.liveWork counts a succeeded start_data_move with no later switch or stop job). Studio has no stop action, and the dms CLI refuses to stop or delete a Studio-driven migration. Confirm how a user stops an unwanted live data move in the preview (and drops the publication and replication slot on a PostgreSQL source), or document it as a preview limitation. -->
+
+A journey that Migration Studio has never run a step for can be deleted instead, with **Journey actions > Delete journey**.
+
+## Next steps
+
+[Verify the data and cut over](verifying-and-cutover).

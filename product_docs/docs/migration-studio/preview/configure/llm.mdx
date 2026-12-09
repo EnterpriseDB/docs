@@ -1,5 +1,232 @@
 ---
 title: Configuring the LLM
-navTitle: Configuring the LLM
-description: Configure the large language model (LLM), including a local LLM, that some Migration Studio features depend on.
+navTitle: LLM
+description: Connect Migration Copilot to a large language model (LLM), third-party or self-hosted, so people can ask for an AI fix of DDL that Migration Portal can't convert.
 ---
+
+Migration Portal converts most of a source schema with rules. When an object still fails, a person can fix its DDL by hand in Migration Studio, or ask for an AI fix: Migration Studio asks Migration Portal, Migration Portal sends the failing DDL to Migration Copilot, and Migration Copilot asks a large language model (LLM) for a corrected version.
+
+```
+Migration Studio ──► Migration Portal ──► Migration Copilot ──► LLM
+     (ask)             (AI fix)               (DDL repair)        (your choice)
+```
+
+The AI fix is optional. Migration Studio assesses, converts, moves, and verifies without it. You choose and configure the LLM. EDB doesn't provide one.
+
+## How the AI fix works
+
+The AI fix never changes a schema on its own. A person asks for each fix, reviews it, and decides:
+
+1. Before the first fix on a journey, a person with the `dba` or `admin` role asks for a budget. Migration Studio opens a spend approval for the journey's AI fixes, and an admin approves it.
+1. A person with the `dba` role opens a failing object on the Workbench **Objects** page and asks for an AI fix, optionally with a hint.
+1. Migration Copilot asks the LLM for a fix, checks the candidate, and refines it. This can take a few minutes. The result shows on the object with what it cost.
+1. A person with the `dba` role reviews the suggested DDL against the current DDL and either accepts it or rejects it. An accepted fix is applied in Migration Portal and reassessed, as an edit by hand is.
+
+Every request, suggestion, and decision is kept as evidence of the journey, with who did it and what it cost.
+
+The AI fix is offered for:
+
+| Source | Objects |
+|---|---|
+| Oracle | Every object type |
+| SQL Server | Structural objects. Not offered for procedures, functions, or triggers |
+| PostgreSQL | Not offered. A PostgreSQL schema isn't converted |
+
+For the steps in Migration Studio, see [Assessing and converting](../migrating/assessing-and-converting).
+
+### What leaves your network
+
+For each AI fix a person asks for, Migration Copilot sends the LLM:
+
+- The failing object's DDL and the errors Migration Portal reported for it
+- The source dialect and the source and target versions
+- The hint the person wrote, if any
+- Reference text Migration Copilot retrieves from its own knowledge base
+
+No table data is sent. The search of the knowledge base stays on the control plane host, because its embeddings model comes with Migration Copilot.
+
+Where the request goes depends on where the chat model runs. A third-party model receives it over the internet. A self-hosted model keeps it in your network.
+
+Migration Copilot keeps each request, with its DDL, in its own database. Treat that database as sensitive.
+
+## Choosing where the model runs
+
+Migration Copilot uses two models:
+
+- The embeddings model searches Migration Copilot's knowledge base for migration guidance that matches the failing object. It comes with Migration Copilot and runs on the control plane host. You don't configure it.
+- The chat model writes and checks the fix. You choose it. Migration Copilot talks to it through an API compatible with the OpenAI chat completions API.
+
+The chat model must support structured output (the `json_schema` response format) and a context of at least 16,000 tokens, and it must answer one call within 60 seconds by default.
+
+### Third-party model
+
+**Workflow:** Migration Copilot sends each request over the internet to a cloud vendor you choose, such as OpenAI or Azure OpenAI. The vendor's model makes the fix.
+
+**Benefits:** You get capable, maintained models without running any AI infrastructure.
+
+**Considerations:** The control plane needs internet access to the vendor. Depending on your agreement with the vendor, the vendor might store the data you send. The vendor charges per request.
+
+### Self-hosted model
+
+**Workflow:** Migration Copilot sends each request to a model you run in your own network, behind an OpenAI-compatible endpoint (for example, vLLM, Ollama, or NVIDIA NIM).
+
+**Benefits:** No DDL leaves your network, and the control plane host needs no internet access for the AI fix. Suited to air-gapped environments and strict compliance requirements.
+
+**Considerations:** You run and size the model infrastructure, usually on GPUs, and need AI expertise to operate it. Self-hosted models lack the content filtering and safeguards that third-party vendors provide, so the responsibility for unsafe output is yours.
+
+## Before you start
+
+- Migration Copilot is installed and its database is created. See [Installing the control plane](../install/installing-control-plane#configure-and-start-migration-copilot).
+- You have the credentials or the endpoint of the chat model you chose.
+
+<!-- TODO(eng): the settings file and the fixed embeddings model follow migration-copilot-packaging branch MS-226 (unmerged on 8 Dec 2026). Confirm when it merges. -->
+
+Migration Copilot reads its settings from `/etc/sysconfig/edb/migration-copilot/migration-copilot.conf`. The file has a commented-out block for each kind of chat model. Uncomment one and fill it in. After you change the file, restart Migration Copilot:
+
+```shell
+sudo systemctl restart edb-migration-copilot
+```
+
+If a setting is missing or wrong, Migration Copilot doesn't start, and `journalctl -u edb-migration-copilot` names the setting.
+
+## Configuring a third-party model
+
+Set `AI_VENDOR` and the vendor's credentials in `migration-copilot.conf`.
+
+### OpenAI
+
+```ini
+AI_VENDOR="OPENAI"
+OPENAI_API_KEY="<API key>"
+OPENAI_ORG_ID="<organization ID>"
+RAGCHEW_DEFAULT_CHAT_MODEL="gpt-5.2"
+```
+
+Both `OPENAI_API_KEY` and `OPENAI_ORG_ID` are required.
+
+### Azure OpenAI
+
+```ini
+AI_VENDOR="AZURE_OPENAI"
+AZURE_OPENAI_ENDPOINT="https://<resource>.openai.azure.com/"
+AZURE_OPENAI_API_KEY="<API key>"
+RAGCHEW_DEFAULT_CHAT_MODEL="<chat deployment name>"
+```
+
+With Azure OpenAI, `RAGCHEW_DEFAULT_CHAT_MODEL` is the name of a chat deployment in your Azure OpenAI resource. Migration Copilot uses the Azure OpenAI API version 2024-10-21.
+
+<!-- TODO(eng): Confirm the recommended chat model for the preview. Copilot's default chat model is gpt-5.2. -->
+
+### Other OpenAI-compatible vendors
+
+For a model of another vendor, use the vendor's OpenAI-compatible API, or a gateway that offers one. Set `AI_VENDOR="OPENAI_COMPATIBLE"` and its URL, as for a [self-hosted model](#configuring-a-self-hosted-model).
+
+### Allowing the AI fix in sovereign mode
+
+A third-party model is outside your network, so declare it and allow it:
+
+1.  In Migration Portal's `application-dms.properties`, declare that the AI fix sends data to the internet:
+
+    ```ini
+    dms.studio-plugin.ai-fix.egress=internet
+    ```
+
+1.  In `/etc/sysconfig/edb/migration-studio/migration-studio.conf`, allow the AI fix by its ID:
+
+    ```ini
+    STUDIO_ALLOW_INTERNET_PLUGINS="edb.mp.ai.fix"
+    ```
+
+1.  Restart Migration Portal and Migration Studio.
+
+Without the second setting, Migration Studio refuses the AI fix. See [Choosing the sovereign posture](control-plane#choosing-the-sovereign-posture).
+
+## Configuring a self-hosted model
+
+!!! warning
+There are significant safety implications to consider when you use a self-hosted model. Models from third-party vendors like OpenAI and Azure OpenAI include content filtering and other safeguards designed to reduce the risk of unsafe output. When you host the model yourself, these protections aren't present, and you bear responsibility for the risks and potential liability of any unsafe behavior.
+!!!
+
+Point Migration Copilot at your model's OpenAI-compatible endpoint:
+
+```ini
+AI_VENDOR="OPENAI_COMPATIBLE"
+RAGCHEW_OPENAI_API_BASE="http://<model-host>:<port>/v1"
+OPENAI_API_KEY="<API key, or empty if the endpoint needs none>"
+RAGCHEW_DEFAULT_CHAT_MODEL="<model name, as the endpoint's /v1/models lists it>"
+```
+
+| Setting | Description |
+|---|---|
+| `AI_VENDOR` | `OPENAI_COMPATIBLE` for any OpenAI-compatible server, or `NIM` for NVIDIA NIM. |
+| `RAGCHEW_OPENAI_API_BASE` | The endpoint's base URL. Required. |
+| `OPENAI_API_KEY` | The key the endpoint expects. Migration Copilot uses OpenAI-compatible APIs for every model, which is why the name contains `OPENAI`. |
+| `RAGCHEW_DEFAULT_CHAT_MODEL` | The chat model to use. |
+| `RAGCHEW_CHAT_MODEL_PROFILE` | `default`, or `llama3` for chat models of the Llama 3 family. Adjusts the prompt rules and parameters to the model. |
+
+Leave `dms.studio-plugin.ai-fix.egress` at its default, `local-network`, in Migration Portal. Migration Studio's sovereign mode then accepts the AI fix with no further setting.
+
+
+## Setting costs and limits
+
+Migration Copilot estimates the cost of each fix from a price list, and Migration Studio counts that cost against the journey's approved budget.
+
+| Setting | Where | Default | Description |
+|---|---|---|---|
+| `RAGCHEW_MODEL_PRICING` | `migration-copilot.conf` | Current OpenAI models | Price per 1,000,000 tokens by model name, as JSON, for example `{"my-model": {"input": 0.5, "output": 1.5}}`. Add your model, or fixes report no cost and Migration Studio counts each one at its estimate. |
+| `RAGCHEW_DDL_REPAIR_TIMEOUT_SECONDS` | `migration-copilot.conf` | `150` | The longest one fix can take. Keep it below Migration Portal's `dms.ai-fix.read-timeout-seconds`. |
+| `RAGCHEW_DDL_REPAIR_LLM_CALL_TIMEOUT_SECONDS` | `migration-copilot.conf` | `60` | The longest one call of the chat model can take. A fix makes several calls. |
+| `RAGCHEW_DDL_REPAIR_MAX_TOKENS` | `migration-copilot.conf` | `4096` | The most tokens the model can return for one call of a fix. |
+| `MP_AI_FIX_BUDGET_USD` | `migration-studio.conf` | `20` | The budget, in US dollars, that each spend approval for a journey's AI fixes asks an admin for. |
+| `MP_AI_FIX_DEFAULT_COST_USD` | `migration-studio.conf` | `0.05` | What one fix is expected to cost when nothing better is known. |
+| `dms.studio-plugin.ai-fix.estimate-usd` | `application-dms.properties` | `0.05` | The estimate of one fix that the AI fix reports to Migration Studio. |
+
+`LLM_JOURNEY_BUDGET_USD` in `migration-studio.conf` doesn't apply to the AI fix.
+
+<!-- TODO(eng): LLM_JOURNEY_BUDGET_USD is read only by core/llm-cycle.ts, the LLM cycle of spec 10, which is inert (no plugin runs it). The AI fix budget is MP_AI_FIX_BUDGET_USD (core/ai-fix.ts), which the packaged migration-studio.conf doesn't list. Add MP_AI_FIX_BUDGET_USD to the packaged file and drop LLM_JOURNEY_BUDGET_USD. -->
+
+## Connecting Migration Portal to Migration Copilot
+
+Migration Portal calls Migration Copilot for each AI fix. Migration Portal's package already connects it to Migration Copilot on the same host, so a default installation doesn't change these settings. To change one, set it in `/etc/sysconfig/edb/migration-portal/application-dms.properties`, then restart Migration Portal with `sudo systemctl restart edb-migration-portal`:
+
+| Setting | Default | Description |
+|---|---|---|
+| `spring.ragchew.url` | `http://127.0.0.1:8075` | Migration Copilot's URL. |
+| `dms.ai-fix.enabled` | `true` | Set to `false` to turn off the AI fix. |
+| `dms.ai-fix.read-timeout-seconds` | `240` | How long Migration Portal waits for one fix. Keep it below 300 seconds, the longest Migration Studio waits for a fix. |
+| `dms.studio-plugin.ai-fix.egress` | `local-network` | What the AI fix declares to Migration Studio: `local-network` or `internet`. |
+
+`migration-studio-setup` already connects Migration Studio to the AI fix endpoint, `http://127.0.0.1:9090/plugins/mp-ai-fix`.
+
+## Checking the connection
+
+Migration Copilot listens on port `8075`, and its embeddings server on port `11435`. Check that both are up, which calls no model:
+
+```shell
+curl -s http://127.0.0.1:8075/ready
+curl -s http://127.0.0.1:11435/health
+```
+
+To check the chat model too, ask Migration Copilot for its health:
+
+```shell
+curl -s http://127.0.0.1:8075/health/
+```
+
+The answer reports the chat model, the embeddings model, and the database separately. Each check calls the chat model and costs a request, so don't point monitoring at it. Use `/ready` instead.
+
+The logs are in `journalctl -u edb-migration-copilot` and `journalctl -u edb-migration-copilot-embeddings`.
+
+In Migration Studio, the AI fix is available when the page of a failing object offers it. If Migration Studio can't reach the AI fix, or the AI fix is turned off, failing objects don't offer it.
+
+## Turning off the AI fix
+
+To turn off the AI fix, set `dms.ai-fix.enabled=false` in Migration Portal's `/etc/sysconfig/edb/migration-portal/application-dms.properties`, and restart Migration Portal:
+
+```shell
+sudo systemctl restart edb-migration-portal
+```
+
+Failing objects in Migration Studio then no longer offer the AI fix.
+
+People can still edit a failing object's DDL by hand and reassess it.

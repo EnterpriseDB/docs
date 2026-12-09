@@ -1,0 +1,212 @@
+---
+title: Preparing a SQL Server source database
+navTitle: SQL Server source
+description: Enable change data capture, start SQL Server Agent, and create the login the DMS agent needs to read and stream a SQL Server source.
+deepToC: true
+---
+
+Prepare a SQL Server source so the DMS agent can extract its schema, read a snapshot of the data, and stream the changes made during the migration.
+
+The DMS agent streams changes from the change tables that SQL Server's own change data capture (CDC) fills. It doesn't read the transaction log directly. So CDC must be enabled, and SQL Server Agent must run the capture jobs.
+
+What you need depends on the journey:
+
+-   **Snapshot and streaming** (the **Database migration with EDB DMS** template): complete all the preparation steps.
+-   **Snapshot only** (the **Database migration with EDB DMS, snapshot only** template): enable CDC on the database, but not on the tables. See [Snapshot only](#snapshot-only).
+
+For the SQL Server versions you can migrate from, see [Supported versions](../planning/supported-versions).
+
+## Supported editions
+
+Use a SQL Server edition that supports CDC and runs SQL Server Agent, for example Enterprise, Standard, or Developer edition.
+
+-   SQL Server Express doesn't support CDC and has no SQL Server Agent. It can't be the source of a streaming migration.
+-   Azure SQL Edge can't run the CDC functions the stream calls on every poll. It can't be the source of a streaming migration.
+
+<!-- TODO(eng): managed SQL Server services (Azure SQL Managed Instance, Azure SQL Database, Amazon RDS for SQL Server) weren't tested with the combined-mode agent. RDS enables CDC with msdb.dbo.rds_cdc_enable_db instead of sys.sp_cdc_enable_db, and Azure SQL Database has no SQL Server Agent. Confirm which managed services the preview supports. -->
+
+## Before you start
+
+Collect:
+
+-   The host name and port of the SQL Server instance, and the name of the database to migrate. The DMS agent connects to one database, which you set as the source `catalog` in `migration.yaml`.
+-   The schemas and tables to migrate.
+-   A login in the `sysadmin` server role, to enable CDC on the database, and a user in the `db_owner` database role, to enable CDC on the tables.
+
+Run the statements with `sqlcmd`, SQL Server Management Studio, or a similar client.
+
+## Start SQL Server Agent
+
+!!!note Snapshot and streaming only
+A snapshot-only journey reads no change tables.
+!!!
+
+Enabling CDC creates a capture job and a cleanup job, which SQL Server Agent runs. If SQL Server Agent isn't running, enabling CDC still succeeds, but the change tables stay empty and the migration streams no changes.
+
+Start SQL Server Agent and set it to start automatically. On Linux, enable it with `mssql-conf`:
+
+```shell
+sudo /opt/mssql/bin/mssql-conf set sqlagent.enabled true
+sudo systemctl restart mssql-server
+```
+
+In a SQL Server container, set the environment variable `MSSQL_AGENT_ENABLED=true`.
+
+Check that it's running:
+
+```sql
+SELECT servicename, status_desc
+FROM sys.dm_server_services
+WHERE servicename LIKE 'SQL Server Agent%';
+```
+
+`status_desc` must be `Running`. SQL Server Agent starts after the database engine accepts connections, so check again if you just started the instance.
+
+## Enable CDC on the database
+
+Enable CDC on the database to migrate, as a member of the `sysadmin` server role:
+
+```sql
+USE [<DATABASE_NAME>];
+EXEC sys.sp_cdc_enable_db;
+```
+
+Check it:
+
+```sql
+SELECT name, is_cdc_enabled FROM sys.databases WHERE name = '<DATABASE_NAME>';
+```
+
+## Enable CDC on the tables
+
+!!!note Snapshot and streaming only
+A snapshot-only journey doesn't need CDC on the tables.
+!!!
+
+Enable CDC on every table to migrate, before the migration starts. The DMS agent finds the tables to stream through their capture instances. A table you enable after the migration starts isn't picked up by that migration.
+
+```sql
+USE [<DATABASE_NAME>];
+EXEC sys.sp_cdc_enable_table
+    @source_schema = N'<SCHEMA_NAME>',
+    @source_name   = N'<TABLE_NAME>',
+    @role_name     = NULL,
+    @supports_net_changes = 0;
+```
+
+Where:
+
+-   `<SCHEMA_NAME>` and `<TABLE_NAME>` name a table to migrate.
+-   `@role_name = NULL` creates no gating role, so any user with `SELECT` on the change tables can read them. If you name a role instead, add the migration user to it.
+
+Enable CDC on a table after it has its final primary key, so the change table matches the key.
+
+Check which tables have CDC:
+
+```sql
+SELECT s.name AS schema_name, t.name AS table_name, t.is_tracked_by_cdc
+FROM sys.tables t
+JOIN sys.schemas s ON s.schema_id = t.schema_id
+WHERE t.is_ms_shipped = 0
+ORDER BY 1, 2;
+```
+
+SQL Server can't capture changes for some tables, for example memory-optimized tables, and `sys.sp_cdc_enable_table` reports the reason. Leave those tables out of a streaming migration, or move the database with a snapshot-only journey.
+
+### Allow large LOB values
+
+By default, SQL Server limits a large object (LOB) value written to a captured column in one `INSERT` or `UPDATE` to 65,536 bytes, and rejects a statement that writes a larger value. Once CDC is on, your application's writes of larger values fail. If the migrated tables hold larger LOB values, remove the limit before you enable CDC on the tables:
+
+```sql
+EXEC sys.sp_configure N'max text repl size', -1;
+RECONFIGURE;
+```
+
+### Check the CDC retention
+
+The CDC cleanup job deletes change rows older than its retention, 3 days (4320 minutes) by default. If a streaming migration is stopped for longer than the retention, the changes it hasn't read yet are lost. Check the retention and raise it if you expect long pauses:
+
+```sql
+SELECT job_type, retention FROM msdb.dbo.cdc_jobs;
+```
+
+## Create the migration login
+
+The DMS agent connects to the source with one login for all its work: schema extraction, snapshot, streaming, and comparison.
+
+```sql
+CREATE LOGIN <MIGRATION_LOGIN> WITH PASSWORD = '<MIGRATION_LOGIN_PASSWORD>';
+USE [<DATABASE_NAME>];
+CREATE USER <MIGRATION_LOGIN> FOR LOGIN <MIGRATION_LOGIN>;
+```
+
+The simplest grant is the `db_owner` role on the source database, which covers everything the agent reads in the database. `db_owner` doesn't include server-level permissions, so also grant `VIEW SERVER STATE`:
+
+```sql
+ALTER ROLE db_owner ADD MEMBER <MIGRATION_LOGIN>;
+USE [master];
+GRANT VIEW SERVER STATE TO <MIGRATION_LOGIN>;
+```
+
+If your security policy doesn't allow `db_owner`, grant the narrower set instead:
+
+```sql
+USE [<DATABASE_NAME>];
+-- read the migrated tables and the CDC change tables
+ALTER ROLE db_datareader ADD MEMBER <MIGRATION_LOGIN>;
+GRANT SELECT ON SCHEMA::cdc TO <MIGRATION_LOGIN>;
+-- read the object definitions for schema extraction
+GRANT VIEW DEFINITION TO <MIGRATION_LOGIN>;
+USE [master];
+-- server state the DMS agent checks
+GRANT VIEW SERVER STATE TO <MIGRATION_LOGIN>;
+```
+
+| Privilege | Used for |
+|---|---|
+| `SELECT` on the migrated tables | Snapshot, comparison, and control queries |
+| `SELECT` on the `cdc` schema | Reading the change tables while streaming |
+| `VIEW DEFINITION` | Schema extraction. Without it, SQL Server hides the objects the login has no rights on, so the extracted schema is incomplete without an error. A `DENY VIEW DEFINITION` on a schema hides that schema's objects the same way. |
+| `VIEW SERVER STATE` | The DMS agent's server-level checks while streaming |
+
+<!-- TODO(eng): the narrower set follows the agent's docs/sqlserver-source-runbook.md (Debezium's documented requirements) plus VIEW DEFINITION for SqlServerDdlExtractor / the census (dms-coverage.md). The end-to-end demos (migration-studio-cp, sqlserver-*) connect as sa, so the narrower set wasn't run end to end in combined mode. Also confirm whether VIEW DATABASE STATE is needed, as the brief suggests. -->
+
+### Snapshot only
+
+A snapshot-only migration reads the tables and the database-level CDC metadata. Grant `SELECT` on the migrated tables and on the `cdc` schema, and `VIEW DEFINITION` for the schema extraction. `db_datareader` covers both `SELECT` grants.
+
+<!-- TODO(eng): SQL Server snapshot-only requirements are unverified live, including whether SQL Server Agent must be running (the snapshot offset comes from sys.fn_cdc_get_max_lsn(), which the capture job feeds). Debezium's SqlServerSnapshotChangeEventSource reads cdc.change_tables / cdc.captured_columns in readTableStructure and sys.fn_cdc_get_max_lsn() for the offset, and the cdc schema exists only after sys.sp_cdc_enable_db, so database-level CDC is probably required even with snapshot.mode=initial_only (snapshot-only-journey-plan.md). Confirm on a database where sp_cdc_enable_db was never run, and whether SQL Server Express (no Agent) works for snapshot only. -->
+
+## Schema extraction
+
+During **Assess the source database**, the DMS agent extracts the source schema with Microsoft `sqlpackage`. The login needs `VIEW DEFINITION`.
+
+Install `sqlpackage` on the data plane host and set `schema.sqlpackage.path` in the `agent.config` block of `migration.yaml`. See [Installing the data plane](../install/installing-data-plane#sql-server-sources-sqlpackage) and [Configuring the DMS agent](../configure/dms-agent#sql-server-schema-extraction-with-sqlpackage). Microsoft supports `sqlpackage` on Linux on x86_64 hosts only, so run SQL Server migrations on an x86_64 data plane host.
+
+<!-- TODO(eng): the agent falls back to its JDBC extraction when schema.sqlpackage.path isn't set (SqlServerDdlExtractor). The product direction is sqlpackage only, because Migration Portal and plte are built and tested on sqlpackage output. Remove the fallback, or make a missing sqlpackage an error, before release. Confirm the login privileges sqlpackage extract needs. -->
+
+## Encrypt the connection
+
+The source `sslmode` in `migration.yaml` sets how the DMS agent encrypts its connections to SQL Server:
+
+| `sslmode` | Result |
+|---|---|
+| Not set | Encrypted. The server certificate isn't validated. |
+| `STRICT` | Encrypted. The server certificate and host name are validated. |
+| `WEAK` | Not encrypted. |
+
+To validate the server, use `STRICT` with a server certificate that the data plane host trusts. See [migration.yaml reference](../reference/migration-yaml#source-and-target).
+
+## Caveats
+
+-   **Tables without a key.** The DMS agent uses the primary key as the row key, or a unique index if the table has no primary key. A table with neither is streamed with no key. The agent applies its updates and deletes by matching every column value, but it can't tell a repeated insert from a new row, so an insert delivered twice, for example after a restart, creates a duplicate row. Add a primary key or a unique index to such tables if you can.
+
+-   **Unsupported data types.** The DMS agent rejects tables with `sql_variant` or `hierarchyid` columns. Change the column type on the source, or leave the table out of the migration.
+
+-   **CDC after the migration.** The DMS agent doesn't enable or disable CDC. When you no longer need it, disable it with `sys.sp_cdc_disable_table` and `sys.sp_cdc_disable_db`.
+
+## More information
+
+-   [Debezium SQL Server connector](https://debezium.io/documentation/reference/stable/connectors/sqlserver.html), which the DMS agent uses to stream changes
+-   [Enable and disable change data capture](https://learn.microsoft.com/en-us/sql/relational-databases/track-changes/enable-and-disable-change-data-capture-sql-server)
+-   [Known failures and runtime differences when you migrate from SQL Server](../reference/sql-server-to-postgresql-known-failures)
