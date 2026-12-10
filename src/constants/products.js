@@ -52,8 +52,8 @@ const products = {
     iconName: IconNames.EDB_POSTGRES_AI_LOOP_BLACK,
   },
   pgd: {
-    name: "EDB Postgres Distributed (PGD)",
-    shortName: "EDB Postgres Distributed",
+    name: "EDB Postgres® AI Distributed",
+    shortName: "PG AI Distributed",
     abbreviation: "PGD",
     iconName: IconNames.HIGH_AVAILABILITY,
   },
