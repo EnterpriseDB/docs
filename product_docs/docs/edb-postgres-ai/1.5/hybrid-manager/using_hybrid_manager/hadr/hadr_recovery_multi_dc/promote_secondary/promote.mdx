@@ -23,11 +23,11 @@ You must constantly test and update your organization's DR procedure for it to r
 
 ## Prerequisites
 
--   A standby prepared as described in [Prepare a standby secondary](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery_multi_dc/promote_secondary/prepare_standby/): operator 2.4.0 or later, `upm-velero` 2.0.34 or later, and trust with every location.
+-   A standby prepared as described in [Prepare a standby secondary](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery_multi_dc/promote_secondary/prepare_standby/): operator 2.4.0 or later and trust with every location.
 
 -   The values about the old primary that you recorded: `FROM_FOLDER`, `FROM_SECRET` and, for a `primary-only` promotion, `FROM_LOCATION_ID`.
 
--   edbctl with the `multi-dc` commands, and a `kubectl` context that points at the standby.
+-   edbctl 1.12 or later, which include the `multi-dc` commands, and a `kubectl` context that points at the standby.
 
 ## Choosing the mode
 
@@ -38,9 +38,19 @@ What you lost decides the `--mode` of the promotion, and the mode decides how mu
 | The primary location only. Every other location survives and keeps running its Postgres clusters | `primary-only`, the default | The control plane, and the Postgres clusters that ran in the lost location. The surviving locations keep streaming, so the new primary takes back their running Postgres clusters without a restart or a restore |
 | The primary location and every other location. Only the standby survives | `full` | The control plane, and the Postgres clusters that ran in every lost location. The restored locations come back with streaming disabled, because they're lost |
 
+!!! Important
+With a bucket for each location, as with pairing tokens, you can't restore the Postgres clusters of a lost location into another location, including the new primary. HM restores a cluster only into a location that uses the same bucket as its backups, and refuses the restore otherwise. The backups stay in the lost location's bucket. A cluster with a replica or a data group in a surviving location is still available there and doesn't need a restore. See [Restoring a Postgres cluster into a different location](/edb-postgres-ai/current/hybrid-manager/install/configuration/multi_dc/pairing-token-federation/#restoring-a-postgres-cluster-into-a-different-location).
+!!!
+
 The standby's own location always keeps streaming.
 
-If you lost some of the other locations too, but not all of them, use `full`, and then re-enable streaming on the locations that survived. See [`mode`](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery_operator/#mode).
+If you lost some of the other locations too, but not all of them, use `full`. Every restored location except the standby's comes back with streaming disabled, so re-enable streaming on each location that survived:
+
+```bash
+edbctl disaster-recovery set-location-streaming --id managed-<beacon-location-id> --enable
+```
+
+Until you do, the clusters in that location keep running, but no HM manages them, so do it soon after the promotion. The command needs organization-level permission. See [`mode`](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery_operator/#mode).
 
 ## 1. Confirming that the primary is down
 
@@ -56,7 +66,7 @@ kubectl scale deployment -n edb-hcp-operator-system --replicas=0 \
   edb-hcp-operator-controller-manager edb-hcp-operator-federation-mesh
 ```
 
-Scale both. If you scale only the operator, the primary still answers the other locations, and the promotion stalls. After the promotion, scale the operator back up. The old primary then fences itself.
+Scale both. If you scale only the operator, the primary still answers the other locations, and the promotion stalls. After the promotion, scale the operator back up, which also brings the federation mesh back. The old primary then fences itself. The fence doesn't wait for the mesh.
 
 !!! Note
 A drill that keeps the primary in service can't use a promotion: it claims the old primary's backup folder and fences the old primary. Rehearse with an operator-driven recovery with [`claim: false`](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/hadr_recovery_operator/#claim) instead.
@@ -89,7 +99,7 @@ edbctl multi-dc promote \
 
 <Tab title="full">
 
-Recovers the primary location and all the other locations. The command doesn't take `--from-location-id`:
+Recovers the primary location and all the other locations. `--from-location-id` is optional, and names the parked Secrets:
 
 ```bash
 edbctl multi-dc promote \
@@ -102,7 +112,7 @@ edbctl multi-dc promote \
 </Tab>
 </TabContainer>
 
-The command runs its checks before it changes anything, and reports every failure together. For example, it refuses to promote an HM that isn't a secondary, when another takeover is already recorded, when the folder or location you gave is the standby's own, when the Secret doesn't exist, or when the standby is still applying a change. `--force` can't skip these checks. It turns only two other checks into warnings: the standby is superseded, or its trust with another location is missing or unverifiable.
+The command runs its checks before it changes anything, and reports every failure together. For example, it refuses to promote an HM that isn't a secondary, when another takeover is already recorded, when the folder or location you gave is the standby's own, when the Secret doesn't exist, or when the standby is still applying a change. The dry run doesn't compare the scenarios with the old primary's or test the bucket credentials. The operator runs those checks only in a real takeover. `--force` can't skip these checks. It turns only two other checks into warnings: the standby is superseded, or its trust with another location is missing or unverifiable.
 
 ## 3. Promoting the standby secondary
 
@@ -149,13 +159,15 @@ kubectl get hcp edbpgai \
   -o jsonpath='{range .status.federationMeshSweep.peers[*]}{.domain} answered={.answered} primary={.primaryDomain} epoch={.epoch}{"\n"}{end}'
 ```
 
-List the locations. The `Location` of each lost location is back with streaming disabled, and the surviving locations show recent heartbeats:
+List the locations. The Streaming column shows `Disabled` for each lost location, and the surviving locations show recent heartbeats:
 
 ```bash
-kubectl get locations.beacon.enterprisedb.com -A
+edbctl location list
 ```
 
-The `Location` of each lost location also needs the status that the backup recorded for it. Without it, HM can't restore that location's Postgres clusters into another location. The capabilities are set, and the location reads as unresponsive:
+After a promotion, edbctl needs an access key from the old primary. The promotion restores the old primary's users and access keys, so a key that you created on the standby stops working and returns a 401 error.
+
+The `Location` of each lost location also needs the status that the backup recorded for it. Without it, HM can't restore that location's Postgres clusters into another location. `<lost-location>` is the name of the lost location's `Location` resource: `managed-` followed by its `beacon_location_id`. For the old primary, that's `managed-` followed by `FROM_LOCATION_ID`. The capabilities are set, and the location reads as unresponsive:
 
 ```bash
 kubectl get location <lost-location> -n edb-system \
@@ -175,7 +187,11 @@ Before you restore them, clear what HM still holds about each cluster, replica a
 If the lost location was cut off rather than destroyed, as in a network partition or a drill, its clusters can still be running, and no HM manages them. Drop the lost location's PGD nodes before you add a PGD data group.
 
 !!! Warning
-If the lost location can come back, restore a copy of a cluster from its backups into another location that uses the same object storage bucket, and don't delete the original. Deleting the original completes only on this HM and never reaches the lost location, so when that location rejoins, no HM manages the original. If you keep it, it comes back under management next to the copy, and you delete the one that you don't keep.
+If the lost location can come back, restore a copy of a cluster from its backups into another location that uses the same object storage bucket. Then decide what to do with the original.
+
+If you delete the original on the new primary, the delete never reaches the lost location. When that location rejoins, the original keeps running there as a plain cluster that still carries an HM finalizer, and no HM manages it.
+
+If you keep the original, it comes back under management next to the copy when the location rejoins and streaming is re-enabled. Delete the one that you don't keep.
 !!!
 
 <RemoveClusters />
@@ -184,7 +200,7 @@ If the lost location can come back, restore a copy of a cluster from its backups
 
 Rebuild the topology you lost, in a surviving location or in a replacement location:
 
--   Restore each cluster you deleted from its most recent backup. See [Restoring clusters](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/cluster_management/manage-clusters/restore-clusters/).
+-   With shared object storage, restore each cluster you deleted from its most recent backup. See [Restoring clusters](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/cluster_management/manage-clusters/restore-clusters/).
 -   Create new replicas for the clusters whose replicas you removed.
 -   Create new data groups for the clusters whose groups you removed. See [Creating data groups](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/cluster_management/create-clusters/data-groups/).
 
@@ -195,8 +211,8 @@ Then configure your identity provider (IdP) on the new primary again. The promot
 The surviving locations switch on their own. Everything else holds the address of the old primary, and stops working until you point it at the new primary:
 
 -   Users of the HM console, who open the new primary's portal domain.
--   edbctl users, who point their credentials at the new primary's portal domain.
--   The EDB Postgres AI agents that monitor databases outside HM, such as [self-managed deployments](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/monitoring/mon_ext_dbs/mon_with_agent/) and [standalone Kubernetes clusters](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/monitoring/mon_ext_dbs/monitoring_ext_k8s_clusters/). Give each agent the address of the new primary instead of the one you gave it when you installed it.
+-   edbctl users, who point their credentials at the new primary's portal domain, with an access key from the old primary.
+-   The EDB Postgres AI agents that monitor databases outside HM, such as [self-managed deployments](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/monitoring/mon_ext_dbs/mon_with_agent/) and [standalone Kubernetes clusters](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/monitoring/mon_ext_dbs/monitoring_ext_k8s_clusters/). The agents don't use the portal domain. Give each agent the new primary's beacon server host, which is the `upm-beacon.server_host` value you set at install, on port 9443. If the new primary exposes HM through NodePorts, give the NodePort as well.
 
 ## Troubleshooting
 
@@ -237,11 +253,11 @@ No fence action runs, and `promote` refuses, even with `--force`. A conflict cle
 
 Of two standbys promoted at once, the one that loses the claim fails at the `Claim` stage, names the winner, and keeps failing. `edbctl multi-dc status` reports it as failed. Demote it.
 
-A takeover with a Secret that has read access only fails at the `Claim` stage with the message `cannot claim the takeover of` the folder. The Secret that `--from-object-store-secret` names needs write access to the old primary's bucket. Fix the Secret's access, demote the standby, and promote it again.
+A takeover with a Secret that has read access only fails at the `Claim` stage with the message `cannot claim the takeover of` the folder. The Secret that `--from-object-store-secret` names needs write access to the old primary's bucket. A failed takeover retries every minute from the stage that failed, so once you fix the access of that Secret, the next retry claims the folder, and you don't need to demote and promote again. To use a different Secret, demote the standby and promote it again with the new name.
 
 ### The status of the lost location is empty
 
-If the lost location's `Location` has no status, HM refuses to restore that location's Postgres clusters elsewhere with the message `cannot verify the source and target locations resolve to the same object storage bucket`. Velero leaves the status empty when `upm-velero` is older than 2.0.34, when the `Location` already existed on the standby, or when Velero failed to write it. Copy the status back from the backup that the takeover restored:
+If the lost location's `Location` has no status, HM refuses to restore that location's Postgres clusters elsewhere with the message `cannot verify the source and target locations resolve to the same object storage bucket`. Velero leaves the status empty when the `Location` already existed on the standby, or when Velero failed to write it. Copy the status back from the backup that the takeover restored:
 
 ```bash
 backup=$(kubectl get hcp edbpgai -o jsonpath='{.status.recovery.sourceBackup}')
@@ -256,6 +272,10 @@ kubectl patch location <lost-location> -n edb-system --subresource=status \
 ### Adding a PGD data group hangs
 
 If you add a PGD data group while the lost location's PGD nodes are still members of their groups, adding it hangs at `Waiting for physical join`, because the lost location never receives the new group's services. Drop the lost location's PGD nodes first, as described in [Removing the Postgres clusters, replicas and groups that ran in the lost location](#6-removing-the-postgres-clusters-replicas-and-groups-that-ran-in-the-lost-location).
+
+### A restore is refused because the buckets differ
+
+HM refuses a restore with `cannot restore into a different Location whose object storage bucket differs from the source cluster's`. HM restores a cluster only into a location whose object storage secret describes the same bucket as the cluster's backups: the same provider, bucket name and region. With a bucket for each location, the restore is always refused. With shared object storage, make the object storage secret of every location describe the bucket the same way, including its region. On GCP, `location_id` is the region of the bucket, not of the location.
 
 ### A client still points at the old primary
 
