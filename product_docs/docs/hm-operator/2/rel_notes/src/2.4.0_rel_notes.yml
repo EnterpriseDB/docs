@@ -1,0 +1,187 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/EnterpriseDB/docs/refs/heads/develop/tools/automation/generators/relgen/relnote-schema.json
+product: Hybrid Manager operator
+version: 2.4.0
+# REVIEW: This is the date of the v2.4.0 tag, which is only a placeholder. The
+# date we publish is the date the operator is promoted to production in Lantern
+# (https://lantern.edb.dev/release/foundation/container-releases), which hasn't
+# happened yet. A reviewer must set the published date and delete this comment.
+# Also: git wasn't available in the environment this draft was written in, so
+# the tag date below is inferred from the newest dated content in the release
+# checkout (source/TRIGGER_BUILD, 2026-11-18). Confirm it with
+# `git log -1 --format=%cs v2.4.0` before publishing.
+date: 18 November 2026
+intro: |
+  Version 2.4.0 refuses an edit that moves `spec.version` back to an older Hybrid Manager (HM) version unless you confirm it, and tightens disaster recovery: a recovery is refused when this HM doesn't run every scenario the one it recovers from ran, every stage restores from one full backup, and the recovered state is backed up before the recovery completes. A deployment held by preflight is now reported in a condition on the `HybridControlPlane`, and HM 1.5 and later keep their `kapp-controller` app records in `edb-system`.
+highlights: |
+  - **Changing `spec.version` to an older Hybrid Manager version is refused.** An older version can undo state a newer one wrote, so the operator rejects the edit at admission instead of starting the downgrade. A pipeline that re-applies a manifest pinned to an earlier version now fails until the version is corrected, or the downgrade is confirmed with an annotation for a support-led rollback.
+
+  - **A recovery is refused unless this Hybrid Manager runs every scenario the one it recovers from ran.** A recovery restores every scenario's data, but only the scenarios this installation runs come back as features, so preflight stops the recovery before anything is claimed. Recovering from a folder that an earlier operator wrote records no scenarios at all, so those recoveries need `spec.recoveryFrom.preflight.allowMissingScenarios`.
+
+  - **The operator moves Hybrid Manager's `kapp-controller` app records to `edb-system` for HM 1.5 and later.** It happens automatically on the first reconcile after you upgrade the operator, and no deployed resource is touched. An app that ends up recorded in both `default` and `edb-system` under different ownership stops every deploy until you delete one of the two records.
+
+  - **A recovery now takes a Velero backup of the recovered state before it completes.** Until that backup exists, the recovered installation's own folder holds nothing of what the recovery restored. Recoveries take longer to reach `Completed`, and the object storage needs room for one more full backup.
+relnotes:
+- relnote: |
+    A downgrade of `spec.version` is refused
+  details: |
+    An update that changes `spec.version` to an older Hybrid Manager version than the installed one is now rejected at admission, because an older version can undo state a newer one wrote: retired scenarios, rewritten configuration, and migrations that don't run backwards. The error names the command that confirms a support-led rollback — `kubectl annotate hybridcontrolplanes.edbpgai.edb.com edbpgai edbpgai.edb.com/confirm-downgrade=<version> --overwrite` — after which you repeat your change; the operator clears the annotation once that version is settled, so a confirmation doesn't pre-authorize a later downgrade. Long-term support, innovation, and main versions are compared across lines, so `v1.4.6` to `v2026.7.0` is an upgrade and `v2026.7.0` to `v1.4.6` a downgrade, while a pair the release cycles don't order, such as `v1.6.0` and `v2027.1.0`, is allowed with a warning. A change involving a version that is empty, doesn't parse, or is a development build is allowed as before.
+  jira: UPM-141600
+  addresses:
+  type: Change
+  impact: Highest
+
+- relnote: |
+    Preflight checks the scenarios the Hybrid Manager being recovered ran
+  details: |
+    A recovery now fails preflight when this Hybrid Manager doesn't run every scenario the installation it recovers from ran, reported as `RecoveryScenariosChecker` under the `Preflight`'s `status.initializationChecks` with the missing names. A recovery restores every scenario's data, because the internal databases all live in the system database it recovers whole, but only the scenarios this Hybrid Manager runs come back as features — so the check refuses before anything is claimed rather than leaving a takeover stalled part-way. Add the missing scenarios to `spec.scenarios`, or set `spec.recoveryFrom.preflight.allowMissingScenarios: true` to recover without them: their features stay off until you add them, and the waived failure is recorded in `status.recovery.ignoredPreflightFailures`. An object storage folder written by an earlier operator records no scenarios, so recovering from one fails this check until you set that field.
+  jira: UPM-140976
+  addresses:
+  type: Change
+  impact: High
+
+- relnote: |
+    Hybrid Manager's `kapp-controller` app records live in `edb-system`
+  details: |
+    For Hybrid Manager 1.5 and later, the operator keeps the `kapp-controller` app records of Hybrid Manager's components in `edb-system` instead of `default`, and moves the records an earlier operator left behind on its first reconcile after you upgrade. Only records the operator owns are moved, `kapp` tracks the resources of an app through a label the record carries, so no deployed resource is touched, and the operator records a `KappAppRecordsMoved` event. If an app is recorded in both namespaces under different ownership, nothing is deployed: the installation goes to phase `Failed` with a `KappAppRecordsConflict` warning that names the apps and tells you to keep the record that owns the deployed resources — find them with `kubectl get <kind> -l kapp.k14s.io/app=<labelValue>` — and delete the other. Records never move back, so an installation whose records have reached `edb-system` keeps using it whatever `spec.version` says. Objects a component renders without a namespace of their own, such as its values `ConfigMap`, now land in the operator's namespace explicitly instead of wherever the deploy happened to run from.
+  jira:
+    - UPM-140665
+    - UPM-141639
+  addresses:
+  type: Change
+  impact: High
+
+- relnote: |
+    A deployment held by preflight is reported in a `PreflightPassed` condition
+  details: |
+    While preflight holds a new generation of the `HybridControlPlane`, the operator now reports it in a `PreflightPassed` condition whose `observedGeneration` is the held generation, so a deployment waiting on a missing or invalid secret no longer looks like one that has finished. The condition is `False` with reason `ChecksFailed` and a message naming the failing checks, `Unknown` with `ChecksRunning` while they run or while the results belong to an earlier generation, and `True` with `ChecksPassed`, or with `NoChecks` where the Hybrid Manager version has no secret requirements. Read it with `kubectl describe hybridcontrolplane edbpgai`; as before, `status.phase`, `status.message`, and `status.observedGeneration` stay as the last deployed generation left them. A change to `spec.componentsParameters` alone doesn't re-run the checks, so the condition stays `True` for that change.
+  jira: UPM-141627
+  addresses:
+  type: Enhancement
+  impact: High
+
+- relnote: |
+    New installations put the Istio gateway in `edb-system`
+  details: |
+    When you create a `HybridControlPlane` for a Hybrid Manager version whose manifests read the parameter — 1.5 and later — the operator sets `spec.globalParameters.istio_gw_namespace` to `edb-system`, so a fresh installation's Istio gateway, and the load balancer in front of it, land there instead of in `istio-system`. Check that firewall rules, DNS, and certificates that name the gateway's namespace match on a new installation. An installation that already exists, or one created on an earlier version, is left without the parameter and keeps its gateway where it is, including across the upgrade to 1.5. A value you set yourself is honored, and once the parameter is set the operator carries it forward when an update omits it, so the gateway is never moved by accident.
+  jira:
+    - UPM-140975
+    - UPM-141238
+  addresses:
+  type: Change
+  impact: Medium
+
+- relnote: |
+    A recovery backs up the recovered state before it completes
+  details: |
+    A recovery now ends with a `TakeBackup` stage, which takes a Velero backup of the recovered control plane and waits for it to complete before the recovery reaches `Completed`. Until that backup exists, this installation's own object storage folder holds no backup of what the recovery restored — a promoted standby holds only the ones it took as a secondary, a fresh recovery none at all — so a failback or a later recovery from the folder would restore none of it. The backup is taken from Hybrid Manager's own schedule, so it is a full backup, and its name is recorded in `status.recovery.takenBackup` before it is created, so a retried pass waits on the same backup rather than taking another.
+  jira: UPM-141363
+  addresses:
+  type: Feature
+  impact: Medium
+
+- relnote: |
+    An installation fails preflight when Velero's `default` locations already exist
+  details: |
+    Before Hybrid Manager 1.5, the `upm-velero-config` component deploys its `BackupStorageLocation` and `VolumeSnapshotLocation` as `default` in the `velero` namespace, taking over whatever is already there and pointing your own Velero's default locations at Hybrid Manager's object storage. A first installation now fails preflight when either exists, reported as `ExistingVeleroLocationsChecker` under the `Preflight`'s `status.initializationChecks` with the message `Found existing Velero locations that the installation would overwrite`. Remove those locations, or recreate them under another name, before installing. The check is skipped for Hybrid Manager 1.5 and later, which give their locations names of their own, and when `upm-velero-config` is listed in `spec.disabledComponents`.
+  jira: UPM-141379
+  addresses:
+  type: Change
+  impact: Medium
+
+- relnote: |
+    A recovery could restore from a partial backup, or from several backups
+  details: |
+    Fixed a bug where the stages of a recovery each picked the backup they restored from, so a recovery could bring different parts of the control plane back from different points in time, and could restore from a partial backup — one an administrator took by hand, or one from a schedule of their own covering a few namespaces — leaving a fraction of the control plane behind. The recovery now picks one backup, once: the newest completed backup in the source folder that covers everything, recorded in `status.recovery.sourceBackup` and restored from by every later stage. Newer backups that were passed over are named, with the reason, in the preflight message and the operator log, and a recovery whose source folder holds no full backup fails the stage instead of waiting.
+  jira: UPM-141380
+  addresses:
+  type: Bug Fix
+  impact: Medium
+
+- relnote: |
+    A failed upgrade job was never retried
+  details: |
+    Fixed a bug where an upgrade job that failed, most often by being OOMKilled, blocked its phase indefinitely: the operator saw a job for the version pair and left it alone. The operator now deletes a failed pre-upgrade or post-upgrade job whose container resources differ from the ones the `HybridControlPlane` asks for and runs the phase again, so raising `upgrade_job_memory_limit` after an OOMKill is enough to retry the upgrade. A failed job whose resources match what you ask for is kept, so a failure that resources don't explain isn't retried in a loop.
+  jira: UPM-140711
+  addresses:
+  type: Bug Fix
+  impact: Medium
+
+- relnote: |
+    The in-cluster Hybrid Manager registry on IPv6 and dual-stack clusters
+  details: |
+    Fixed a bug where installing the operator chart with the in-cluster Hybrid Manager registry enabled (`hmRegistry.enabled`) failed on IPv6 and dual-stack clusters, because the job that creates the `HMRegistry` built the Kubernetes API server URL from an unbracketed IPv6 address. No configuration change is needed.
+  jira: UPM-141141
+  addresses:
+  type: Bug Fix
+  impact: Medium
+
+- relnote: |
+    A secondary restarted while its primary was down kept polling it
+  details: |
+    Fixed a bug where a federation member whose operator restarted while the primary was unreachable polled that primary indefinitely instead of looking for the one that took over. A member that has had no successful pull since its process started now counts the discovery threshold of 5 minutes from its first failed pull, so it re-homes onto the surviving primary. A member that pulled successfully before counts from its last success, as it did, so a primary restart is not mistaken for an outage.
+  jira: UPM-141362
+  addresses:
+  type: Bug Fix
+  impact: Medium
+
+- relnote: |
+    Locations restored by a takeover lost their reported capabilities
+  details: |
+    Fixed a bug where a takeover restored the lost site's `Location` resources without their status, so the capabilities and the last heartbeat their agent had reported were lost. Without those capabilities, Hybrid Manager refuses to restore the lost site's clusters into another location, because it can't tell whether the two share an object storage bucket. A `Location` the recovery creates now comes back with its status from the backup, and is marked unresponsive as its agent never reports again; a `Location` already present keeps its live status, and one whose agent is running has its capabilities replaced by its next heartbeat.
+  jira: UPM-140957
+  addresses:
+  type: Bug Fix
+  impact: Medium
+
+- relnote: |
+    The operator runs with a read-only root filesystem
+  details: |
+    The operator's container now runs with `readOnlyRootFilesystem: true`, alongside `allowPrivilegeEscalation: false`, all capabilities dropped, and `runAsNonRoot: true`, and writes the kustomizations it renders to an `emptyDir` volume mounted at `/tmp/kustomizations`. A cluster policy that requires a read-only root filesystem now admits the operator's deployment unchanged. No configuration change is needed.
+  jira: UPM-141021
+  addresses:
+  type: Security
+  impact: Low
+
+# REVIEW: The compatibility matrix needs a row for 2.4.0 in
+# product_docs/docs/hm-operator/2/compatibility_matrix.mdx, giving the
+# long-term support and innovation Hybrid Manager versions that pin this
+# operator version. Neither HM version can be determined from this checkout,
+# so no row is written and that file is untouched. A reviewer must add the row
+# and delete this comment. (2.4.0 adds no value to an enum of `spec.scenarios`
+# — that field has taken its values from the target HM version since 2.3.0 and
+# has no enum — so no "floor rather than recommendation" note applies here.)
+#
+# REVIEW: Left out of these notes deliberately. A reviewer should confirm each,
+# or ask for an entry where it belongs:
+#   - UPM-140649, its revert, and its re-apply ("Remove old observability
+#     components"): in this checkout the old observability components are named
+#     only in the sample and UAT HybridControlPlanes, the deprecated
+#     api/v1alpha1/templates/values.yaml.template, tests, and internal docs. No
+#     Go code or CRD field refers to them, so no user-visible change could be
+#     identified for the three commits taken together. Confirm nothing shipped.
+#   - UPM-141582 ("leave unmanaged beacon records out of DR and demotion"):
+#     disaster recovery and demotion cleanup now skip beacon records marked
+#     unmanaged, such as those a backup import fabricates. Neither that label
+#     nor the command that creates such records appears anywhere in
+#     product_docs, so this isn't announced. Add an entry if it is public by
+#     the time 2.4.0 ships.
+#   - UPM-140626 ("name edbctl multi-dc in the operator's messages and docs"):
+#     the operator's messages now point at an `edbctl multi-dc` command, which
+#     has no page under product_docs/docs/edbctl/1/using/. Left out as not
+#     publicly documented.
+#   - UPM-141456 (image discovery registry providers): documents the existing
+#     `spec.registry.discovery.provider` values `oci`, `cloudsmith`, `gitlab`,
+#     and `jfrog` in the CRD description only, with no behavior change. It does
+#     describe `cloudsmith` as deprecated; if that deprecation is meant to be
+#     announced to customers, it needs a Deprecation entry here.
+#   - `kubectl hcp` plugin changes (UPM-141637, and the plugin side of
+#     UPM-141639): out of scope, the plugin isn't publicly available.
+#   - Sample, UAT, and CI commits with no operator behavior behind them:
+#     MIG-12989, UPM-141393, UPM-140594, UPM-140951, UPM-141247, UPM-141260,
+#     UPM-141666.
+#
+# REVIEW: git wasn't available in the environment this draft was written in, so
+# no commit body or diff could be read. Every classification above rests on the
+# commit subjects plus the 2.4.0 source, Helm chart, and CRDs in this checkout.
+# Please check each entry's file list with `git show --name-only` before
+# publishing, particularly the ones listed as left out.
