@@ -1,0 +1,120 @@
+---
+title: Removing Migration Studio
+navTitle: Removing
+description: Remove the control plane or a data plane host, and see what stays on the host afterward.
+---
+
+Removing Migration Studio uninstalls its packages from a host. It doesn't delete your data: the state databases, your configuration, and the migrations' files on the data plane hosts stay in place, so a later reinstall can reuse them. You delete that data yourself.
+
+## Removing the control plane
+
+1. Stop and disable the services:
+
+   ```shell
+   sudo systemctl disable --now edb-migration-studio dms-apiserver edb-migration-portal edb-migration-copilot edb-migration-copilot-embeddings
+   ```
+
+   Leave out the two `edb-migration-copilot` units if you didn't install Migration Copilot.
+
+1. Remove the packages:
+
+   ```shell
+   sudo dnf remove migration-studio-control-plane edb-migration-studio transporter-rw-service edb-migration-portal 'edb-migration-copilot*'
+   ```
+
+   The command names each component because `dnf remove` keeps a package that was installed on its own, not only as a dependency of `migration-studio-control-plane`. Leave out `'edb-migration-copilot*'` if you didn't install Migration Copilot.
+
+### Cleaning up the control plane host
+
+Removing the packages leaves the following on the host. Remove them only if you need a clean removal.
+
+!!! warning
+Dropping the databases permanently deletes the journeys, approvals, and evidence of every migration on this control plane, and Migration Portal's metadata. You can't recover them.
+!!!
+
+- **The databases.** Removing the packages never touches PostgreSQL, the `studio_cp` state database, Migration Portal's metadata database and its PostgreSQL 19 execution database, or Migration Copilot's database. If you reinstall, Migration Studio starts on the kept database. To remove the data for good, drop the databases and the roles. For `studio_cp`:
+
+  ```shell
+  sudo -u postgres psql -c 'DROP DATABASE studio_cp' -c 'DROP ROLE migration_studio' -c 'DROP ROLE cp_admin'
+  ```
+
+  For Migration Portal's metadata database, on the same PostgreSQL 18 server:
+
+  ```shell
+  sudo -u postgres psql -c 'DROP DATABASE migration_portal' -c 'DROP ROLE migration_portal'
+  ```
+
+  For Migration Copilot's database, if you installed Migration Copilot, with the names you set in `migration-copilot.conf`:
+
+  ```shell
+  sudo -u postgres psql -c 'DROP DATABASE migration_copilot' -c 'DROP ROLE migration_copilot'
+  ```
+
+  Migration Portal's execution database is a separate PostgreSQL 19 cluster. It goes away when you remove the PostgreSQL packages.
+
+- **Your configuration.** A configuration file you changed is kept with the `.rpmsave` suffix, for example `/etc/sysconfig/edb/migration-studio/migration-studio.conf.rpmsave` and `/etc/dms/apiserver.env.rpmsave`. `/etc/sysconfig/edb/migration-studio-control-plane/secrets.env` stays too: it holds the passwords of the database roles. Delete it once you've dropped the roles, and delete the `.rpmsave` files you don't need:
+
+  ```shell
+  sudo rm /etc/sysconfig/edb/migration-studio-control-plane/secrets.env
+  ```
+- **The `enterprisedb` user**, which the Migration Studio package created to run the services. EPAS uses the same user, so leave it in place if EPAS runs on this host. Otherwise, remove it:
+
+  ```shell
+  sudo userdel enterprisedb
+  ```
+
+- **The PostgreSQL servers.** `postgresql18-server` and `postgresql18-contrib` came as recommended packages, and `postgresql19-server` came with Migration Portal for its execution database. If nothing else uses them, remove them:
+
+  ```shell
+  sudo dnf remove postgresql18-server postgresql18-contrib postgresql19-server
+  ```
+
+  A PostgreSQL server that you provided yourself stays as it is. Remove it with your own procedure.
+
+## Removing a data plane host
+
+1. Stop the agents of the migrations on the host. For an agent that runs as a systemd unit:
+
+   ```shell
+   systemctl list-units 'dms-agent-*'
+   sudo systemctl disable --now dms-agent-local-<target resourceId>-<migration name>.service
+   ```
+
+   An agent launched with `--no-systemd` runs as a detached process of the user who launched it. Stop that process.
+
+1. Remove the packages:
+
+   ```shell
+   sudo dnf remove migration-studio-data-plane transporter-rw-service cdcagent
+   ```
+
+   The command names each component because `dnf remove` keeps a package that was installed on its own, not only as a dependency of `migration-studio-data-plane`.
+
+### Cleaning up a data plane host
+
+Removing the packages leaves the following on the host. Remove them only if you need a clean removal.
+
+!!! warning
+Deleting the migrations' files and dropping `edb_dms_state` permanently deletes the extracted schemas, reports, logs, and change-capture positions of the migrations on this host. You can't recover them.
+!!!
+
+- **The agent services** that `dms migrate launch` wrote: `/etc/systemd/system/dms-agent-*.service`, or `~/.config/systemd/user/dms-agent-*.service` for a user other than root. No package owns them. Delete them and reload systemd:
+
+  ```shell
+  sudo rm /etc/systemd/system/dms-agent-*.service
+  sudo systemctl daemon-reload
+  ```
+
+  For a user unit, run `rm ~/.config/systemd/user/dms-agent-*.service` and `systemctl --user daemon-reload` as that user.
+- **The migrations' files** in the home directory of the user that launched them: `~/.dms`, with the extracted schemas, reports, and logs. As that user, delete the directory:
+
+  ```shell
+  rm -r ~/.dms
+  ```
+- **The agent's state on the target server.** The DMS agent keeps its state, such as its change-capture position, in a separate database on the target server, `edb_dms_state`. Your target database itself holds only the migrated objects and rows. When no migration on that target server is left, you can drop `edb_dms_state`:
+
+  ```shell
+  psql -h <target-host> -U <admin-user> -d postgres -c 'DROP DATABASE edb_dms_state'
+  ```
+
+<!-- TODO(eng): Confirm the supported cleanup of edb_dms_state (drop the database, or delete one migration's rows), and of the source (replication slots, publications, CDC objects) after removal, and link the page that documents it. -->
