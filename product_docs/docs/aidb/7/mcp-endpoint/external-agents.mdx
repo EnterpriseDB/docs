@@ -1,0 +1,190 @@
+---
+title: Registering external agents
+navTitle: External agents
+description: Register an MCP client's login as an external agent so the MCP server runs its read-only SQL under a purpose role and records every call as a decision.
+---
+
+An external agent is an outside client, such as an MCP client, that connects to the [MCP server](../mcp-endpoint) with its own Postgres login. When you register that login as an external agent, the MCP server runs each call under a purpose role instead of the login, checks the registration and the roles again on every call, and records every call as a decision.
+
+In the first release, an external agent is read-only and has one tool, `run_sql_query`, which MCP clients see as `execute_sql`.
+
+!!!note
+External agents work on PostgreSQL 18, EPAS 18, and EDB Postgres Extended 18 only. On any other build, the registration functions fail with `external agents require PostgreSQL 18, EPAS 18 or EDB Postgres Extended 18`, and a login that has a registration has every call refused.
+!!!
+
+## Understanding the two roles
+
+An external agent uses two Postgres roles, and each holds very little on its own.
+
+| Role                                   | Held by                          | Holds                                                                                                                         |
+|----------------------------------------|----------------------------------|-------------------------------------------------------------------------------------------------------------------------------|
+| The identity login                     | The outside client               | `LOGIN`, a password, and the `aidb_external_agents` role. It proves who the agent is and can call `aidb.run_tool`. It owns nothing and has no privileges on your data. |
+| The purpose role, a `NOLOGIN` role     | Nobody. AIDB switches to it for each call | The data privileges the agent needs, `USAGE` on schema `aidb`, and `EXECUTE` on `aidb.run_sql_query(text)`.                   |
+
+The identity login is never a member of the purpose role. For each call, AIDB checks that the login is the one registered, then switches to the purpose role for the duration of the statement. Because the login has no data privileges of its own, a client that connects to Postgres directly with the login's password can't read or change your data.
+
+## Setting up an external agent
+
+These steps need four kinds of caller. One person can do several of them.
+
+| Step | Who does it                                                                                      |
+|------|--------------------------------------------------------------------------------------------------|
+| 1, 2 | A database administrator who can create roles and grant privileges                               |
+| 3    | A role administrator, meaning a role that can `GRANT` the purpose role to other roles            |
+| 4    | A member of `aidb_governance`                                                                    |
+| 5    | The MCP client                                                                                   |
+
+1. Create the identity login, and grant it `aidb_external_agents` and nothing else. The grant must have exactly these options:
+
+   ```sql
+   CREATE ROLE agent_login LOGIN PASSWORD '<password>';
+   GRANT aidb_external_agents TO agent_login WITH INHERIT TRUE, SET FALSE, ADMIN FALSE;
+   ```
+
+   Add a `pg_hba.conf` line that checks a password for the login, as for any MCP agent. See [Passwords are always checked](configuring-agent-roles#passwords-are-always-checked). Don't grant the login `aidb_users` or any other role.
+
+1. Create the purpose role, and give it the privileges the agent needs:
+
+   ```sql
+   CREATE ROLE purpose_role NOLOGIN;
+   GRANT USAGE ON SCHEMA aidb TO purpose_role;
+   GRANT EXECUTE ON FUNCTION aidb.run_sql_query(text) TO purpose_role;
+   GRANT USAGE ON SCHEMA demo TO purpose_role;
+   GRANT SELECT ON demo.orders TO purpose_role;
+   ```
+
+   The last two grants are an example. Grant the purpose role whatever read privileges the agent should have. AIDB doesn't check the data privileges of a purpose role.
+
+1. Allow the purpose role for external agents. This adds it to the list of roles that external agents may use, and AIDB refuses the call unless the caller can `GRANT` the purpose role.
+
+   ```sql
+   SELECT aidb_endpoint.allow_external_role('purpose_role');
+   ```
+
+1. Create a purpose for the role and register the agent. Run this as a member of `aidb_governance`.
+
+   ```sql
+   SELECT aidb.create_purpose('orders_reader', 'purpose_role');
+   SELECT aidb.create_external_agent('orders_agent', 'agent_login', 'orders_reader');
+   ```
+
+   `run_sql_query` is the only tool an external agent can be registered for, and it's the default. The registration is checked before it's stored, and a refusal names the role or attribute to remove. See [Understanding refusals](#understanding-refusals).
+
+1. Connect the MCP client to the endpoint with the identity login's username and password. See [Connecting a client](connecting-a-client). A registered login sees one tool, `execute_sql`.
+
+## Calling execute_sql as an external agent
+
+A registered login's `execute_sql` call runs `run_sql_query` under these rules:
+
+- The statement runs as the purpose role, in a read-only subtransaction, with `search_path` set to `pg_catalog, public, pg_temp`. The statement can't write.
+- Utility statements are refused, except `SET LOCAL transaction_read_only = on` and `EXPLAIN (FORMAT JSON)` over a `SELECT`. That blocks `SET ROLE`, `RESET ROLE`, `SET SESSION AUTHORIZATION`, DDL, cursors, and transaction control.
+- AIDB refuses any function that the login, or a role the login is a member of, owns. That includes temporary functions.
+- The result is one JSON array of rows. A result larger than `aidb.tool_result_max_bytes` (8 MiB by default) is refused and returns no rows. See [`aidb.tool_result_max_bytes`](../install/configure#aidbtool_result_max_bytes).
+
+The call returns a result for a successful statement and an error for a refused or failed one. An error carries the SQLSTATE, the denial reason, and the ID of the decision record, for example:
+
+```text
+tool not listed (sqlstate 42501, denial_reason tool_not_listed, decision 2f6c0d1e-...)
+```
+
+## Understanding what is governed
+
+For a registered login, AIDB does the following on every call:
+
+- Checks that the registration is live, that the purpose still resolves to a role, that the purpose role is still on the allow list, and that the login and the purpose role still pass the checks in [Understanding refusals](#understanding-refusals). Roles and grants can change after registration, so these checks don't happen only once.
+- Runs the statement under the purpose role, and nothing else the login controls runs with the purpose role's privileges.
+- Records the call as a decision, allowed or denied, with the agent's kind, its name, and the authenticated identity. See [Decision records](../governance/decision-records).
+
+The following aren't governed:
+
+- The data privileges you give the purpose role. AIDB doesn't check them, so they're the limit of what the agent can read.
+- A decision record is stored only when [telemetry is turned on](../governance/decision-records#turning-records-on).
+- Unregistered logins. The MCP server serves them according to `aidb.mcp_allow_unregistered_agents`. See [MCP server](../mcp-endpoint) and [`aidb.mcp_allow_unregistered_agents`](../install/configure#aidbmcp_allow_unregistered_agents).
+
+A registered login sees only `execute_sql`. It doesn't see catalog tools or AIDB agents.
+
+## Revoking an external agent
+
+To stop an agent, delete its registration and take its purpose role off the allow list:
+
+```sql
+SELECT aidb.delete_external_agent('orders_agent');
+SELECT aidb_endpoint.disallow_external_role('purpose_role');
+```
+
+The registration stays in the registry, marked revoked, so the name and the login can't be reused by a different registration. Calls from the login are refused with `registration_revoked` and recorded. To bring the agent back, run `aidb.update_external_agent('orders_agent')`.
+
+Revoking `aidb_external_agents` from a registered login doesn't make it unregistered. It takes the login out of governance, so its calls fail with `permission denied` on `aidb_endpoint.run_external_agent_tool` before AIDB runs anything, and nothing is recorded. Grant the role again, or delete the registration, to resolve it.
+
+## Using the registration functions
+
+| Function                                                                                                         | Run by                                       | What it does                                                                                                            |
+|------------------------------------------------------------------------------------------------------------------|----------------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
+| `aidb.create_external_agent(name, identity_role, purpose, tools DEFAULT ARRAY['run_sql_query'], description DEFAULT NULL)` | `aidb_governance`                            | Registers a login. Refuses a name or login that already has a registration, including a revoked one.                    |
+| `aidb.update_external_agent(name, identity_role DEFAULT NULL, purpose DEFAULT NULL, tools DEFAULT NULL, description DEFAULT NULL)` | `aidb_governance`                            | Changes a registration. An argument of `NULL` leaves that value alone. Also re-checks the registration and confirms it, and restores a revoked one. |
+| `aidb.delete_external_agent(name, if_exists DEFAULT false)`                                                      | `aidb_governance`                            | Revokes a registration. With `if_exists`, a missing name isn't an error.                                                |
+| `aidb_endpoint.allow_external_role(text)`                                                                         | A role that can `GRANT` the purpose role     | Adds a purpose role to the list of roles external agents may use. Calling it again on a disallowed role allows it again. |
+| `aidb_endpoint.disallow_external_role(text, if_exists boolean DEFAULT false)`                                    | A role that can `GRANT` the purpose role     | Takes a purpose role off the list.                                                                                      |
+
+A login can read its own registration with `SELECT * FROM aidb_endpoint.session_external_agent();`, which returns the agent's name, its state, its purpose, and its tools. Members of `aidb_governance` can read the state of a registration with `aidb_endpoint.external_agent_state(name)`.
+
+## Understanding registration states
+
+| State         | Meaning                                                                                                                   |
+|---------------|---------------------------------------------------------------------------------------------------------------------------|
+| `none`        | The login has no registration. It's an unregistered login.                                                                |
+| `live`        | The login is registered and its calls run.                                                                                |
+| `revoked`     | The registration was deleted. Calls are refused.                                                                          |
+| `unconfirmed` | AIDB can't show that the registered login is the same role that was checked, so calls are refused until a registration function confirms it. |
+
+A registration becomes `unconfirmed` when the login is renamed, or dropped and created again, and when a registration is restored from a dump. Run `aidb.update_external_agent('<name>')` as a member of `aidb_governance` to check the login again and confirm the registration. The list of allowed purpose roles works the same way, and calling `aidb_endpoint.allow_external_role` on an unconfirmed role confirms it. See [Backing up and restoring AIDB](../install/backup-and-restore#restoring-external-agent-registrations).
+
+## Understanding refusals
+
+A registration function that refuses raises SQLSTATE `42501` (`22000` for a missing purpose), and its `DETAIL` reads `reason: <code>`. Each call from a registered login runs the same checks and records the code as the `denial_reason` of the decision. Each message names the role or attribute to change.
+
+### The identity login
+
+| Reason code                       | Refused when                                                                                                                                                      | What clears it                                                                                     |
+|-----------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------|
+| `identity_not_external_agent`     | The login doesn't hold `aidb_external_agents` directly.                                                                                                           | Grant `aidb_external_agents` to the login, as in [Setting up an external agent](#setting-up-an-external-agent). |
+| `identity_is_superuser`           | The login is a superuser.                                                                                                                                         | `ALTER ROLE <login> NOSUPERUSER`, or register a different login.                                   |
+| `identity_has_attribute`          | The login has `BYPASSRLS`, `CREATEDB`, `CREATEROLE`, or `REPLICATION`.                                                                                           | Remove the attribute with `ALTER ROLE`.                                                            |
+| `identity_has_other_membership`   | The login is a member of a role other than `aidb_external_agents`, directly or through a group.                                                                   | Revoke the membership that the message names.                                                      |
+| `identity_grant_options`          | The grant of `aidb_external_agents` isn't `WITH INHERIT TRUE, SET FALSE, ADMIN FALSE`.                                                                            | Revoke the grant and grant it again with those options.                                            |
+| `external_agents_role_is_member`  | `aidb_external_agents` is a member of another role, which every external agent would inherit.                                                                     | Revoke that membership.                                                                            |
+| `identity_can_schedule_jobs`      | pg_cron is installed and the login can run `cron.schedule`, `cron.schedule_in_database`, or `cron.alter_job`.                                                     | Revoke the pg_cron privileges, including any that `PUBLIC` holds.                                  |
+| `identity_has_data_privileges`    | The login owns an object, or holds a privilege on a table, view, sequence, or other relation, directly or through `PUBLIC`. Relations that extensions create count. | Revoke the privilege, or reassign the owned object to another role.                                |
+
+### The purpose role
+
+| Reason code                       | Refused when                                                                                                                                  | What clears it                                                                                    |
+|-----------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------|
+| `allow_not_authorized`            | The caller of `allow_external_role` or `disallow_external_role` can't `GRANT` the purpose role.                                               | Run the function as a role administrator of the purpose role.                                     |
+| `purpose_not_found`               | The purpose doesn't exist.                                                                                                                    | Create it with `aidb.create_purpose`.                                                             |
+| `purpose_role_not_allowed`        | The purpose role isn't on the list, or was disallowed.                                                                                        | Run `aidb_endpoint.allow_external_role`.                                                          |
+| `purpose_role_entry_unconfirmed`  | The entry on the list isn't confirmed, for example after a restore, or because the role was renamed or dropped and created again.             | Run `aidb_endpoint.allow_external_role` again.                                                    |
+| `purpose_role_admin_lost`         | The role that allowed the purpose role can no longer `GRANT` it.                                                                              | Run `aidb_endpoint.allow_external_role` as a current role administrator.                          |
+| `purpose_role_is_superuser`       | The purpose role is a superuser.                                                                                                              | `ALTER ROLE <role> NOSUPERUSER`.                                                                  |
+| `purpose_role_can_login`          | The purpose role can log in.                                                                                                                  | `ALTER ROLE <role> NOLOGIN`.                                                                      |
+| `purpose_role_has_attribute`      | The purpose role has `BYPASSRLS`, `CREATEROLE`, or `REPLICATION`.                                                                             | Remove the attribute with `ALTER ROLE`.                                                           |
+| `purpose_role_has_reserved_role`  | The purpose role is, or is a member of, `aidb_users`, `aidb_admins`, `aidb_governance`, `aidb_otel_writer`, `aidb_external_agents`, or a role created when the cluster was initialized, such as `pg_read_all_data`. | Revoke the membership, or use a different purpose role. |
+| `purpose_role_can_schedule_jobs`  | pg_cron is installed and the purpose role has `USAGE` on schema `cron` and can run `cron.schedule`, `cron.schedule_in_database`, or `cron.alter_job`. | Revoke the pg_cron privileges.                                                                    |
+
+`allow_external_role` also raises a warning, not a refusal, when the purpose role owns `SECURITY DEFINER` functions or views that `PUBLIC` can use, because every external agent could then use them.
+
+### The tools and the call
+
+| Reason code                              | Refused when                                                                                                       | What clears it                                                                                         |
+|------------------------------------------|--------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------|
+| `tool_not_allowed`                       | A registration lists a tool other than `run_sql_query`.                                                            | List only `run_sql_query`.                                                                             |
+| `tool_not_listed`                        | A call names a tool that isn't in the registration's tool list.                                                    | Add the tool to the registration with `aidb.update_external_agent`.                              |
+| `registration_revoked`                   | The registration was deleted.                                                                                      | Run `aidb.update_external_agent` to restore it.                                                        |
+| `registration_unconfirmed`               | The registration isn't confirmed.                                                                                  | Run `aidb.update_external_agent` to check and confirm it.                                              |
+| `in_transaction_block`                   | The call came from inside a transaction block.                                                                     | Call it outside `BEGIN` and `COMMIT`. The MCP server always does.                                      |
+| `isolation_level_not_read_committed`     | The call came from a transaction at `REPEATABLE READ` or `SERIALIZABLE`.                                           | Use `READ COMMITTED`, which is the default. The MCP server always does.                                |
+| `escalation_blocked`                     | The statement tried to switch roles, run a refused utility statement, run a function the login owns, or change the external role list. | Remove that part of the statement.                                                |
+
+## Restoring registrations
+
+A registration restored from a dump starts `unconfirmed`, and so does each entry on the list of allowed purpose roles. Run `aidb.update_external_agent` for each agent and `aidb_endpoint.allow_external_role` for each purpose role that you want to keep. See [Backing up and restoring AIDB](../install/backup-and-restore#restoring-external-agent-registrations).
