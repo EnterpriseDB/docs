@@ -19,6 +19,7 @@ AIDB 7.11.0 includes the following enhancements, changes, and bug fixes:
 | Enhancement | Visio documents: `aidb.parse_document()` and the `ParseDocument` step read Visio `.vsdx` files. They return one part for each page, with the page name, shape text, shape data, and the connections between shapes. Legacy `.vsd` files return an unsupported format error. |
 | Enhancement | Unused permissions: The new `aidb_otel.read_unused_permissions()` function lists the tables and views that an agent's purpose role can access but that the agent didn't use in a time window, so you can find grants to remove. It's available to members of `aidb_governance`. See [Finding unused permissions](../../governance/decision-records#finding-unused-permissions). |
 | Enhancement | Third-party notices: The AIDB packages and the extension image include the licenses of the third-party code they contain. See [Install the package](../../install/install#install-the-package). |
+| Enhancement | External agents: register an MCP client's login as an external agent, and the MCP server runs its read-only `execute_sql` calls under a purpose role you choose and records every call as a decision. External agents work on PostgreSQL 18, EPAS 18, and EDB Postgres Extended 18. The new setting `aidb.mcp_allow_unregistered_agents` controls whether the MCP server still serves logins that aren't registered. See [Registering external agents](../../mcp-endpoint/external-agents) and [Upgrading from 7.10.1](#upgrading-from-7101). |
 | Change      | `aidb.chunk_text_config()` signature: The function takes two new arguments, `delimiters` and `normalize_whitespace`, and the earlier four-argument version no longer exists. See [Upgrading from 7.10.1](#upgrading-from-7101).                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Change      | VectorChord removed: AIDB no longer supports the VectorChord index types `chord_hnsw` and `chord_vchordq`. Creating or running a pipeline that uses one fails with an error that names `hnsw`, `ivfflat`, and `ivfplus` as replacements. See [Upgrading from 7.10.1](#upgrading-from-7101). |
 | Change      | Result limit for `run_sql_query`: The `run_sql_query` tool fails a query whose result is larger than the new `aidb.tool_result_max_bytes` setting, 8 MiB by default, and returns no rows. Before, a large result used up the backend's memory. See [`aidb.tool_result_max_bytes`](../../install/configure#aidbtool_result_max_bytes) and [Upgrading from 7.10.1](#upgrading-from-7101). |
@@ -45,3 +46,53 @@ AIDB 7.11.0 includes the following enhancements, changes, and bug fixes:
 -   **Large pipeline inputs fail, and batches can be smaller.** `aidb.max_pipeline_record_memory` and `aidb.max_pipeline_batch_memory` are on by default. After the upgrade, a volume file, source table value, decoded image, or rendered PDF page larger than the default limit, an eighth of the host's RAM or the container's memory limit and at most 2 GB, is a record error in a pipeline and an `ERROR` in a direct call. To process it, shrink the input or have a superuser raise `aidb.max_pipeline_record_memory`, then retry it with `aidb.requeue_pipeline_errors()`. Pipelines with large source values run more, smaller batches than `batch_size` allows. To keep the previous behavior, set both settings to `0`. See [`aidb.max_pipeline_record_memory`](../../install/configure#aidbmax_pipeline_record_memory).
 -   **The model cache is smaller in containers with a memory limit.** If you didn't set `aidb.max_model_cache_size`, its default is now a quarter of the container's memory limit instead of a quarter of the host's RAM. AIDB evicts models sooner, and it rejects a local model larger than the new default. To keep a larger cache, set `aidb.max_model_cache_size` explicitly, and keep it within the container's memory.
 -   **The extension owner owns the tables of each semantic KB.** The upgrade gives each semantic KB's internal tables to the extension owner and grants the previous owner `SELECT`, `INSERT`, `UPDATE`, and `DELETE`. It removes triggers, rules, and policies on these tables that AIDB didn't create. If the upgrade can't repair a table, it prints a warning, and AIDB stops writing to that KB until you fix the table or re-create the KB.
+-   **The MCP server can refuse logins that aren't registered as external agents.** The new setting `aidb.mcp_allow_unregistered_agents` controls this. `ALTER EXTENSION aidb UPDATE` sets it to `on` for the current database, so MCP clients keep working until you turn it off. A new installation, and a database restored with `CREATE EXTENSION`, start with it `off`. A database whose extension isn't updated to 7.11.0 is served as before. Only a superuser can change the setting, and it takes effect on the next call:
+
+    ```sql
+    ALTER DATABASE <database> SET aidb.mcp_allow_unregistered_agents = off;
+    ```
+
+    With the setting off, the MCP server refuses `execute_sql` and catalog tool calls from every unregistered login, including people and BI tools that use the endpoint as their own role, with the error `login "<role>" is not registered as an external agent and aidb.mcp_allow_unregistered_agents is off`. Calls to AIDB agents keep working, and `tools/list` shows only the agents the login can see. The endpoint logs each refusal. A login that has a registration is never served as an unregistered login, whatever the setting says. See [Registering external agents](../../mcp-endpoint/external-agents).
+-   **Find the logins to register before you upgrade.** Run the report below in each database that the MCP server serves. A login must be a member of no role other than `aidb_external_agents` before you can register it as an external agent.
+
+### Running the pre-upgrade report
+
+Run the report as a superuser, before you upgrade, in each database that the MCP server serves. It needs nothing from AIDB 7.11.0 and runs on a database without AIDB. It creates only a temporary view. Save the SQL as `external-agents-preupgrade-report.sql` and run it:
+
+```shell
+psql -X -d <database> -f external-agents-preupgrade-report.sql
+```
+
+```sql
+CREATE OR REPLACE TEMP VIEW external_agents_preupgrade_report (login, other_roles) AS
+WITH RECURSIVE walk(login_oid, role_oid) AS (
+    SELECT r.oid, r.oid FROM pg_catalog.pg_roles r WHERE r.rolcanlogin
+    UNION
+    SELECT w.login_oid, m.roleid
+      FROM walk w
+      JOIN pg_catalog.pg_auth_members m ON m.member OPERATOR(pg_catalog.=) w.role_oid
+)
+SELECT r.rolname::pg_catalog.text,
+       COALESCE((SELECT pg_catalog.array_agg(x.rolname::pg_catalog.text ORDER BY x.rolname)
+                   FROM walk w
+                   JOIN pg_catalog.pg_roles x ON x.oid OPERATOR(pg_catalog.=) w.role_oid
+                  WHERE w.login_oid OPERATOR(pg_catalog.=) r.oid
+                    AND w.role_oid OPERATOR(pg_catalog.<>) r.oid
+                    AND x.rolname OPERATOR(pg_catalog.<>) 'aidb_external_agents'),
+                ARRAY[]::pg_catalog.text[])
+  FROM pg_catalog.pg_roles r
+ WHERE r.rolcanlogin;
+
+SELECT login, other_roles
+  FROM pg_temp.external_agents_preupgrade_report
+ ORDER BY login;
+```
+
+The report returns one row for each role that can log in:
+
+| Column        | Meaning                                                                                                                              |
+|---------------|--------------------------------------------------------------------------------------------------------------------------------------|
+| `login`       | A role with `LOGIN`.                                                                                                                 |
+| `other_roles` | The roles that the login is a member of, directly or through a group, other than `aidb_external_agents`. Empty when there are none. |
+
+The report can't tell which logins use the MCP server, so compare its list with your MCP client configuration. Before you register a login, revoke its roles so that `other_roles` is empty. See [Registering external agents](../../mcp-endpoint/external-agents).
