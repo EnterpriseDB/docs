@@ -1,21 +1,23 @@
 ---
 title: Configuring a multi-DC deployment without shared object storage
 navTitle: Multi-DC with pairing tokens
-description: Link Hybrid Manager installations across data centers, and across cloud providers, using federation pairing tokens instead of a shared object storage bucket.
+description: Link Hybrid Manager installations across data centers, and across cloud providers, using pairing tokens instead of a shared object storage bucket.
 deepToC: true
+redirects:
+- /edb-postgres-ai/latest/hybrid-manager/install/configuration/multi_dc/pairing-token-federation/
 ---
 
 Hybrid Manager offers two ways to establish trust between the installations in a multi-DC deployment:
 
 - **Shared object storage.** All locations write to the same bucket, and each installation publishes its trust information there. See [Configuring a multi-DC deployment](multi-dc). This requires all locations to be on the same provider, because they must all reach the same bucket.
 
-- **Federation pairing tokens.** Each location keeps its own object storage. You mint a token on the primary and use it to join each secondary, which exchanges trust information directly between the installations. Because no bucket is shared, the locations can be in different clouds.
+- **Pairing tokens.** Each location keeps its own object storage. You mint a token on the primary and use it to join each secondary, which exchanges trust information directly between the installations. Because no bucket is shared, the locations can be in different clouds.
 
 This page covers the pairing-token method. Use it when you want locations in different clouds, or when a single bucket reachable from every location isn't acceptable for network or compliance reasons.
 
 ## Choosing between the two methods
 
-| | Shared object storage | Federation pairing tokens |
+| | Shared object storage | Pairing tokens |
 |---|---|---|
 | Object storage | One bucket, reachable from and shared by every location | Each location keeps its own |
 | Cloud providers | All locations on the same provider | Locations may be in different clouds |
@@ -33,11 +35,11 @@ Make yourself familiar with the [multi-DC overview](overview), which covers the 
 
 ### Versions
 
-- HM 2026.9 or later on every location. Pairing-token federation isn't supported on earlier releases.
+- HM 1.5.0 (LTS) or later, or HM 2026.9 (Innovation Release) or later, on every location.
 
-- HM operator 2.1 or later on every location. Earlier operator versions don't include the federation resources this method relies on.
+- HM operator 2.1 or later on every location. Earlier operator versions don't include the pairing resources (`HMFederationToken` and `HMFederationPairing`) this method relies on.
 
-- `edbctl` 1.9.0 or later, which provides the `edbctl federation` commands.
+- `edbctl` 1.12.0 or later, which provides the `edbctl multi-dc` commands. In `edbctl` 1.9.0 through 1.11, the pairing commands are named `edbctl federation`. See [edbctl multi-dc](/edbctl/latest/using/edbctl_multi_dc/).
 
 ### One object store per location
 
@@ -47,11 +49,11 @@ Keep `beacon_location_id` unique per location. It identifies the location in the
 
 ### Network connectivity
 
-The pairing exchange, the SPIRE bundle endpoint, and the telemetry store endpoints are all addressed by each installation's **portal hostname** (`portal_domain_name`). Every location must therefore be able to resolve and reach the portal hostname of the locations it federates with:
+The pairing exchange, the SPIRE bundle endpoint, and the telemetry store endpoints are all addressed by each installation's **portal hostname** (`portal_domain_name`). Every location must therefore be able to resolve and reach the portal hostname of the locations it pairs with:
 
 | From | To | Port | Used for |
 |---|---|---|---|
-| Each secondary | Primary portal hostname | 443/TCP | The pairing exchange when you run `edbctl federation join` |
+| Each secondary | Primary portal hostname | 443/TCP | The pairing exchange when you run `edbctl multi-dc join` |
 | Each location | Peer portal hostname | 8444/TCP | SPIRE bundle endpoint, for ongoing trust-bundle refresh |
 | Each secondary | Primary portal hostname | 9445/TCP | Beacon gRPC, so the location registers and heartbeats |
 
@@ -63,7 +65,7 @@ If your portals are published through private load balancers, a public DNS recor
 
 ### Certificates
 
-`edbctl federation create-token` pins the primary's portal certificate into the token by default, and the joining secondary verifies against that pin. This works with the default self-signed portal certificate, so no extra configuration is needed.
+`edbctl multi-dc create-token` pins the primary's portal certificate into the token by default, and the joining secondary verifies against that pin. This works with the default self-signed portal certificate, so no extra configuration is needed.
 
 If your portals use publicly trusted certificates and you would rather validate through the system trust store, pass `--no-pin` when creating the token. Don't use `--no-pin` with self-signed portal certificates.
 
@@ -105,21 +107,21 @@ spec:
 ```
 
 !!!note
-Set only `role`. With operator 2.1 or later you don't declare peer portal domains: the `clusterGroups.primary` and `clusterGroups.secondaries` fields are deprecated, and the operator derives the peer topology from the federation pairings you create in the next section. Any values you do set are still honored, but they aren't needed here.
+Set only `role`. With operator 2.1 or later you don't declare peer portal domains: the `clusterGroups.primary` and `clusterGroups.secondaries` fields are deprecated, and the operator derives the peer topology from the pairings you create in the next section. Any values you do set are still honored, but they aren't needed here.
 !!!
 
 As with any multi-DC deployment, reducing secondaries to the `core` and `dbaas` scenarios and disabling the console (`upm-ui`) keeps the data-only locations small. The console runs on the primary and manages every location.
 
-## Federate the locations
+## Pairing the locations
 
-The `edbctl federation` commands act on the cluster your current `kubectl` context points at, and don't need HM API credentials. Switch context between the steps below.
+The `edbctl multi-dc` commands act on the cluster your current `kubectl` context points at, and don't need HM API credentials. Switch context between the steps below.
 
 ### 1. Create a pairing token on the primary
 
 With your context pointing at the primary:
 
 ```bash
-edbctl federation create-token --output pairing.token
+edbctl multi-dc create-token --output pairing.token
 ```
 
 The token is written to the file you name, and is valid for 24 hours by default. Use `--ttl` to choose a different lifetime, for example `--ttl 1h`.
@@ -135,7 +137,7 @@ The token is a credential: it authorizes a location to join your deployment. Tra
 Copy the token file to a machine with context on the secondary, then:
 
 ```bash
-edbctl federation join --token-file pairing.token --wait
+edbctl multi-dc join --token-file pairing.token --wait
 ```
 
 The secondary contacts the primary's portal, exchanges trust bundles, and records the pairing. `--wait` blocks until the pairing reaches the `Synced` state.
@@ -151,7 +153,7 @@ Repeat for each additional secondary, using the same token.
 On the primary, confirm each pairing is established:
 
 ```bash
-edbctl federation list-pairings
+edbctl multi-dc list-pairings
 ```
 
 Each secondary appears with role `primary` (the primary's side of the relationship), its peer portal domain, and state `Synced`. On each secondary, the same command shows a single entry with role `secondary` pointing back at the primary.
@@ -175,9 +177,9 @@ managed-secondary   managed   secondary    2026-01-15T10:30:00Z
 List and inspect the tokens you have minted on the primary, and revoke one so it can no longer be used to join:
 
 ```bash
-edbctl federation list-tokens
-edbctl federation get-token <NAME>
-edbctl federation revoke-token <NAME>
+edbctl multi-dc list-tokens
+edbctl multi-dc get-token <NAME>
+edbctl multi-dc revoke-token <NAME>
 ```
 
 Revoking a token has no effect on locations that already joined with it. Revoke tokens once your joins are complete rather than leaving them to expire.
@@ -185,20 +187,20 @@ Revoking a token has no effect on locations that already joined with it. Revoke 
 List, inspect, and remove pairings:
 
 ```bash
-edbctl federation list-pairings
-edbctl federation get-pairing <NAME>
-edbctl federation revoke-pairing <NAME>
+edbctl multi-dc list-pairings
+edbctl multi-dc get-pairing <NAME>
+edbctl multi-dc revoke-pairing <NAME>
 ```
 
 Revoking a pairing tears down the local trust for that relationship. Do this when you retire a location from the deployment.
 
 ## Create a Postgres database cluster across data centers
 
-Once the locations are federated, provisioning works exactly as in a shared-storage multi-DC deployment: in the HM console, create a database cluster and select the location for each database node. See [Configuring a multi-DC deployment](multi-dc/#create-a-postgres-database-cluster-across-different-data-centers) for the topology options and their operational notes.
+Once the locations are paired, provisioning works exactly as in a shared-storage multi-DC deployment: in the HM console, create a database cluster and select the location for each database node. See [Configuring a multi-DC deployment](multi-dc/#create-a-postgres-database-cluster-across-different-data-centers) for the topology options and their operational notes.
 
 ## Trust topology and disaster recovery
 
-This method establishes trust between the primary and each secondary. Secondaries are not federated with one another.
+This method establishes trust between the primary and each secondary. Secondaries aren't paired with one another.
 
 The practical consequence is that the primary is required to establish new trust relationships. If you lose the primary location entirely, restore the management console before adding or re-joining locations — see the [HM disaster recovery guide](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/hadr/).
 
