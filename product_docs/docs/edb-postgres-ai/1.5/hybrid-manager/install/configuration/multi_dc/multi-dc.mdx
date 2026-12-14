@@ -75,7 +75,11 @@ Because the two or more clusters involved in this multi-data-center deployment a
 | `beacon_location_id` | `spec.componentsParameters.upm-beacon.beacon_location_id` | Must be unique per location. | Human-readable location identifier. Identifies the specific location in the HM console and API. |
 | `internal_backup_folder` | `spec.globalParameters.internal_backup_folder` | Must be unique per location AND match the format: `^[0-9a-z]{12}$`. | Separates database backups so that a restore doesn't pull the wrong data. |
 | `metrics_storage_prefix` | `spec.globalParameters.metrics_storage_prefix` | Must be unique per location. | Ensures observability data from each site is stored in its own directory. |
-| `logs_storage_prefix` | `spec.componentsParameters.upm-loki.logs_storage_prefix` | Must be unique per location. | Prevents logs from different locations from overwriting each other in shared storage. |
+| `cold_object_storage_prefix` | `spec.componentsParameters.upm-clickhouse.cold_object_storage_prefix` | Must be unique per location. | Prevents ClickHouse telemetry from different locations from overwriting each other in shared storage. Each location stores its older telemetry under `edb-telemetry/<cold_object_storage_prefix>/clickhouse-cold/`. |
+
+!!!note
+If you're upgrading from a version that used Loki, keep the existing `spec.componentsParameters.upm-loki.logs_storage_prefix` value. HM reads it once during the upgrade to copy the old Loki logs into ClickHouse.
+!!!
 
 ## Configure the multi-DC topology
 
@@ -141,7 +145,7 @@ spec:
 
    - All locations can list/write the bucket (quick Pod/Job test).
 
-   - `beacon_location_id`, `internal_backup_folder`, `metrics_storage_prefix`, and `logs_storage_prefix` must be unique per location.
+   - `beacon_location_id`, `internal_backup_folder`, `metrics_storage_prefix`, and `cold_object_storage_prefix` must be unique per location.
 
    - Data-only secondary locations have `scenarios` set to `core` and `dbaas`, plus `pgd` for any that hosts DHA clusters, and list `upm-ui` in `disabledComponents`.
 
@@ -224,12 +228,21 @@ On the primary location, perform the following checks to validate the multi-DC s
 
    - From the primary, deploy a small test workload to a secondary location.
      -  Telemetry (optional)
-        Thanos stores show federated peer; Loki queries return logs tagged from secondary.
+        The primary's ClickHouse holds recent telemetry from each secondary. In Grafana on the primary, select **Explore**, select the **ClickHouse** data source and **SQL Editor**, and run:
+
+        ```sql
+        SELECT ResourceAttributes['hcp_instance'] AS location, count() AS log_lines
+        FROM observability.otel_logs
+        WHERE Timestamp >= now() - INTERVAL 15 MINUTE
+        GROUP BY location
+        ```
+
+        Each location appears as a row named after its portal domain name.
      -  Object storage
         Both clusters can read/write the bucket; secrets are identical.
 
 !!!tip
-Fixed in HM 2026.8 and later: monitoring components (Thanos, fluent-bit) now use location-aware auto-discovery. No manual configuration is required for primary and secondary sites to establish telemetry federation — the HM operator coordinates this automatically.
+No manual configuration is required to send telemetry from secondary sites to the primary. The OpenTelemetry Collector on each secondary forwards its logs, metrics, and traces to the primary over SPIRE mTLS, and the primary stores them in its own ClickHouse. The HM operator configures this automatically from `clusterGroups`.
 !!!
 
 ## Manual failover
@@ -292,14 +305,10 @@ To upgrade a multi-DC deployment:
     - Re-sync `edb-object-storage`.
     - For EKS/IRSA: ensure secondary OIDC is in the role’s trust policy.
 
-- Problem: **Telemetry federation missing**
-
-    !!!tip
-    Fixed in HM 2026.8 and later: this was commonly caused by federated monitoring pods (Thanos, fluent-bit) crashlooping when a peer location wasn't up yet during a multi-DC install. Location-aware auto-discovery now handles this automatically, so it shouldn't recur on HM 2026.8+.
-    !!!
-
-    - Reinstall with the correct -l primary|secondary flags and unique prefixes.
-    - Check Thanos `/api/v1/stores` and Loki read API.
+- Problem: **Telemetry from a secondary missing on the primary**
+    - Check that `clusterGroups.role` and the domain names are correct on both locations.
+    - Confirm the secondary can reach the primary's Istio ingress gateway and that SPIRE federation is present on both locations.
+    - Check the logs of the OpenTelemetry Collector pods in the `edb-observability` namespace on the secondary for export errors.
 
 - Problem: **Replica lag / connectivity**
     - Verify network ACLs/SGs, TLS certs, and storage performance.
@@ -307,6 +316,6 @@ To upgrade a multi-DC deployment:
 ## Appendix B — Quick daily checks
 
 - `kubectl get location -n edb-system` on primary shows secondary Ready.
-- Thanos/Loki federation healthy (if enabled).
+- Telemetry from each secondary appears in the primary's ClickHouse.
 - Object store writes succeed from both DCs.
 - Replication lag within SLOs.

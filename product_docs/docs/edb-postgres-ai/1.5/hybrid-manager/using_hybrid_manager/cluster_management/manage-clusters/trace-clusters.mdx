@@ -10,7 +10,7 @@ There are several ways to get information useful for tracing clusters back to th
 
 -   From the [HM console](trace-clusters/#using-hm-to-collate-the-cluster-to-its-namespace)
 -   From the [Grafana Hardware Utilization dashboard](trace-clusters/#grafana-hardware-utilization-dashboard)
--   Using [Loki and Fluent Bit](trace-clusters.mdx#loki-and-fluent-bit)
+-   From [pod logs and Kubernetes events in Grafana Explore](trace-clusters/#pod-logs-and-kubernetes-events-in-grafana-explore)
 -   If you're an administrator, using [kubectl to check underlying cluster resources](trace-clusters/#using-kubectl-to-check-underlying-cluster-resources)
 
 If you're tracing back a distributed high-availability cluster, you need to be aware of some differences from tracing high-availability or single-node clusters. See [Tracing back distributed high-availability clusters](trace-clusters/#tracing-back-distributed-high-availability-clusters)
@@ -100,30 +100,53 @@ Without more resources, this Postgres cluster can't complete.
 You can use the HM to edit the cluster you're trying to provision to need less CPU and memory, and the provisioning process continues.
 If making the cluster smaller doesn't meet your needs, you must allocate more database worker nodes to the Kubernetes cluster manually or up the max nodes for your autoscaler so it knows to provision more.
 
-## Loki and Fluent Bit
+## Pod logs and Kubernetes events in Grafana Explore
 
-You can find deeper information about a pod and its status using Loki on the Fluent Bit service logs.
-To find this view: 
+HM stores pod logs and Kubernetes events in ClickHouse. You can query them with SQL from Grafana's **Explore** view to find deeper information about a pod and its status.
 
 1.  From the navigation panel in Grafana, select **Explore**.
 
-2.  From the menu next to **Outline**, select **Loki**.
+2.  From the data source menu, select **ClickHouse**.
 
-3.  Use the **Label filters** menu to select **service_name** on the left and **fluent-bit** on the right.
+3.  Select **SQL Editor**.
 
-4.  Run the search query on Loki's Fluent Bit logs for pods associated with that namespace. Copy and paste the namespace associated with the cluster you're interested in analyzing further into the **Line contains** field and select **Run Query**.
+4.  To see the Kubernetes events for the namespace associated with your cluster, paste this query, replace `<namespace>` with the namespace, and select **Run Query**:
 
-    You can see how long logs that contain the namespace you searched for have been collected for. Below that you can see the actual logs.
+    ```sql
+    SELECT Timestamp,
+           JSONExtractString(Body, 'object', 'type') AS type,
+           JSONExtractString(Body, 'object', 'reason') AS reason,
+           JSONExtractString(Body, 'object', 'regarding', 'name') AS object,
+           JSONExtractString(Body, 'object', 'note') AS message
+    FROM observability.otel_logs
+    WHERE ResourceAttributes['telemetry.edb.com/log_source'] = 'k8s_event'
+      AND ResourceAttributes['k8s.namespace.name'] = '<namespace>'
+      AND Timestamp >= now() - INTERVAL 24 HOUR
+    ORDER BY Timestamp DESC
+    LIMIT 100
+    ```
 
-    Turn on **Pretty JSON** to see each instance of the searched-for namespace highlighted throughout the logs.
+5.  To see the logs of the pods in that namespace, run this query:
 
-You may see error messages associated with the namespace you're searching for throughout, like `Can't find target pod` associated with the pod you're searching for. Or, under a `reason: FailedScheduling`, you might see a message like:
+    ```sql
+    SELECT Timestamp, ResourceAttributes['k8s.pod.name'] AS pod, Body
+    FROM observability.otel_logs
+    WHERE ResourceAttributes['telemetry.edb.com/log_source'] = 'k8s_pod'
+      AND ResourceAttributes['k8s.namespace.name'] = '<namespace>'
+      AND Timestamp >= now() - INTERVAL 1 HOUR
+    ORDER BY Timestamp DESC
+    LIMIT 100
+    ```
+
+In the events, look for warnings about the pod you're tracing. For example, an event with the reason `FailedScheduling` might have a message like:
 
 ```
-"0/43 nodes are available: 1 node(s) had untolerated taint (CriticalAddonsOnly: true), 3 node(s) had untolerated taint (edbaiplatform.io/control-plane: true), 39 Insufficeint cpu, 4 Insuffcient memory. preemtion: 0/43 nodes are available: 39 No preemption vitims found for upcoming pod, Preemption is not helpful for scheduling."
+0/43 nodes are available: 1 node(s) had untolerated taint (CriticalAddonsOnly: true), 3 node(s) had untolerated taint (edbaiplatform.io/control-plane: true), 39 Insufficient cpu, 4 Insufficient memory. preemption: 0/43 nodes are available: 39 No preemption victims found for incoming pod, Preemption is not helpful for scheduling.
 ```
 
 This message tells the exact reason why the pod is failing to complete: insufficient CPU and memory.
+
+For more ways to search logs in Explore, see [Query logs with Explore](../../monitoring/monitoring_grafana/grafana_explore.mdx).
 
 ## Tracing back distributed high-availability clusters
 
@@ -143,7 +166,7 @@ The pod's designation calls out the data group the pod belongs to (A or B) and w
 After you have the pod designations, you can see both the node it's attempting to run on and the state of the pod.
 With the node id, you can then use that to see both the resource availability and resource commitments of that node, in the [**Resource Availability**](trace-clusters.mdx#resource-availability) and [**Resource Commitments**](trace-clusters.mdx#resource-commitments) sections of the dashboard respectively. You can see how many cores the node has left, how much memory, and so on.
 
-As with single-node or HA clusters, you can troubleshoot some resource issues from here. Or, you can go into **Explore**  and use [Loki and Fluent Bit](trace-clusters.mdx#loki-and-fluent-bit) to dive down to the log level of the pods you're interested in.
+As with single-node or HA clusters, you can troubleshoot some resource issues from here. Or, you can go into **Explore**  and query [pod logs and Kubernetes events](trace-clusters.mdx#pod-logs-and-kubernetes-events-in-grafana-explore) to dive down to the log level of the pods you're interested in.
 
 ## Using kubectl to check underlying cluster resources
 
