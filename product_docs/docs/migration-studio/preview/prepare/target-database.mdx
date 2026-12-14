@@ -7,7 +7,7 @@ deepToC: true
 
 Prepare the target database server so the DMS agent can create the converted schema, load and stream the data, and keep its own migration state. The preparation is the same for a snapshot-and-streaming journey and a snapshot-only journey.
 
-## Choose the target
+## Choosing the target
 
 The target is a PostgreSQL or EDB Postgres Advanced Server (EPAS) server that you run and manage. The source engine decides which targets you can use:
 
@@ -26,19 +26,21 @@ The DMS agent reads the target's type and major version from the server when it 
 
 ### EPAS for an Oracle source
 
-For an Oracle source, initialize the EPAS cluster in Oracle compatibility mode (redwood mode), which is the default for EPAS. The converted schema keeps Oracle features that EPAS supports in this mode, such as packages, PL/SQL routines, and the Oracle data types. A cluster initialized with `--no-redwood-compat` runs in PostgreSQL mode, without these features.
+For an Oracle source, initialize the EPAS cluster in Oracle compatibility mode, which is the default for EPAS. The converted schema keeps Oracle features that EPAS supports in this mode, such as packages, PL/SQL routines, and the Oracle data types. A cluster initialized with `--no-redwood-compat` runs in PostgreSQL mode, without these features.
 
 <!-- TODO(eng): confirm whether redwood mode is required or only recommended for Oracle -> EPAS in the preview. The agent's conversion prompts and RoutineSpec (routines.applyMode default convert for Oracle) assume "EPAS running in Oracle-compatibility (redwood) mode", and the demos use the edb/epas image in redwood mode. -->
 
 ### EPAS for a PostgreSQL source
 
-In redwood mode, EPAS sets `edb_redwood_date = on`, which turns a `date` column into a timestamp. A PostgreSQL `date` column migrated to such a cluster holds a timestamp at midnight and prints in Oracle style, for example `14-FEB-06 00:00:00`. Take this into account in your verification and control queries, for example by formatting dates explicitly with `to_char` on both sides.
+In Oracle compatibility mode, EPAS sets `edb_redwood_date = on`, which turns a `date` column into a timestamp. A PostgreSQL `date` column migrated to such a cluster holds a timestamp at midnight and prints in Oracle style, for example `14-FEB-06 00:00:00`. In your verification and control queries, format dates explicitly, for example with `to_char` on both sides.
 
 <!-- TODO(eng): decide whether to recommend a PostgreSQL-mode EPAS cluster (initdb option no-redwood-compat) or edb_redwood_date = off on the target database for PostgreSQL sources. Seen in dms-demo/hr-studio-mp-multi-db FINDINGS.md item 6 (dvdrental customer.create_date); no recommendation was tested. -->
 
-## Create the migration role and the target database
+## Creating the migration role and the target database
 
-The DMS agent connects to the target server with one role. Create it, and create the target database owned by it:
+The DMS agent connects to the target server with one role. It's separate from the role on the source server, and the two roles don't need the same name.
+
+Create the role on the target server, and create the target database owned by it:
 
 ```sql
 CREATE ROLE <MIGRATION_ROLE> WITH LOGIN CREATEDB PASSWORD '<MIGRATION_ROLE_PASSWORD>';
@@ -62,7 +64,7 @@ Where:
 
 Start with an empty target database. The DMS agent creates the schemas, tables, and other objects of the converted schema in it. Making the migration role the owner of the database lets it create schemas, and lets it create objects in the `public` schema, which on PostgreSQL 15 and later only the database owner can create objects in by default.
 
-### Why the role needs CREATEDB
+### Why the role needs `CREATEDB`
 
 Besides the target database, the DMS agent uses two more databases on the target server:
 
@@ -71,7 +73,7 @@ Besides the target database, the DMS agent uses two more databases on the target
 | `edb_dms_state` | The DMS agent's state for every migration to this server: progress, row-count checkpoints, and the change-capture positions and schema history that let a stopped migration resume. The `dms` command creates it the first time you connect a migration to this server, connected to the `postgres` maintenance database. It's separate from the control plane's state database. |
 | `dms_rehearsal_<migration_name>` | A temporary database for **Rehearse the schema on the target**. The DMS agent creates it, applies the converted schema to it, and drops it. |
 
-The `CREATEDB` attribute lets the role create both. If your policy doesn't allow `CREATEDB`, create `edb_dms_state` in advance with the migration role as its owner. The rehearsal step still needs `CREATEDB`.
+The `CREATEDB` attribute lets the role create both. If your policy doesn't allow `CREATEDB`, create `edb_dms_state` with the migration role as its owner before you connect the first migration to the server. The rehearsal step still needs `CREATEDB`.
 
 <!-- TODO(eng): confirm the preview has no way to point the rehearsal step at a pre-created database, so CREATEDB stays required. Evidence: InProcessStageExecutor.createFresh runs DROP DATABASE IF EXISTS ... WITH (FORCE) and CREATE DATABASE dms_rehearsal_<name> on the target server; lifecycle/dbadmin.go ensureStateDB creates edb_dms_state ("Requires CREATEDB on the target server"). -->
 
@@ -81,13 +83,13 @@ Some SQL Server conversions use PostgreSQL extensions on the target:
 
 -   `pgcrypto`. A converted routine that used `HASHBYTES` calls `digest()` from `pgcrypto`. The DMS agent runs `CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public` when the converted schema needs it. Install the contrib package of your PostgreSQL or EPAS version on the target server, so the extension is available. `pgcrypto` is a trusted extension, so the database owner can create it. If the DMS agent can't create it, it logs a warning and the routines that call `digest()` fail when they run.
 
--   `postgis`. Migration Portal converts `geography` and `geometry` columns to PostGIS types. Install PostGIS for your PostgreSQL or EPAS version on the target server. As a superuser, create the extension in the target database and in `template1`. The schema rehearsal runs in a new database that the DMS agent creates from `template1`, so the extension must be there for the rehearsal to find the PostGIS types.
+-   `postgis`. Migration Portal converts `geography` and `geometry` columns to PostGIS types. Install PostGIS for your PostgreSQL or EPAS version on the target server. Before the rehearsal, create the extension as a superuser in the target database and in `template1`. The schema rehearsal runs in a new database that the DMS agent creates from `template1`, so the extension must be there for the rehearsal to find the PostGIS types.
 
 <!-- TODO(eng): plte's repair handler maps geography/geometry to "PostGIS type, with CREATE EXTENSION postgis SCHEMA public". Confirm whether the exported DDL creates the extension itself (then the target only needs the PostGIS package) or the user creates it, and align this bullet and the SQL Server guide. -->
 
 <!-- TODO(eng): Migration Portal ships an edb_sys schema (plte, MIG-12952) that converted SQL Server objects can call, and installs it on the target only in its own online export (OnlineExportRepository.installEdbSys) or as a separate file in the offline export. The DMS path (DmsSchemaExportService /api/dms/projects/{id}/ddl) and the agent don't install it. Confirm whether DMS-converted SQL Server schemas can reference edb_sys, and if so how the user installs it on the target. -->
 
-## Allow the data plane host to connect
+## Allowing the data plane host to connect
 
 Add lines for the data plane host to `pg_hba.conf` on the target server, and reload the configuration. The migration role connects to the target database, `postgres`, `edb_dms_state`, and the rehearsal database, so either list them all or use `all`:
 
@@ -97,7 +99,7 @@ host    all    <MIGRATION_ROLE>    <DATA_PLANE_HOST_IP>/32    scram-sha-256
 
 To encrypt the connection, configure the server to [accept SSL connections](https://www.postgresql.org/docs/current/ssl-tcp.html) and set `sslmode` for the target in `migration.yaml`. See [migration.yaml reference](../reference/migration-yaml#source-and-target).
 
-## Size the target for the load
+## Sizing the target for the load
 
 -   **Storage.** Plan for the size of the source data, the indexes the DMS agent builds after the load, and the write-ahead log (WAL) the load generates. A row usually takes a different amount of space in PostgreSQL than in the source engine, so measure a sample table where you can.
 
@@ -111,7 +113,7 @@ To encrypt the connection, configure the server to [accept SSL connections](http
 
 ## Managed database services
 
-If the target is a managed PostgreSQL service, check that your role can:
+If the target runs on a managed database service, where the provider administers the server and you don't have superuser access, for example Amazon RDS for PostgreSQL or Azure Database for PostgreSQL, confirm that your role can:
 
 -   Set `session_replication_role`, by `GRANT SET ON PARAMETER` or by a provider-specific role.
 -   Create databases.
@@ -119,9 +121,9 @@ If the target is a managed PostgreSQL service, check that your role can:
 
 <!-- TODO(eng): managed targets (Amazon RDS, Azure Database for PostgreSQL, EDB Postgres AI Cloud Service) weren't tested with the combined-mode agent. Confirm which are supported in the preview and the role setup each needs. StandaloneConnectionSource notes that managed EPAS roles often can't set session_replication_role. -->
 
-## Check the setup
+## Confirming the setup
 
-Connect to the target server as the migration role from the data plane host, and check its attributes and the parameter grant:
+Connect to the target server as the migration role from the data plane host, and confirm its attributes and the parameter grant:
 
 ```shell
 psql -h <TARGET_HOST> -p <TARGET_PORT> -U <MIGRATION_ROLE> -d <TARGET_DB_NAME>
