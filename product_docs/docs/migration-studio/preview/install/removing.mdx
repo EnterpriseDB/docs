@@ -14,15 +14,13 @@ Removing Migration Studio uninstalls its packages from a host. It doesn't delete
    sudo systemctl disable --now edb-migration-studio dms-apiserver edb-migration-portal edb-migration-copilot edb-migration-copilot-embeddings
    ```
 
-   Leave out the two `edb-migration-copilot` units if you didn't install Migration Copilot.
-
 1. Remove the packages:
 
    ```shell
    sudo dnf remove migration-studio-control-plane edb-migration-studio transporter-rw-service edb-migration-portal 'edb-migration-copilot*'
    ```
 
-   The command names each component because `dnf remove` keeps a package that was installed on its own, not only as a dependency of `migration-studio-control-plane`. Leave out `'edb-migration-copilot*'` if you didn't install Migration Copilot.
+   The command names each component because `dnf remove` keeps a package that was installed on its own, not only as a dependency of `migration-studio-control-plane`.
 
 ### Cleaning up the control plane host
 
@@ -44,20 +42,20 @@ Dropping the databases permanently deletes the journeys, approvals, and evidence
   sudo -u postgres psql -c 'DROP DATABASE migration_portal' -c 'DROP ROLE migration_portal'
   ```
 
-  For Migration Copilot's database, if you installed Migration Copilot, with the names you set in `migration-copilot.conf`:
+  For Migration Copilot's database:
 
   ```shell
   sudo -u postgres psql -c 'DROP DATABASE migration_copilot' -c 'DROP ROLE migration_copilot'
   ```
 
-  Migration Portal's execution database is a separate PostgreSQL 19 cluster. It goes away when you remove the PostgreSQL packages.
+  Migration Portal's execution database is a separate PostgreSQL 19 cluster. Its data stays in `/var/lib/pgsql/19/data` until you delete it with the PostgreSQL servers, below.
 
 - **Your configuration.** A configuration file you changed is kept with the `.rpmsave` suffix, for example `/etc/sysconfig/edb/migration-studio/migration-studio.conf.rpmsave` and `/etc/dms/apiserver.env.rpmsave`. `/etc/sysconfig/edb/migration-studio-control-plane/secrets.env` stays too: it holds the passwords of the database roles. Delete it once you've dropped the roles, and delete the `.rpmsave` files you don't need:
 
   ```shell
   sudo rm /etc/sysconfig/edb/migration-studio-control-plane/secrets.env
   ```
-- **The `enterprisedb` user**, which the Migration Studio package created to run the services. EPAS uses the same user, so leave it in place if EPAS runs on this host. Otherwise, remove it:
+- **The `enterprisedb` user**, which the Migration Studio, Migration Portal, and Migration Copilot packages created to run their services. Removing the packages doesn't remove it. EPAS uses the same user, so leave it in place if EPAS runs on this host. Otherwise, remove it:
 
   ```shell
   sudo userdel enterprisedb
@@ -69,7 +67,23 @@ Dropping the databases permanently deletes the journeys, approvals, and evidence
   sudo dnf remove postgresql18-server postgresql18-contrib postgresql19-server
   ```
 
+  Removing the packages keeps the data directories. Delete them too. Delete `/var/lib/pgsql/18` only if the state databases were on this host and nothing else uses that server:
+
+  ```shell
+  sudo rm -rf /var/lib/pgsql/18 /var/lib/pgsql/19
+  ```
+
   A PostgreSQL server that you provided yourself stays as it is. Remove it with your own procedure.
+
+- **The system settings that `migration-studio-setup` made.** It moved PostgreSQL 19 to port `5433` with a systemd drop-in, labeled that port for PostgreSQL in SELinux, and, if you set `DATA_PLANE_SOURCES`, opened ports `8080` and `9090` in `firewalld`. Remove the drop-in and the SELinux label:
+
+  ```shell
+  sudo rm -r /etc/systemd/system/postgresql-19.service.d
+  sudo systemctl daemon-reload
+  sudo semanage port -d -t postgresql_port_t -p tcp 5433
+  ```
+
+  To remove the firewall rules, list them with `sudo firewall-cmd --permanent --list-rich-rules`, remove each one for port `8080` or `9090` with `sudo firewall-cmd --permanent --remove-rich-rule='<rule>'`, then run `sudo firewall-cmd --reload`.
 
 ## Removing a data plane host
 
@@ -106,15 +120,21 @@ Deleting the migrations' files and dropping `edb_dms_state` permanently deletes 
   ```
 
   For a user unit, run `rm ~/.config/systemd/user/dms-agent-*.service` and `systemctl --user daemon-reload` as that user.
-- **The migrations' files** in the home directory of the user that launched them: `~/.dms`, with the extracted schemas, reports, and logs. As that user, delete the directory:
+- **The migrations' files** in the home directory of the user that launched them: `~/.dms`, with the extracted schemas, reports, and logs. For migrations launched as root, it's `/root/.dms`. As that user, delete the directory:
 
   ```shell
   rm -r ~/.dms
   ```
-- **The agent's state on the target server.** The DMS agent keeps its state, such as its change-capture position, in a separate database on the target server, `edb_dms_state`. Your target database itself holds only the migrated objects and rows. When no migration on that target server is left, you can drop `edb_dms_state`:
+- **The agent's state on the target server.** The DMS agent keeps its state, such as its change-capture position, in a separate database on the target server, `edb_dms_state`. Your target database itself holds only the migrated objects and rows. Every migration on that target server shares it, whichever data plane host runs the migration. When no migration on that target server is left, you can drop `edb_dms_state`, as the user that the migrations connected with, which owns it, or as a superuser:
 
   ```shell
-  psql -h <target-host> -U <admin-user> -d postgres -c 'DROP DATABASE edb_dms_state'
+  psql -h <target-host> -U <target-user> -d postgres -c 'DROP DATABASE edb_dms_state'
   ```
 
-<!-- TODO(eng): Confirm the supported cleanup of edb_dms_state (drop the database, or delete one migration's rows), and of the source (replication slots, publications, CDC objects) after removal, and link the page that documents it. -->
+## Cleaning up the source databases
+
+Removing Migration Studio doesn't change your source databases. When a migration completes, the DMS agent drops the publication and the replication slot it created on a PostgreSQL source. If a migration didn't complete, they can be left on the source, and on an Oracle source the DMS agent's own table always stays. A replication slot left on a PostgreSQL source keeps write-ahead log (WAL) and can fill the source's disk. For what to check and drop on each source, see:
+
+- [PostgreSQL to PostgreSQL or EPAS: After the migration](../migration-guides/postgres-to-postgres#9-after-the-migration): the publication and the logical replication slot.
+- [Oracle to EPAS: After the migration](../migration-guides/oracle-to-epas#9-after-the-migration): the `LOG_MINING_FLUSH` table, and any `EDB$TMP_` tables that an interrupted extraction left.
+- [SQL Server to PostgreSQL or EPAS: After the migration](../migration-guides/sql-server-to-postgres#9-after-the-migration): the DMS agent creates nothing on a SQL Server source. Disable the CDC you enabled for the migration when you no longer need it.
