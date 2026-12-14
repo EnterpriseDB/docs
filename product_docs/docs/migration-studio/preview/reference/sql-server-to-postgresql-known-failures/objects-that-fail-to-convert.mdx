@@ -1,0 +1,143 @@
+---
+title: Objects that fail to convert
+navTitle: Objects that fail to convert
+description: SQL Server constructs that Migration Studio can't convert to PostgreSQL, with workarounds where they exist.
+deepToC: true
+---
+
+Migration Studio can't convert some SQL Server constructs. For most of them, it leaves the object as T-SQL and the object isn't created on the target.
+
+!!! Note
+The behavior described here was tested with PostgreSQL 19 as the target. It might differ on other PostgreSQL versions.
+!!!
+
+## `SET TRANSACTION ISOLATION LEVEL` in a procedure
+
+PostgreSQL can set the isolation level only before the first query of a transaction, and calling a procedure is already a query. SQL Server lets a procedure change the isolation level of the session at any point, and the level reverts when the procedure returns.
+
+Migration Studio doesn't convert a procedure that contains the statement, and creating it on the target fails with a syntax error. There is no PostgreSQL statement to write instead, and dropping the statement would silently remove the protection the procedure was written for. Even a hand-written PL/pgSQL procedure that runs the statement fails with `SET TRANSACTION ISOLATION LEVEL must be called before any query`.
+
+Workaround: after the migration, on the target.
+
+1. Make PostgreSQL run the calls at the `SERIALIZABLE` level. Either open the transaction as `SERIALIZABLE` in your application before it calls the procedure, or set `default_transaction_isolation = 'serializable'` for the role or database.
+2. Create each procedure on the target by hand, without the statement.
+
+Under `SERIALIZABLE`, PostgreSQL aborts one of two conflicting transactions with SQLSTATE `40001`, and your application must retry it. SQL Server blocks instead.
+
+## Statements after `ROLLBACK` in the same branch
+
+In PostgreSQL, a `ROLLBACK` inside a procedure starts a new transaction, so later statements of the branch would run in a different transaction state than on SQL Server. Migration Studio doesn't convert the procedure.
+
+## Variable assigned inside `UPDATE`
+
+`UPDATE ... SET @v = col, col = expr` has no PL/pgSQL equivalent that returns the pre-update value per row. Migration Studio doesn't convert the procedure.
+
+## `INSERT ... EXEC` of a procedure
+
+PostgreSQL can't insert the result set of a procedure. Migration Studio doesn't convert the procedure.
+
+## XML `.modify()`
+
+The methods of the `xml` data type (`modify`, and `value` and `query` on updatable XML) have no PostgreSQL equivalent. Migration Studio doesn't convert the procedure.
+
+## `@@VERSION`
+
+`@@VERSION` returns the SQL Server version text, and Migration Studio generates no equivalent. It doesn't convert the procedure.
+
+## `SET ROWCOUNT`
+
+`SET ROWCOUNT n` limits every later statement of the session, and PostgreSQL has no equivalent. Migration Studio doesn't convert the procedure.
+
+## `RAISERROR` with a variable severity
+
+PostgreSQL maps the severity to a fixed level (`EXCEPTION`, `WARNING` or `NOTICE`) when the code is generated, so the severity must be a literal. Migration Studio doesn't convert the procedure.
+
+## `@@ERROR` read at any other point than right after `INSERT`, `UPDATE` or `DELETE`
+
+Migration Studio converts `@@ERROR` only in the statement right after a DML statement. Any other read isn't converted, and Migration Studio doesn't convert the procedure.
+
+## Indexed views
+
+PostgreSQL can't create an index on a plain view. The view is created, and creating the index on it fails with `cannot create index on relation`.
+
+## `CREATE ROLE ... AUTHORIZATION`
+
+`AUTHORIZATION` isn't part of the PostgreSQL `CREATE ROLE` statement. The statement is passed through unchanged and fails with a syntax error.
+
+## `sp_addrolemember`
+
+Migration Studio reports the `EXEC sp_addrolemember` call and passes it through unchanged, so it fails.
+
+Workaround: after the migration, run `GRANT role TO role` on the target for each membership that the `EXEC` was meant to create.
+
+## Indexes with more than 32 columns
+
+PostgreSQL counts `INCLUDE` columns toward its limit of 32 columns per index and fails with `cannot use more than 32 columns in an index`. SQL Server allows 32 key columns plus up to 1,023 included columns.
+
+## `SERVERPROPERTY` and other server functions in a table function
+
+PostgreSQL has no function named `SERVERPROPERTY`. Migration Studio translates the call as written, and the check that runs the function to find its `RETURNS TABLE` columns fails with `function serverproperty does not exist`. The function isn't created.
+
+## `FULLTEXTSERVICEPROPERTY`
+
+Full-text server properties don't exist in PostgreSQL. The batch is passed through unchanged and fails with a syntax error.
+
+## XML methods that aren't XPath 1.0
+
+`value()`, `nodes()`, `query()`, and `exist()` aren't converted when the XQuery isn't XPath 1.0.
+
+Workaround: before the migration, rewrite them with `xpath()` and `XMLTABLE` in the target DDL.
+
+## Synonyms for objects in another database or server
+
+Migration Studio doesn't convert them.
+
+Workaround: after the migration, on the target. Use views, or `postgres_fdw` for a remote server.
+
+## `FOR JSON`, `OPENJSON`, `STRING_SPLIT`, and some JSON path forms
+
+Migration Studio doesn't convert the forms that Migration Portal doesn't translate.
+
+Workaround: before the migration, rewrite them with the `jsonb` functions and `string_to_table()` or `regexp_split_to_table()` in the target DDL.
+
+## SQL Server system procedures and functions with no PostgreSQL counterpart
+
+Migration Studio doesn't convert them.
+
+Workaround: before the migration, replace each call with the PostgreSQL equivalent or with your own function in the target DDL.
+
+## Database-level and server-level DDL triggers
+
+Migration Studio doesn't convert them.
+
+<!-- TODO(eng): Seen left as T-SQL in the 19 Nov run; plte's notice names only "trigger switch on a database or server". Verify on main. -->
+
+Workaround: after the migration, on the target. Use PostgreSQL event triggers.
+
+## Alias types
+
+`CREATE TYPE ... FROM` can fail to convert.
+
+Workaround: before the migration, create a domain (`CREATE DOMAIN`) in the target DDL.
+
+## Defaults that call `SYSUTCDATETIME()`, `NEWSEQUENTIALID()`, or `SUSER_SNAME()`
+
+They can fail to convert.
+
+Workaround: before the migration, use `now() AT TIME ZONE 'utc'`, `gen_random_uuid()`, and `current_user` in the target DDL.
+
+## Column names that are reserved words in PostgreSQL
+
+They can fail to convert.
+
+Workaround: before the migration, quote the name in the target DDL.
+
+## Schema names with special characters
+
+A schema name with a character such as `&` can fail in the rehearsal and in the migration.
+
+<!-- TODO(eng): The agent runs SET search_path unquoted for a non-PostgreSQL source (MS-190, PostgresSqlExecuter, SchemaManager). Confirm whether it's fixed for the preview. -->
+
+Workaround: before the migration, rename the schema on the source, or leave its tables out of the migration.
+
+<!-- TODO(eng): Entries "Alias types", "Defaults that call SYSUTCDATETIME()...", and "Column names that are reserved words" are failures from the 19 Nov run (MS-195); agent#697 (MIG-13096) and plte 2.53.4 changed the dump and the translator since. Re-run Datasets2016 and remove the entries that no longer fail. -->

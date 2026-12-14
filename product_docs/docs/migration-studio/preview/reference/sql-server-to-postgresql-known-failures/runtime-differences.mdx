@@ -1,0 +1,241 @@
+---
+title: Runtime differences
+navTitle: Runtime differences
+description: Converted SQL Server objects that return different results or fail when called on PostgreSQL.
+deepToC: true
+---
+
+Some converted objects are created but return different results or fail when called.
+
+!!! Note
+The behavior described here was tested with PostgreSQL 19 as the target. It might differ on other PostgreSQL versions.
+!!!
+
+## `bit` results display as true or false
+
+PostgreSQL converts `bit` to `boolean`. The value is the same, but a client that prints or compares the result as `1` or `0` sees `t` or `true`.
+
+Example: a function returns the `bit` value `1`.
+
+| SQL Server | PostgreSQL 19 |
+|------------|---------------|
+| `1`        | `t` (true)    |
+
+## `money` converted to text has four decimals
+
+PostgreSQL converts `money` to `numeric(19,4)`. Casting it to text gives four decimals, where SQL Server gives two.
+
+Example: a function returns the `money` value `1.5`, and the caller casts it with `CAST(... AS varchar(20))`.
+
+| SQL Server | PostgreSQL 19 |
+|------------|---------------|
+| `1.50`     | `1.5000`      |
+
+## `TOP (NULL)` returns every row
+
+Migration Studio converts `TOP (@n)` to `LIMIT`. SQL Server rejects a `NULL` row count with error 1060, but PostgreSQL treats `LIMIT NULL` as no limit and returns every row.
+
+Example: a table function selects `TOP (@n)` rows of a table with three rows, and the caller passes `NULL`.
+
+| SQL Server                                          | PostgreSQL 19 |
+|-----------------------------------------------------|---------------|
+| Msg 1060, TOP or FETCH row count must be an integer | 3 rows        |
+
+## No nesting level limit on procedure calls
+
+SQL Server stops nested procedure calls at level 32 with error 217. PostgreSQL has no such limit, only the stack depth limit, so deep or runaway recursion succeeds or fails differently.
+
+Example: a procedure calls itself 40 times.
+
+| SQL Server                                         | PostgreSQL 19     |
+|----------------------------------------------------|-------------------|
+| Msg 217, maximum nesting level exceeded (limit 32) | succeeds (`CALL`) |
+
+## Rows written in `CATCH` after `ROLLBACK` are lost
+
+On SQL Server, `ROLLBACK` ends the transaction, so an `INSERT` in the `CATCH` block runs in a new committed transaction and survives the `THROW`. On PostgreSQL, the error raised at the end aborts the whole call, including the `INSERT`. This pattern is typical for error logging tables.
+
+Example:
+
+```sql
+BEGIN TRY
+    BEGIN TRAN;
+    SELECT 1 / 0;
+    COMMIT;
+END TRY
+BEGIN CATCH
+    ROLLBACK;
+    INSERT dbo.error_log (msg) VALUES (ERROR_MESSAGE());
+    THROW;
+END CATCH
+```
+
+The procedure fails with a divide by zero error on both databases. Afterward, the log table holds:
+
+| SQL Server | PostgreSQL 19 |
+|------------|---------------|
+| 1 row      | 0 rows        |
+
+## Empty string as a date inside dynamic SQL
+
+Migration Studio doesn't translate the text of a dynamic statement. SQL Server reads `''` as `1900-01-01` when it converts to `datetime`, but PostgreSQL raises `invalid input syntax for type timestamp`.
+
+Example:
+
+```sql
+EXEC ('INSERT INTO dbo.log (d) VALUES (''' + @d + ''')');
+```
+
+When `@d` is an empty string:
+
+| SQL Server                | PostgreSQL 19                                        |
+|---------------------------|------------------------------------------------------|
+| `1900-01-01 00:00:00.000` | ERROR: invalid input syntax for type timestamp: `""` |
+
+## `OPENROWSET(BULK ...)`
+
+Reading a file through `OPENROWSET` has no PostgreSQL equivalent. The procedure is created, and it fails when called. PostgreSQL alternatives are `COPY` and `file_fdw`.
+
+Example:
+
+```sql
+SELECT BulkColumn FROM OPENROWSET(BULK '/tmp/file.txt', SINGLE_CLOB) AS f;
+```
+
+| SQL Server               | PostgreSQL 19                     |
+|--------------------------|-----------------------------------|
+| one row with the file text | ERROR: type "bulk" does not exist |
+
+## Case-insensitive string comparisons
+
+SQL Server compares strings by the column's collation, which is usually case-insensitive, for example `SQL_Latin1_General_CP1_CI_AS`. PostgreSQL compares strings case-sensitively by default. `CHARINDEX`, `LIKE`, and `PATINDEX` patterns match case-sensitively after translation. A case-insensitive `COLLATE` becomes a nondeterministic collation, which PostgreSQL refuses in `LIKE`, regular expressions, and some searches.
+
+Workaround: before cutover, find the queries that rely on case-insensitive matching. Use `lower()` on both sides, `ILIKE`, or the `citext` type, and test searches and joins on text keys.
+
+## Sort order of text
+
+SQL Server sorts text by the column's collation. PostgreSQL sorts text by the target database's collation, so the order of mixed-case and accented values can change.
+
+Workaround: choose the target database's locale deliberately when you create it, and add `COLLATE` to `ORDER BY` where the order matters.
+
+## Trailing blanks in `char(n)` values and `N'...'` literals
+
+SQL Server keeps trailing blanks in `char(n)` and `nchar(n)` values when you concatenate them, and treats an `N'...'` literal as a Unicode string. In PostgreSQL, trailing blanks in `char(n)` values aren't significant and are removed when the value is cast to text or concatenated. An `N'...'` literal is a `character` literal, so `'x' || N' ' || 'y'` gives `'xy'`.
+
+Workaround: after the migration, use `varchar` or `text` where trailing blanks matter, and drop the `N` prefix from string literals.
+
+## `CONCAT()` in generated columns and index expressions
+
+SQL Server allows `CONCAT()` in a computed column or an index expression. In PostgreSQL, `concat()` isn't immutable, so a generated column or an index expression that uses it fails with `generation expression is not immutable`.
+
+Workaround: before the migration, use the `||` operator in the target DDL, with `coalesce()` around each operand that can be `NULL`, because `||` returns `NULL` when an operand is `NULL`.
+
+## Empty string in a numeric context
+
+SQL Server converts an empty string to 0 in a numeric context. PostgreSQL raises an error. For a PostgreSQL target, translated code calls helper functions in an `edb_sys` schema to keep SQL Server's behavior. The DMS agent doesn't install `edb_sys` on the target, so these objects fail when they run until it exists. SQL that your application sends isn't translated.
+
+<!-- TODO(eng): edb_sys isn't installed on the DMS path (open). Update the entry when it is. -->
+
+Workaround: before the migration, review the converted DDL for calls to `edb_sys`. See [Assessing and converting the schema](../../migrating/assessing-and-converting). After the migration, change application SQL that sends `''` for numeric values.
+
+## `SET IDENTITY_INSERT` and `SCOPE_IDENTITY()`
+
+SQL Server lets you insert explicit values in an identity column with `SET IDENTITY_INSERT ON`, and `SCOPE_IDENTITY()` returns the last identity value of the current scope. In PostgreSQL, an identity column becomes `GENERATED ALWAYS AS IDENTITY`, so an explicit value needs `OVERRIDING SYSTEM VALUE`. `SCOPE_IDENTITY()` and `@@IDENTITY` become a read of the identity sequence's current value, which isn't limited to the current scope.
+
+Workaround: after the migration, use `INSERT ... RETURNING` to get generated keys, and add `OVERRIDING SYSTEM VALUE` where the application inserts its own key values.
+
+## Procedures that return result sets
+
+A procedure that returns a result set becomes a function that returns a table, or a procedure that returns cursors.
+
+Workaround: after the migration, call it with `SELECT * FROM proc(...)`, or fetch from the returned cursors. Update the application's data access code.
+
+## Procedures that return a status with `RETURN n`
+
+The procedure gets an `INOUT` parameter for the status value.
+
+Workaround: after the migration, pass a variable for the status parameter in every call.
+
+## `TRY...CATCH`, `XACT_ABORT`, and transaction statements in procedures
+
+In PostgreSQL, an exception rolls back the work of the block that caught it. Transaction statements in a converted procedure act on the procedure's own work only, and keep different data than SQL Server in some cases. See also [Rows written in `CATCH` after `ROLLBACK` are lost](#rows-written-in-catch-after-rollback-are-lost).
+
+Workaround: before cutover, review the error handling of procedures that change data, and test their failure paths.
+
+## `ERROR_NUMBER()` and the other error functions
+
+Migration Studio approximates `ERROR_NUMBER()`, `ERROR_SEVERITY()`, `ERROR_STATE()`, `ERROR_PROCEDURE()`, and `ERROR_LINE()`. `ERROR_LINE()` returns a line of the converted body.
+
+Workaround: after the migration, don't rely on SQL Server error numbers in the application. Use the SQLSTATE instead.
+
+## Triggers that fire once per statement
+
+SQL Server fires a trigger once per statement, and the trigger reads all affected rows from `inserted` and `deleted`. In PostgreSQL, an `INSTEAD OF` trigger on a table becomes a `BEFORE` row trigger, which runs once per row. Triggers run with the privileges of the calling user.
+
+Workaround: before cutover, review triggers whose logic depends on seeing all rows of a statement at once.
+
+## `DATEFIRST`, `DATEFORMAT`, and `LANGUAGE` settings
+
+In SQL Server, these session settings change week numbers, date parsing, and month names. In PostgreSQL, week and weekday numbers assume `DATEFIRST 7`, and month names from `to_char()` are always English.
+
+Workaround: before cutover, review date-part logic and date formatting in converted code and reports.
+
+## Precision of `datetime2(7)`, `time(7)`, and `datetimeoffset(7)`
+
+SQL Server stores 100-nanosecond precision. PostgreSQL timestamps store microseconds, so the seventh fractional digit is lost.
+
+<!-- TODO(eng): Confirm whether the writer rounds or truncates the seventh digit (SqlServerDialect notes TIME(7) maps to nanosecond precision that the writer doesn't support). -->
+
+Workaround: don't compare or key on the seventh digit.
+
+## Time zone offsets in `datetimeoffset`
+
+SQL Server keeps the offset of each value. `timestamp with time zone` in PostgreSQL stores an instant and shows it in the session's time zone, so the original offset isn't kept.
+
+<!-- TODO(eng): Confirm the target type Portal and the writer use for datetimeoffset. -->
+
+Workaround: before the migration, store the offset in a separate column if the application needs it.
+
+## Table hints
+
+Hints such as `NOLOCK`, `UPDLOCK`, `HOLDLOCK`, and `ROWLOCK` control locking in SQL Server. In PostgreSQL, readers don't block writers, and most hints have no counterpart.
+
+Workaround: after the migration, use `SELECT ... FOR UPDATE` where the code relies on a hint that holds locks.
+
+## `OPTION (MAXRECURSION n)`
+
+SQL Server stops a recursive query at the limit. `WITH RECURSIVE` in PostgreSQL has no recursion limit.
+
+Workaround: before the migration, add a depth column and a condition to stop the recursion in the target DDL.
+
+## `HASHBYTES()` on `nvarchar` values
+
+SQL Server hashes the UTF-16 bytes of the value. Converted `HASHBYTES()` calls use the `pgcrypto` extension, and PostgreSQL hash functions hash the UTF-8 bytes of a text value, so the hashes differ.
+
+<!-- TODO(eng): Confirm that the converted call hashes the UTF-8 text (pgcrypto digest), so the results differ from SQL Server's for nvarchar. -->
+
+Workaround: don't compare hashes computed on the two systems. Compare the values themselves, or convert the encoding first.
+
+## Application code that writes `bit` values
+
+A `bit` column becomes `boolean`, so application code that writes or reads 0 and 1 needs to change. See also [`bit` results display as true or false](#bit-results-display-as-true-or-false).
+
+<!-- TODO(eng): Confirm that plte maps bit to boolean for a PostgreSQL target (inferred from the repair handlers "0/1 for a bit column" and "0/1 passed to a bit procedure parameter -> quoted literal '0' / '1'"). -->
+
+Workaround: after the migration, change the application code.
+
+## NUL characters in text
+
+SQL Server character data can contain NUL characters (`CHAR(0)`). PostgreSQL text values can't.
+
+Workaround: before the migration, set `agent.config.transformation.enable.nullchar.replacement` to `"true"` in `migration.yaml`, so the DMS agent removes them.
+
+## `DateStyle` on an EPAS target in Oracle compatibility mode
+
+On an EPAS target in Oracle compatibility mode, the default `DateStyle` is `Redwood`, so a timestamp cast to text looks different than on PostgreSQL.
+
+<!-- TODO(eng): Applies only once SQL Server to EPAS works end to end (OPEN-1: Migration Portal allows SQL Server sources only with a PostgreSQL 19 target today). -->
+
+Workaround: after the migration, format timestamps explicitly in queries and reports that compare or display them as text.
+
+<!-- TODO(eng): Entries from "Case-insensitive string comparisons" on are not tested with PostgreSQL 19. Entries on text sorting, trailing blanks, CONCAT(), HASHBYTES(), and the EPAS DateStyle are PostgreSQL and EPAS behavior verified during the WideWorldImporters work (EPAS 15 and postgres:16), not Portal-specific. The rest comes from plte notices and repair handlers (2.53.4). Confirm each against the shipped version. -->
