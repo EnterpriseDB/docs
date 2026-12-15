@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect } from "react";
+import React, { useCallback, useEffect, useMemo } from "react";
 import { Badge } from "react-bootstrap";
 import {
   useClearRefinements,
@@ -9,6 +9,7 @@ import {
 import { products } from "../../constants/products";
 import { capitalize } from "../../constants/utils";
 import useSiteMetadata from "../../hooks/use-sitemetadata";
+import useSearchProducts from "../../hooks/use-search-products";
 
 const labelForItem = (item, translation) => {
   return translation[item.label]
@@ -128,6 +129,21 @@ const SingleFacetRefinement = ({
   sortBy,
 }) => {
   const { items, refine } = useRefinementList({ attribute, limit, sortBy });
+  // The index names products by registry key: their names come from the
+  // registry, then products.js for anything it lacks.
+  const { byKey } = useSearchProducts();
+  const translation = useMemo(
+    () => ({
+      ...products,
+      ...Object.fromEntries(
+        [...byKey].map(([key, { name, noSearch }]) => [
+          key,
+          { name, noSearch },
+        ]),
+      ),
+    }),
+    [byKey],
+  );
 
   if (!hideIfEmpty || items?.length)
     return (
@@ -136,7 +152,7 @@ const SingleFacetRefinement = ({
         items={items}
         refine={refine}
         showBadge={showBadge}
-        translation={products}
+        translation={translation}
         sortFunction={null}
       />
     );

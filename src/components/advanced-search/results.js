@@ -6,16 +6,13 @@ import {
   useInstantSearch,
 } from "react-instantsearch";
 import { AdvancedPageHit } from "./index";
-import { products } from "../../constants/products";
-import { capitalize } from "../../constants/utils";
 import useSiteMetadata from "../../hooks/use-sitemetadata";
+import useSearchProducts from "../../hooks/use-search-products";
 import { trackSearchEvent } from "../search/analytics";
 
-const prettyProductName = (product) => {
-  return products[product] ? products[product].name : capitalize(product);
-};
-
 const ResultsSummary = () => {
+  // Product refinements are registry keys (the index's).
+  const { nameOf: prettyProductName } = useSearchProducts();
   const { results: res } = useInstantSearch();
   const { items } = useCurrentRefinements();
 
