@@ -312,7 +312,7 @@ Most migrations don't need `agent.config`.
 
 ### Extracting the SQL Server schema with `sqlpackage`
 
-The agent can't extract the schema of a SQL Server source without Microsoft `sqlpackage`, so every SQL Server migration needs this setting. Install `sqlpackage` on the data plane host, and set its path in `schema.sqlpackage.path`:
+The agent can't extract the schema of a SQL Server source without Microsoft `sqlpackage`, so every SQL Server migration needs this setting or the script option below. Install `sqlpackage` on the data plane host, and set its path in `schema.sqlpackage.path`:
 
 ```yaml
 agent:
@@ -324,7 +324,49 @@ agent:
 
 If `schema.sqlpackage.path` isn't set, the agent looks for `sqlpackage` on its `PATH`. If it finds neither, **Assess the source database** fails with an error that says so.
 
-Microsoft supports `sqlpackage` on Linux on x86_64 hosts only, and it isn't part of the Migration Studio packages. See [Installing the data plane](../install/installing-data-plane#installing-sqlpackage-for-sql-server-sources).
+Microsoft supports `sqlpackage` on Linux on x86_64 hosts only, and it isn't part of the Migration Studio packages. See [Installing the data plane](../install/installing-data-plane#installing-sqlpackage-for-sql-server-sources). On a host of another architecture, [use a script exported on another host](#using-a-script-exported-on-another-host).
+
+#### Using a script exported on another host
+
+Use this option when `sqlpackage` can't run on the data plane host, for example on an arm64 or ppc64le host. A DBA exports the schema with `sqlpackage` on an x86_64 machine. The agent reads the exported file instead of running `sqlpackage`.
+
+The agent still connects to the source database to read the rest of what the assessment needs, so the data plane host needs access to the source.
+
+1. On an x86_64 machine that can reach the source SQL Server, install `sqlpackage`. The machine can run Windows, Linux, or macOS. On Windows, use `sqlpackage.exe` with the same options.
+
+1. Extract the source database into a `.dacpac` file:
+
+   ```shell
+   sqlpackage /Action:Extract /SourceServerName:"<host>,<port>" /SourceDatabaseName:"<database>" /SourceUser:"<user>" /SourcePassword:"<password>" /SourceTrustServerCertificate:true /TargetFile:"<database>.dacpac" /p:IgnorePermissions=False
+   ```
+
+1. Generate the script from the `.dacpac` file:
+
+   ```shell
+   sqlpackage /Action:Script /SourceFile:"<database>.dacpac" /TargetServerName:"<host>,<port>" /TargetDatabaseName:"master" /TargetUser:"<user>" /TargetPassword:"<password>" /TargetTrustServerCertificate:true /OutputPath:"<database>.sql"
+   ```
+
+1. Copy `<database>.sql` to the data plane host. Put it where the agent's service user can read it.
+
+1. In the `agent.config` block of `migration.yaml`, set `schema.sqlpackage.script` to the full path of the file:
+
+   ```yaml
+   agent:
+     config:
+       schema:
+         sqlpackage:
+           script: /home/dms/northwind.sql
+   ```
+
+Keep these points in mind:
+
+- The `Script` command must target the `master` database. A script generated against the source database itself creates nothing.
+- Keep `/p:IgnorePermissions=False` in the `Extract` command, so the script keeps the permissions of the source.
+- The login needs `VIEW DEFINITION`, as for any SQL Server source. See [Schema extraction](../prepare/sql-server-source#extracting-the-schema).
+- `/SourceTrustServerCertificate:true` and `/TargetTrustServerCertificate:true` are for a server with a self-signed certificate. Remove them if the server's certificate is trusted.
+- Set `schema.sqlpackage.script` instead of `schema.sqlpackage.path`. With a script, the agent doesn't run `sqlpackage`.
+
+Every run of **Assess the source database**, including a reassessment, reads the file again. After a schema change on the source, export the script again, replace the file, and assess again.
 
 ## Finding files and logs
 
