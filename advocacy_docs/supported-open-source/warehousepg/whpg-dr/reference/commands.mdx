@@ -91,6 +91,18 @@ whpg-dr backup my_cluster --name before_schema_migration
 
 ---
 
+## whpg-dr cancel replica
+
+Stops the replica command that holds the cluster lock, such as `replica enable` or `replica step`. The command sends `SIGTERM`, waits up to 30 seconds for the lock to be released, and never cancels a backup, restore, promote, or status command. Run it on the host that runs the operation. See [Canceling a replica command](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#canceling-a-replica-command).
+
+```bash
+whpg-dr cancel replica <cluster_name>
+```
+
+Run the command that you canceled to resume it. If no replica operation is running, `cancel replica` prints so and exits 0.
+
+---
+
 ## whpg-dr check
 
 Runs health checks against all segments to verify that WAL archiving is configured and working correctly. Run after [configuring the primary cluster](../setting-up-primary/configuring-primary) to confirm the setup is healthy.
@@ -203,7 +215,7 @@ The `--restart-mode` modes are:
 
 ## whpg-dr configure restore
 
-Configures the DR cluster for restore. Reads the restore YAML, checks the WarehousePG version on the coordinator and every segment host, maps source segments to DR hosts, generates Barman restore configuration files, and distributes them to all DR segment hosts. A WarehousePG major version that differs from the backup's returns an error, and an older minor or patch release returns a warning. See [Setting up the DR cluster](../configuring-dr) for setup instructions.
+Configures the DR cluster for restore. Reads the restore YAML, checks the WarehousePG version on the coordinator and every segment host, maps source segments to DR hosts, generates Barman restore configuration files, and distributes them to all DR segment hosts. A WarehousePG major version that differs from the backup's returns an error, and an older minor or patch release returns a warning. While a [hot standby](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/) is enabled, the command fails if the new file changes the DR hosts, the `pg_user`, or the repository. See [Changing the restore configuration](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#changing-the-restore-configuration). For setup instructions, see [Setting up the DR cluster](../configuring-dr).
 
 ```bash
 whpg-dr configure restore <restore_config_file> [options]
@@ -287,11 +299,42 @@ whpg-dr delete <cluster_name> [options]
 Deleting a backup removes all restore points associated with it. Retain at least one base backup at all times.
 !!!
 
+If the backup is the anchor of a [hot standby](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/), the command prints a warning and carries on. The replica keeps serving its anchor, but can no longer be restored there. See [Deleting backups and retention](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#deleting-backups-and-retention).
+
 **Example:**
 
 ```bash
 whpg-dr delete my_cluster --backup-name 20260513T181327_base_backup
 ```
+
+---
+
+## whpg-dr estimate-defer
+
+Suggests a `vacuum_defer_cleanup_age` value for the primary cluster, based on its transaction rate, to reduce recovery conflicts on a [hot standby](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/). The command changes nothing. Run it on the primary coordinator host during a busy period. See [Tuning recovery conflicts](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#tuning-recovery-conflicts).
+
+```bash
+whpg-dr estimate-defer <cluster_name> --interval <duration> [--window <duration>] --margin <factor>
+```
+
+| Option | Description |
+|--------|-------------|
+| `--interval <duration>` | Required. Time between the two samples. |
+| `--window <duration>` | Source time between the restore points of two consecutive steps. Defaults to the value of `--interval`. |
+| `--margin <factor>` | Required. Safety factor, at least 1. |
+
+The command prints a table with a delta and an `xmin` lag column for each content, the suggested value, and the `gpconfig` command that applies it. For example:
+
+```bash
+whpg-dr estimate-defer my_cluster --interval 30s --window 5m --margin 2
+__OUTPUT__
+Suggested vacuum_defer_cleanup_age: 47640
+Apply on the source with: gpconfig -c vacuum_defer_cleanup_age -v 47640 && gpstop -u
+```
+
+The command also prints the table and the sampled transaction counts, which this example omits, and a note that append-optimized tables are protected only when the primary runs WarehousePG 7.6.0 or later. It prints no suggestion and exits 0 if the samples saw no transactions. Sample again. It exits 1 if the suggestion exceeds the maximum of 1000000. In that case, shorten the window by stepping more often, end long-running transactions, or accept more conflict cancellations.
+
+Use a `--window` longer than the step cadence when restore points are taken less often than the replica steps, and leave room for a step that fails or is skipped. A transaction that's running at the restore point a step moves to, such as a long load or a session that's idle in a transaction, adds its own age, which no earlier sample sees. Sample over a representative period.
 
 ---
 
@@ -357,11 +400,19 @@ No configured clusters found.
 
 ## whpg-dr list-restore
 
-Shows the current restore state of the DR cluster, including the last completed restore point, the base backup used, and the status and replay LSN of each segment.
+Shows the current restore state of the DR cluster, including the last completed restore point, the base backup used, and the status and replay LSN of each segment. On a cluster that has a hot standby, the output starts with a `Replica` section. It reports the state from the files on the DR coordinator only and doesn't contact the hosts, so use [`replica status`](#whpg-dr-replica-status) for the live view.
 
 ```bash
 whpg-dr list-restore my_cluster
 __OUTPUT__
+Replica
+-------
+State:          serving
+Reads trusted:  yes
+Generation:     1
+Anchor:         20260615-143022R (backup 20260601T120000_base_backup)
+Details:        whpg-dr replica status my_cluster
+
 Latest Completed Restore
 ------------------------
 Restore point:  20260615-143022R
@@ -426,15 +477,174 @@ Promotes the DR cluster from recovery mode to a writable primary. After promotio
 
 This command is blocked while the cluster has an unfinished or failed restore state. Inspect the state with `whpg-dr list-restore` and either retry with `whpg-dr restore --resume-failed` or run a new full restore before promoting.
 
+A serving [hot standby](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/) is promoted in place, at its current anchor, without a restart or ending open sessions. See [Failing over](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#failing-over). On a replica, run `promote` on the coordinator's host. See [Reviewing access rules after the promote](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#reviewing-access-rules-after-the-promote).
+
 ```bash
 whpg-dr promote <cluster_name> [options]
 ```
 
 | Option | Description |
 |--------|-------------|
+| `--coordinator-host-mismatch-ok` | Proceed although the replica coordinator's host in `restore.json` doesn't resolve to an address of this host, for example because the coordinator's address is behind NAT. Run `promote` on the coordinator's host. The `--skip-checks` option doesn't waive this check. |
 | `--dry-run` | Print planned actions without executing. |
 | `--gphome <path>` | Path to the WarehousePG installation directory. Defaults to `$GPHOME` or `/usr/local/greenplum-db`. |
-| `--skip-checks` | Skip the pre-promote segment state check. Only use this option if you understand the risk of promoting a cluster that hasn't fully completed recovery. |
+| `--skip-checks` | Skip the pre-promote segment state check. Only use this option if you understand the risk of promoting a cluster that hasn't fully completed recovery. On a replica, it accepts nodes that left recovery outside `promote` and turns the restore-state, node-state, and tablespace checks into warnings. It never bypasses a pending step, a node that can't be probed, or a node that isn't paused at the anchor. |
+| `--yes` | Answer yes to the confirmation. On a serving replica, this promotes in place, or stops the replica for the restart path. |
+
+---
+
+## whpg-dr replica
+
+Manages a [hot standby](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/) on the recovery site. Run every `replica` command on the DR coordinator. See [Operating hot standby](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating).
+
+All `replica` subcommands accept this option:
+
+| Option | Description |
+|--------|-------------|
+| `--gphome <path>` | Path to the WarehousePG installation directory on the cluster hosts. Defaults to `$GPHOME` on this host, then `/usr/local/greenplum-db`. Set it, or set `GPHOME` in the crontab, for a scheduled `replica step` on a non-default installation. |
+
+---
+
+## whpg-dr replica disable
+
+Returns the DR cluster to the state it had after the restore, before [`replica enable`](#whpg-dr-replica-enable). The cluster is stopped and still in recovery, and you can run `restore --delta` or `promote` on it. Run it before a replica host and port is reused by another instance. See [Disabling the replica](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#disabling-the-replica).
+
+```bash
+whpg-dr replica disable <cluster_name> [options]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--dry-run` | Print the plan without changing anything. |
+| `--force` | Abandon a pending step, recording the stranded state as an unresolved restore record. Also skips a node whose host can't be reached over SSH. |
+| `--yes` | Skip the confirmation. |
+
+---
+
+## whpg-dr replica enable
+
+Turns a cluster that `whpg-dr restore` restored into a serving read replica, anchored at the restore point that the restore stopped at. An interrupted enable resumes where it stopped when you run it again. See [Enabling the replica](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#enabling-the-replica), [Understanding replica files](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#understanding-replica-files), and [Using backups from earlier releases](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#using-backups-from-earlier-releases).
+
+```bash
+whpg-dr replica enable <cluster_name> [options]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--client-network <cidr>` | A network whose clients can log in with a password as any role. Repeatable. Without it, other roles can log in with a password over loopback only. Not inherited across a re-enable. |
+| `--dry-run` | Run the prechecks and print the full plan without changing anything. |
+| `--timeout <duration>` | How long to wait until every node is paused at the anchor. Defaults to `30m`. `0` waits forever. |
+| `--yes` | Skip confirmations. |
+
+---
+
+## whpg-dr replica start
+
+Brings a stopped replica back to serving. The command starts every stopped host with the configuration already on disk, and checks that every host is paused at the anchor and that a test query passes. If configuration files are missing or stale, it points to `replica enable`. See [Stopping and starting the replica](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#stopping-and-starting-the-replica).
+
+```bash
+whpg-dr replica start <cluster_name> [options]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--dry-run` | Show what would be started without changing anything. |
+| `--timeout <duration>` | How long to wait for every node to pause at the anchor. Defaults to `30m`. `0` waits forever. |
+| `--yes` | Accepted for consistency with the other replica commands. `start` never prompts. |
+
+---
+
+## whpg-dr replica status
+
+Reports the replica's state, staleness, and configuration audit. The command is read-only and safe to run at any time, and its exit code carries the verdict for scripts. See [Monitoring with replica status](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#monitoring-with-replica-status).
+
+```bash
+whpg-dr replica status <cluster_name> [--json]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--json` | Print the report as a JSON object. The `exit_code` field carries the verdict. |
+
+| Exit code | Meaning |
+|-----------|---------|
+| 0 | Serving and trusted, no findings. |
+| 1 | No report, for example because restore isn't configured. |
+| 10 | Replica switch is off: never enabled, disabled, or promoted. |
+| 11 | Enabling is in progress or was interrupted. Run `replica enable` again to finish. |
+| 12 | A replica step is pending on a healthy replica. |
+| 13 | Unhealthy: stopped, unknown, degraded, disabling, inconsistent, or serving with a finding. |
+
+A healthy replica prints:
+
+```text
+Replica Switch
+--------------
+Switch:            on
+Status:            enabled (serving)
+Generation:        2
+Enabled at:        <time>
+Anchor:            backup <backup>, restore point <restore_point>, published 14m ago
+Conflict cancels:  3 (recovery-conflict cancellations since each node started)
+Resource manager:  group (inherited from the backup)
+Client networks:   10.1.0.0/16
+
+Trust
+-----
+SERVING
+
+Nodes
+-----
+CONTENT      HOST    STATE   REPLAY LSN  ANCHOR LSN  AT ANCHOR  CAPACITY MARGIN       GEN
+coordinator  <host>  paused  <lsn>       <lsn>       yes        +150 (max_connections) 2
+...
+
+Staleness
+---------
+anchored reads at <restore_point>; no newer restore point exists
+newest restore point is 14m old
+
+Findings
+--------
+none
+
+Exit code: 0
+```
+
+---
+
+## whpg-dr replica step
+
+Advances a serving replica to a newer restore point without restarting any host. An interrupted step resumes when you run it again. See [Scheduling steps](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#scheduling-steps).
+
+```bash
+whpg-dr replica step <cluster_name> [options]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--cron` | Scheduled mode. Never prompts. Exits 0 silently when there's nothing to do, exits 0 with one line when another operation holds the lock, and exits 1 on any refusal or timeout. |
+| `--dry-run` | Run the read-only checks and print the full plan without changing anything. |
+| `--target-name <restore_point>` | Restore point to advance to. Defaults to `latest`. A step only moves forward. |
+| `--timeout <duration>` | How long to wait until every node is paused at the target. Defaults to no limit, or `30m` under `--cron`. |
+| `--yes` | Skip confirmations. |
+
+Every node must be running. Sessions stay connected, but running queries can be canceled by recovery conflicts while replay catches up. Queries read the new restore point only when the step finishes. On success, the command prints the new anchor and the number of recovery-conflict cancellations during the catch-up. A count above 0 is the signal to tune the replica. See [Tuning recovery conflicts](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#tuning-recovery-conflicts). For cron guidance, see [Scheduling steps](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#scheduling-steps).
+
+---
+
+## whpg-dr replica stop
+
+Fast-stops every replica host but keeps the replica enabled. `replica status` then reports `STOPPED` with exit code 13, and `replica start` brings the replica back. See [Stopping and starting the replica](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#stopping-and-starting-the-replica).
+
+```bash
+whpg-dr replica stop <cluster_name> [options]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--dry-run` | Show what would be stopped without changing anything. |
+| `--yes` | Skip the confirmation. |
 
 ---
 
@@ -442,7 +652,9 @@ whpg-dr promote <cluster_name> [options]
 
 Restores the DR cluster from a base backup and WAL to a named restore point. Run on the DR cluster's coordinator host. See [Cold DR](../performing-disaster-recovery/cold-dr), [Warm DR](../performing-disaster-recovery/warm-dr), and [Point-in-time recovery](../performing-disaster-recovery/pitr) for usage in context.
 
-A full restore requires empty target data directories on the DR cluster. With S3 storage, the per-segment tablespace directories (`<location>/<dbid>` for each tablespace in the backup) must also be empty, because files left by an earlier restore can survive and return incorrect query results. Only `--delta` and `--resume-failed` reuse existing data directories.
+On a DR cluster with an enabled hot standby, `restore` runs only after [`replica stop`](#whpg-dr-replica-stop). To move the replica forward, run [`replica step`](#whpg-dr-replica-step). To start again from another backup, [rebuild the replica](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#rebuilding-the-replica).
+
+A full restore requires empty target data directories on the DR cluster. With S3 storage, the per-segment tablespace directories (`<location>/<dbid>` for each tablespace in the backup) must also be empty, because files left by an earlier restore can survive and return incorrect query results. Only `--delta` and `--resume-failed` reuse existing data directories. With S3 storage, `--resume-failed` first empties the data directory and the `<location>/<dbid>` tablespace directories of each segment that it restores again, which are the segments whose base restore didn't finish or whose tablespace links are broken, because the restore of a cloud backup writes into empty directories only. It refuses a segment that has a running postgres instead of clearing it.
 
 Before restoring, the command checks the WarehousePG version on the coordinator and every segment host, and it repeats the check for `--delta` and `--resume-failed`. A different major version returns an error, and an older minor or patch release returns a warning. It also refuses incomplete, in-progress, and `FAILED` backups. For a `FAILED` backup, it reports whether the mark is stale or real. See [Stale FAILED mark on S3 storage](../troubleshooting#stale-failed-mark-on-s3-storage).
 
@@ -458,7 +670,7 @@ whpg-dr restore <cluster_name> [options]
 | `--delta` | Advance the DR cluster from its current restore point to a later one, without applying the base backup from scratch. Requires an existing restored state. Configuration changes such as `barman_options.wal_prefetch` take effect on the next delta run without a new full restore. |
 | `--barman-jobs <n>` | Parallel workers per segment. Defaults to `1`. Overrides [`barman_options.jobs`](configuration#restore-configuration-yaml) from the configuration. Raise it to increase parallelism. Most impactful for S3 storage, where download concurrency is often the bottleneck. |
 | `--dry-run` | Print the planned restore operations without executing. |
-| `--force` | Skip confirmation when superseding an unresolved restore goal. |
+| `--force` | Skip the confirmation that a full restore asks for before it supersedes an unresolved restore goal. An earlier restore that didn't finish leaves such a goal, and so does [`replica disable --force`](#whpg-dr-replica-disable). Pass `--force` in scripts, which can't answer the prompt. |
 | `--gphome <path>` | Path to the WarehousePG installation directory. Defaults to `$GPHOME` or `/usr/local/greenplum-db`. |
 | `--resume-failed` | Continue a previously interrupted restore, reusing the original target. Can't be combined with `--target-name`. |
 | `--wal-replay-timeout <duration>` | Timeout for each segment's WAL replay phase. Set to `0` to disable. Accepts a positive integer with a unit suffix (`30s`, `5m`, `1h`). |

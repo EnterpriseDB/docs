@@ -223,6 +223,33 @@ Error: WAL replay failed: segments are not running and not in expected recovery 
     whpg-dr restore my_cluster --resume-failed
     ```
 
+### Delta restore reports missing `PG_VERSION` in directories that have it
+
+**Symptom:**
+
+```
+Error: --delta requires existing restored data directories (missing PG_VERSION): sdw1:/data1/primary/gpseg0, ...
+```
+
+Every directory in the message does contain a `PG_VERSION` file.
+
+**Cause:** `whpg-dr` checks each data directory by running `test -f <data_dir>/PG_VERSION` over SSH, and it expects the output to be exactly `exists`. If SSH prints anything else when it connects, the check counts the directory as missing. A common cause is the host-key warning `Warning: Permanently added '<host>' (ECDSA) to the list of known hosts.`, which SSH prints on every connection when it can't save the host key. The data isn't affected.
+
+**Resolution:** Run the check by hand from the host where you run `whpg-dr`, and compare the output:
+
+```bash
+ssh gpadmin@<host> "test -f <data_dir>/PG_VERSION && echo exists || echo missing"
+```
+
+The command must print only `exists`. If it prints other lines, remove the cause, for example by saving the host keys in `~/.ssh/known_hosts`. Or silence SSH warnings for the `gpadmin` user in `~/.ssh/config`:
+
+```text
+Host *
+    LogLevel ERROR
+```
+
+Then run the delta restore again.
+
 ### Stale FAILED mark on S3 storage
 
 1.1.0 and earlier releases with S3 storage could mark a good backup as `FAILED` in the bucket when a restore attempt checked it from the recovery site.
@@ -284,3 +311,131 @@ ERROR: The validity of a failed backup cannot be checked
 1. Change `status=FAILED` to `status=DONE` and the `error=` line to `error=None`. Leave all other lines unchanged.
 
 1. Run `whpg-dr check-backup <cluster_name> --backup-name <backup_name>` on the recovery site. It must report success before you run `restore`.
+
+## Hot standby issues
+
+To diagnose a problem with the replica, run `whpg-dr replica status <cluster_name>` and look up its output in [Resolving replica states](#resolving-replica-states). If the output mentions an unresolved restore record, run `whpg-dr list-restore <cluster_name>` to see the record. For the full report, see [Monitoring with replica status](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#monitoring-with-replica-status).
+
+### Resolving replica states
+
+The following table lists what `whpg-dr replica status` prints on its `Trust` line, with the exit code that it returns, and the action to take for each. Entries that start with `Finding` are lines that the report prints as `FINDING: <text>`.
+
+| `replica status` output | Cause | Action |
+|-------------------------|-------|--------|
+| `SERVING` (exit 0) | No issue. The replica is healthy. | None. To advance the replica, see [Scheduling steps](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#scheduling-steps). |
+| `SERVING (step ... pending)` (exit 12) | A step was interrupted. | Run `replica step` again, as described in [Scheduling steps](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#scheduling-steps). To abandon the step, run `replica disable --force` and then a full restore, as described in [Disabling the replica](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#disabling-the-replica). `promote` and `replica enable` fail until then. |
+| `STOPPED` (exit 13) | `replica stop` ran, or every host crashed. | Run `replica start`, as described in [Stopping and starting the replica](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#stopping-and-starting-the-replica). To fail over instead, see [Failing over](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#failing-over). |
+| `STOPPED`, anchor moved (exit 13) | A delta restore ran while the replica was stopped. | Run `replica enable`, because `replica start` fails, as described in [Enabling the replica](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#enabling-the-replica). To fail over instead, see [Failing over](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#failing-over). |
+| `ENABLING` (exit 11) | An enable was interrupted. | Run `replica enable` again, as described in [Enabling the replica](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#enabling-the-replica). |
+| `DISABLING` (exit 13) | A disable was interrupted. | Run `replica disable` again, with `--force` if it was abandoning a step, as described in [Disabling the replica](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#disabling-the-replica). |
+| `INCONSISTENT`, `whpg_replica.conf` missing everywhere (exit 13) | A full restore ran over the replica. | Run `replica enable`, as described in [Enabling the replica](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#enabling-the-replica). |
+| `INCONSISTENT`, no-downtime promote didn't finish (exit 13) | A promote was interrupted. | Run `promote` again. See [Interrupted promote](#interrupted-promote). |
+| `INCONSISTENT`, other causes (exit 13) | Something outside `whpg-dr` changed the replica. | Run the action that the `Trust` line gives after the dash. If the replica can't recover, [rebuild it](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#rebuilding-the-replica). |
+| Finding: unresolved restore record (exit 13, or `OFF` with exit 10) | A restore failed, or `replica disable --force` ran. | Run `whpg-dr list-restore` to see the record. To finish a failed restore, run `whpg-dr restore --resume-failed`, as described in [`restore`](/supported-open-source/warehousepg/whpg-dr/reference/commands#whpg-dr-restore). Otherwise, run a full restore, as described in [Running the initial restore](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#running-the-initial-restore). |
+| `OFF` (exit 10) after a promote | The cluster was promoted. | To serve as a replica again, [rebuild the replica](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#rebuilding-the-replica).
+
+### Responding to `Still waiting for` messages
+
+While `replica step` or `replica start` waits, it prints `Still waiting for <N> node(s): <content> (<reason>)` about every 30 seconds. The reason tells you what to do:
+
+- **`WAL replay not paused yet (replay LSN <lsn>)`, with the LSN advancing**: This is normal catch-up. Wait.
+- **`WAL replay not paused yet: waiting for WAL it cannot read from the backup repository`**, or the same message with `not advanced for <duration>`: The node can't read the next WAL file because the repository is slow or unreachable, or a recovery conflict with a long query holds its replay. A node that can't read WAL waits in recovery, and the replica keeps serving its published anchor. Check the node's server log for `restore_command` errors and check the backup repository. Replay continues by itself once the WAL can be read.
+- **`paused at <lsn>, behind target <lsn>`**: Replay was paused manually, in which case you run `replica step` again, or the source raised a capacity setting. See [Raising a capacity setting](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#raising-a-capacity-setting).
+- **`no poll completed — probe to <host>:<port> still in flight`**: Check SSH and the network from the DR coordinator.
+
+`replica status` watches a node that's waiting for WAL or fetching WAL from the repository. If the node is still at the same position 15 seconds later, `status` reports a finding and exits with code 13.
+
+After a timeout, run the same command again. An interrupted step resumes where it stopped.
+
+### Resolving a failed step
+
+A [step](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#scheduling-steps) moves the replica forward to a newer restore point. While a step is unfinished, `replica status` reports it as pending, and `promote` and `replica enable` fail.
+
+A step that fails leaves queries on the published anchor. If it fails while publishing, the replica might already serve the target. `replica status` and `list-restore` report whether that's the case.
+
+To continue, fix the cause and run [`replica step`](/supported-open-source/warehousepg/whpg-dr/reference/commands#whpg-dr-replica-step) again. The step resumes, and a newer target moves it forward. To abandon the step, run [`replica disable --force`](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#disabling-the-replica). Don't delete the file that records the pending step manually. See [Understanding replica files](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#understanding-replica-files).
+
+| Message | What to do |
+|---------------------|------------|
+| `the replica is not in a steppable state:` | Run the action that each host line gives. For a stopped host, run [`replica start`](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#stopping-and-starting-the-replica). |
+| `restore point "<rp>" is on another timeline than the replica's anchor` | The replica keeps serving its anchor. See [Handling a timeline fork](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#handling-a-timeline-fork). |
+| `capacity check failed before the step:` | Raise the named settings. See [Raising a capacity setting](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#raising-a-capacity-setting). |
+| `the WAL this step needs cannot be read from the backup repository` | Fix the repository and run [`replica step`](/supported-open-source/warehousepg/whpg-dr/reference/commands#whpg-dr-replica-step) again. If retention removed the WAL, [rebuild the replica](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#rebuilding-the-replica). See [Deleting backups and retention](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#deleting-backups-and-retention). |
+| `the check that the repository still holds the WAL this step needs could not run` | The check fetches one WAL file into a scratch directory under each node's data directory. Free space or fix permissions there, then run [`replica step`](/supported-open-source/warehousepg/whpg-dr/reference/commands#whpg-dr-replica-step) again. |
+| `the source ran WHPG <version> when it created restore point <rp>` | Upgrade the replica hosts first. See [Upgrading WarehousePG](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#upgrading-warehousepg). |
+| `no anchor snapshot file for <rp>` | Nothing was published, and running the step again can't help. Step to a newer restore point, and [create one on the primary](/supported-open-source/warehousepg/whpg-dr/reference/commands#whpg-dr-create-restore-point) if needed. The node's server log says why it didn't export the anchor. |
+| `restore point "<rp>" carries segment <n>, which this replica has no node for` | The source was expanded. See [Responding to changes on the primary cluster](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#responding-to-changes-on-the-primary-cluster). |
+| `a no-downtime promote of cluster "<cluster_name>" started at <time> and did not finish` | Run [`promote`](/supported-open-source/warehousepg/whpg-dr/reference/commands#whpg-dr-promote) again. See [Interrupted promote](#interrupted-promote). |
+
+### Resolving a host that moved off the anchor
+
+Each replica host applies WAL only up to the anchor restore point. It applies more WAL only when a step moves the anchor forward. A host moves off the anchor if it applies WAL past its target or leaves recovery.
+
+#### A host replayed past its target
+
+The following symptoms show that a host replayed past its target:
+
+- `paused at <lsn>, past the target <lsn>`
+- `replay position <lsn> differs from the recorded landing <lsn>`
+- `replica status` reports `AT ANCHOR` as `moved`
+
+Replay was resumed manually, or the host reached the restore point before hot standby was active, for example on a cold start after a restore or `replica stop`. Never resume replay manually on a replica.
+
+To fix it:
+
+1. Step to a later restore point with [`replica step --target-name <newer>`](/supported-open-source/warehousepg/whpg-dr/reference/commands#whpg-dr-replica-step).
+1. If that's not possible, follow the guidance in `replica status`.
+1. As a last resort, run a [full restore](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#running-the-initial-restore) and then [`replica enable`](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#enabling-the-replica).
+
+#### A host is out of recovery
+
+The following symptoms show that a host left recovery:
+
+- A command fails with `node(s) are no longer in recovery`.
+- `replica status` reports `INCONSISTENT` with `<content> left recovery (promoted out-of-band?)`.
+
+Either a promote was interrupted, which `replica status` states explicitly, or something outside `whpg-dr` ended recovery, such as `pg_ctl promote` or an HA tool.
+
+To fix it, check whether the host took writes, and then choose one of the following:
+
+- To accept the state, finish with [`whpg-dr promote <cluster_name> --skip-checks`](/supported-open-source/warehousepg/whpg-dr/reference/commands#whpg-dr-promote).
+- To discard it, clear the data directories and run a [full restore](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#running-the-initial-restore). Only a full restore makes the cluster a replica again.
+
+### Interrupted promote
+
+Run [`whpg-dr promote <cluster_name>`](/supported-open-source/warehousepg/whpg-dr/reference/commands#whpg-dr-promote) again to finish the remaining work. For the promote steps, see [Failing over](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#failing-over).
+
+A promote without downtime can fail after it prints `The coordinator dispatches by the updated catalog`. The cluster then already serves reads and writes, and the error ends with `The cluster is serving ... but promote is not complete`. The replica files remain, and the primary's `pg_hba.conf` might not be restored yet. See [Understanding replica files](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#understanding-replica-files).
+
+If `promote` had stopped the cluster and then started the coordinator, stop the coordinator with `pg_ctl stop -D <coordinator_data_directory> -m fast`, and run [`promote`](/supported-open-source/warehousepg/whpg-dr/reference/commands#whpg-dr-promote) again with `--skip-checks`.
+
+After an interrupted promote without downtime, [`replica status`](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#monitoring-with-replica-status) reports `INCONSISTENT` and gives the fix. `replica step` fails, including under `--cron` and `--dry-run`, and `replica enable` fails unless a [full restore](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#running-the-initial-restore) rewrote every host. Choose one of the following:
+
+- Finish the promote. Run [`whpg-dr promote <cluster_name>`](/supported-open-source/warehousepg/whpg-dr/reference/commands#whpg-dr-promote). After any host leaves recovery, this is the only option besides a full restore.
+- Keep the replica. Run [`whpg-dr replica disable <cluster_name>`](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#disabling-the-replica), and then [`whpg-dr replica enable <cluster_name>`](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#enabling-the-replica) with `--client-network` again. `replica disable` fails if any host has already left recovery.
+
+### Anchored reads fail after a restart
+
+Anchored statements can fail after a restart in the following cases:
+
+- A host didn't register the anchor again. Statements fail with `anchor snapshot "<rp>" is not registered on this node`, or `replica start` fails with `the anchor <rp> was not re-registered on a node after the restart`. If replay is still catching up, wait and run [`replica start`](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#stopping-and-starting-the-replica) again. Otherwise, check the host's server log.
+- The WarehousePG build changed. The server rejects an anchor file that a build with a different format wrote, and logs `anchor snapshot file "..." refused`. Anchored queries fail with SQLSTATE `55000` until you run [`replica step`](/supported-open-source/warehousepg/whpg-dr/reference/commands#whpg-dr-replica-step) to a newer restore point, which exports a new anchor.
+
+Don't delete files under `pg_anchor_snapshots`.
+
+### The WarehousePG build doesn't support replica mode
+
+[`replica enable`](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#enabling-the-replica) fails with `this WHPG build does not support replica mode`, naming the hosts. The named hosts run a WarehousePG build older than 7.7.0. Upgrade them, as described in [Upgrading WarehousePG](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#upgrading-warehousepg). On WarehousePG 6.x, the message is `replica mode requires WHPG 7 or newer; this cluster is WHPG 6`, and a read replica isn't supported.
+
+### Locks and manual edits
+
+Clear lock problems and recover from manual changes to replica files by finding the message that you see in the following table:
+
+| Message or symptom | Cause | Action |
+|--------------------|-------|--------|
+| `Lock file: names pid <pid>, but nobody holds the lock (stale)` | The lock file is stale. | Run [`whpg-dr clean-lock-file <cluster_name>`](/supported-open-source/warehousepg/whpg-dr/reference/commands#whpg-dr-clean-lock-file). |
+| `Operation in progress: pid <pid> holds the cluster lock` | A command is running. | Wait, or run [`whpg-dr cancel replica <cluster_name>`](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#canceling-a-replica-command). Never kill the process manually. |
+| A promoted cluster keeps logging `suspended while whpg_dispatch_topology_file is set` | The promote was interrupted. Until it finishes, the replica coordinator runs no FTS probing, distributed transaction recovery, global deadlock detection, or autovacuum. | Run [`whpg-dr promote <cluster_name>`](/supported-open-source/warehousepg/whpg-dr/reference/commands#whpg-dr-promote) again. Never set `whpg_dispatch_topology_file` manually, because every dispatch then fails with `this dispatcher is not a hot standby`. |
+| A host doesn't start and logs `requested recovery stop point is before consistent recovery point` | A manual edit set a `recovery_target_name` that the host's data already passed. | Remove the line and start the host again with [`replica start`](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#stopping-and-starting-the-replica). |
+| A host becomes a writable primary on a new timeline | A manual edit of `whpg_replica.conf` set the pause target to an older restore point, so replay missed it. | Run a [full restore](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby#running-the-initial-restore), which is the only way to bring the host back. Never edit `whpg_replica.conf` manually. See [Understanding replica files](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#understanding-replica-files). |
+| Anchored reads fail with `anchor snapshot "<rp>" could not be read` | Files under `pg_anchor_snapshots` were deleted. | Don't edit or delete files in that directory. See [Understanding replica files](/supported-open-source/warehousepg/whpg-dr/performing-disaster-recovery/hot-standby/operating#understanding-replica-files). |
