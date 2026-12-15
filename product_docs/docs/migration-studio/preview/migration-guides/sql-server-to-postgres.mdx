@@ -17,7 +17,7 @@ T-SQL and PL/pgSQL differ more than PL/SQL and EPAS do, so expect more objects t
 
 Make sure you have:
 
-- A control plane host with the `migration-studio-control-plane` package, set up with `migration-studio-setup`, which also sets up Migration Portal's PostgreSQL 19 execution database. Migration Portal checks the converted DDL by running it on an execution database of your target's major version. See [Installing the control plane](../install/installing-control-plane#setting-up-and-starting-the-control-plane).
+- A control plane host with the `migration-studio-control-plane` package, set up with `migration-studio-setup`, which also sets up Migration Portal's PostgreSQL 19 execution database. Migration Portal validates the converted DDL by running it on an execution database of your target's major version. See [Installing the control plane](../install/installing-control-plane#setting-up-and-starting-the-control-plane).
 - For a PostgreSQL 16, 17, or 18 target, a PostgreSQL execution database of that major version, connected to Migration Portal. See [Providing a PostgreSQL execution database for SQL Server sources](../install/installing-control-plane#providing-a-postgresql-execution-database-for-sql-server-sources).
 
   <!-- TODO(eng): for spatial columns, Portal's PostgreSQL 19 execution database probably needs PostGIS (TargetDbVersionConfig, MIG-13095). Confirm and document it in the control plane install. -->
@@ -26,13 +26,15 @@ Make sure you have:
 
 - Microsoft `sqlpackage` on the data plane host, which must be an x86_64 host. The DMS agent extracts the SQL Server schema with it. On another architecture, use a script exported on an x86_64 machine instead (see [Using a script exported on another host](../configure/dms-agent#using-a-script-exported-on-another-host)). See [Installing the data plane](../install/installing-data-plane#installing-sqlpackage-for-sql-server-sources).
 
-- Network access from the data plane host to the source, the target, the DMS APIServer (port 8080 on the control plane), and Migration Portal (port 9090 on the control plane). Nothing connects in to the data plane host.
+- Network access from the data plane host to the source, the target, and the control plane. See [Network and ports](../install/prerequisites#network-and-ports).
 
 - A source and target pair that the preview supports. See [Supported versions](../planning/supported-versions).
 
-- Optional: an LLM configured for Migration Copilot, if you want AI-suggested fixes for objects that don't convert. See [Configuring an LLM](../configure/llm).
+- Optional: an LLM configured for Migration Copilot, if you want an AI fix for objects that don't convert. For SQL Server, an AI fix covers structural objects such as tables and views, not procedures, functions, or triggers. See [Configuring an LLM](../configure/llm).
 
-## 2. Prepare the source
+## 2. Preparing the source
+
+For the full list of settings and privileges, see [Preparing a SQL Server source](../prepare/sql-server-source).
 
 The DMS agent connects as one SQL Server login with a user in the source database. The schema extraction needs `VIEW DEFINITION` on the database, and the user needs to read every migrated table.
 
@@ -51,15 +53,17 @@ Before you start, also look on the source for these:
 - **CDC retention.** The CDC cleanup job removes changes after the retention period (three days by default). If the DMS agent is stopped for longer than that, the stream can't resume.
 - **Logins that see less.** Row-level security and dynamic data masking change what a login reads. Run the migration as a login that bypasses them, or the target receives filtered rows and masked values.
 
-For the full list of settings and privileges, see [Preparing a SQL Server source](../prepare/sql-server-source).
+## 3. Preparing the target
 
-## 3. Prepare the target
+For the full procedure, see [Preparing the target database](../prepare/target-database).
 
-Create the target database and the migration role as described in [Preparing the target database](../prepare/target-database): a login role with `CREATEDB` that owns the target database and can set `session_replication_role`. It doesn't need to be a superuser. The DMS agent creates the schema in the target database, and keeps its own state in a separate `edb_dms_state` database on the target server.
+Create the target database and the migration role: a login role with `CREATEDB` that owns the target database and can set `session_replication_role`. It doesn't need to be a superuser. The DMS agent creates the schema in the target database, and keeps its own state in a separate `edb_dms_state` database on the target server.
 
 If the source has `geography` or `geometry` columns, install PostGIS on the target server. Migration Portal converts these columns to PostGIS types, and the converted schema creates the `postgis` extension, which needs a superuser. See [Extensions for a SQL Server source](../prepare/target-database#extensions-for-a-sql-server-source).
 
-## 4. Configure the DMS agent for this path
+## 4. Configuring the DMS agent for this path
+
+For how to supply credentials, size the agent's memory, and every other setting, see [Configuring the DMS agent](../configure/dms-agent) and [migration.yaml reference](../reference/migration-yaml).
 
 On the data plane host, write a `migration.yaml` file for the migration. For a SQL Server source:
 
@@ -116,33 +120,37 @@ The settings that are specific to this path:
 | `agent.config.schema.sqlpackage.path` | The full path of `sqlpackage` on the data plane host. The DMS agent extracts the SQL Server schema with it. |
 | `agent.config.transformation.enable.nullchar.replacement` | `"true"` to remove NUL characters (`CHAR(0)`) from character data. PostgreSQL can't store them, so a row that has one fails to load otherwise. |
 
-Keep passwords out of the file: `${SOURCE_PASSWORD}` and `${TARGET_PASSWORD}` are read from the environment. For how to supply credentials, size the agent's memory, and every other setting, see [Configuring the DMS agent](../configure/dms-agent) and [migration.yaml reference](../reference/migration-yaml).
+Keep passwords out of the file: `${SOURCE_PASSWORD}` and `${TARGET_PASSWORD}` are read from the environment.
 
 <!-- TODO(eng): the `migration.routines.applyMode` setting (review by default for SQL Server, convert for Oracle, in rw-service internal/lifecycle/config.go RoutineSpec) is read only by the agent's llm handler (RoutineReviewStore is used only by LlmSchemaDdlProvider). With `kind: mp`, converted routines are applied as Migration Portal exported them. Confirm whether the preview needs a review gate for SQL Server routines on the Portal path, and whether the migration.yaml reference documents applyMode as llm-only. -->
 
-## 5. Create the journey in Migration Studio
+## 5. Creating the journey in Migration Studio
 
-1. Under **Fleet**, import the SQL Server database and add it to a workload. See [Setting up a fleet and a journey](../migrating/fleet-and-journeys).
+For the full procedure, see [Setting up a fleet and a journey](../migrating/fleet-and-journeys) and [Connecting the migration to its journey](../configure/dms-agent#connecting-the-migration-to-its-journey).
+
+1. Under **Fleet**, import the SQL Server database and add it to a workload.
 
 1. Under **Journeys**, create a journey for the workload from one of the templates:
 
     - **Database migration with EDB DMS** for snapshot and streaming, with a cutover.
     - **Database migration with EDB DMS, snapshot only** for a source that takes no writes during the move.
 
-1. Open the journey in the **Workbench** and run step **1.1 Assess the source database**. Until a DMS agent is attached to the database, the database's card shows **Blocked** with a `dms migrate launch` command.
+1. Open the journey in the **Workbench** and run the step **Assess the source database**. Until a DMS agent is attached to the database, the database's card shows **Blocked** with a `dms migrate launch` command.
 
 1. Select **Copy**, and run the command on the data plane host, in the directory that holds `migration.yaml`, with the control plane's bootstrap token in place of `<bootstrap token>`. Then select **Retry** on the card.
 
-For the details, see [Connecting the migration to its journey](../configure/dms-agent#connecting-the-migration-to-its-journey). After the launch, Migration Studio drives the migration, and the `dms` commands that change a migration, such as `start`, `stop`, `complete`, and `delete`, refuse it on the data plane host.
+After the launch, Migration Studio drives the migration, and the `dms` commands that change a migration, such as `start`, `stop`, `complete`, and `delete`, refuse it on the data plane host.
 
-## 6. Assess and convert the schema
+## 6. Assessing and converting the schema
 
-Run the steps of the Assess and Rehearse phases as described in [Assessing and converting the schema](../migrating/assessing-and-converting). On this path:
+For the full procedure, see [Assessing and converting the schema](../migrating/assessing-and-converting).
 
-- **1.1 Assess the source database** extracts the schema with `sqlpackage` and uploads it to Migration Portal. Migration Portal converts every object, translates T-SQL code to PL/pgSQL, and runs the result on its execution database. Migration Studio lists each object with its compatibility, Migration Portal's warnings, and its errors.
+In the Assess and Rehearse phases on this path:
+
+- **Assess the source database** extracts the schema with `sqlpackage` and uploads it to Migration Portal. Migration Portal converts every object, translates T-SQL code to PL/pgSQL, and runs the result on its execution database. Migration Studio lists each object with its compatibility, Migration Portal's warnings, and its errors.
 - The DMS agent leaves `GRANT`, `REVOKE`, and `DENY` statements out of what it sends to Migration Portal, because Migration Portal can't yet convert most of them. Permissions aren't migrated, and neither are users, roles, and role membership: re-create them on the target. See [Limitations](../planning/limitations#assessment-and-conversion-limitations).
-- Procedures, functions, triggers, and views are created on the target as Migration Portal converted them when you finish the target schema. Review each one in **1.2 Review the assessment and the converted DDL** before the DDL sign-off, and test the ones your application calls.
-- **2.1 Rehearse the schema on the target** applies Migration Portal's DDL to a throwaway database on the target server (`dms_rehearsal_<migration name>`), which it creates and drops. It fails on any object Migration Portal couldn't convert, and the data move can't start until every object converts.
+- Procedures, functions, triggers, and views are created on the target as Migration Portal converted them when you finish the target schema. Review each one in **Review the assessment and the converted DDL** before the DDL sign-off, and test the ones your application calls.
+- **Rehearse the schema on the target** applies Migration Portal's DDL to a throwaway database on the target server (`dms_rehearsal_<migration name>`), which it creates and drops. It fails on any object Migration Portal couldn't convert, and the data move can't start until every object converts.
 
 The translated code changes how the application calls some objects:
 
@@ -152,41 +160,52 @@ The translated code changes how the application calls some objects:
 
 The translated code can call helper functions and collations in an `edb_sys` schema for T-SQL behavior that PostgreSQL doesn't have, such as an empty string converting to 0, `HASHBYTES`, and case-insensitive collations. Migration Portal adds `edb_sys` to the converted DDL, and the DMS agent creates it on the target with the rest of the schema.
 
-To fix an object that doesn't convert, edit its target DDL on the Workbench **Objects** page and select **Reassess**, or ask for an AI fix. Then run **2.1 Rehearse the schema on the target** again. See [Fixing an object's DDL by hand](../migrating/assessing-and-converting#fixing-an-objects-ddl-by-hand) and [Asking for an AI fix](../migrating/assessing-and-converting#asking-for-an-ai-fix).
+To fix an object that doesn't convert, edit its target DDL on the Workbench **Objects** page and select **Reassess**, or, for an object other than a procedure, function, or trigger, ask for an AI fix. Then run **Rehearse the schema on the target** again. See [Fixing an object's DDL by hand](../migrating/assessing-and-converting#fixing-an-objects-ddl-by-hand) and [Asking for an AI fix](../migrating/assessing-and-converting#asking-for-an-ai-fix).
 
 For the objects and features that typically need a fix on this path, and the workaround for each, see [SQL Server to PostgreSQL: known failures and runtime differences](../reference/sql-server-to-postgresql-known-failures).
 
-## 7. Move the data
+## 7. Moving the data
 
-Run the data steps as described in [Performing a data migration](../migrating/data-migration).
+For the full procedure, see [Performing a data migration](../migrating/data-migration).
 
-**Snapshot and streaming.** After the **Data access approval**, run **Move the data and finish the target schema**. The DMS agent copies each table with a consistent snapshot, then streams changes from the CDC change tables. When the snapshot is complete and the stream is healthy, select **Finish the target schema**, well before the cutover window. See [Finishing the target schema](../migrating/data-migration#finishing-the-target-schema).
+### Snapshot and streaming
 
-On this path, keep these points in mind:
+After the **Data access approval**, run **Move the data and finish the target schema**. The DMS agent copies each table with a consistent snapshot, then streams changes from the CDC change tables. When the snapshot is complete and the stream is healthy, select **Finish the target schema**, well before the cutover window. See [Finishing the target schema](../migrating/data-migration#finishing-the-target-schema). The stream moves data changes only: schema changes on the source during the migration aren't applied to the target.
+
+### Snapshot only
+
+After the **Data access approval**, select **Confirm no writes** in **Confirm the source takes no writes** once nothing writes to the source, then run **Move the data**. The DMS agent loads every table, finishes the target schema, and completes the migration by itself.
+
+### Data behavior on this path
 
 - `sql_variant` values move to `jsonb` columns as `{"t": <PostgreSQL type>, "v": <value>}`, and `hierarchyid` values move to `bytea` columns as their binary encoding.
 - Computed columns aren't read from the source, because CDC records them as `NULL`. The target computes them as generated columns, so each computed column needs to convert to one.
 - `geography` and `geometry` values move to PostGIS columns on the target. A `geography` value that PostGIS can't store, `FULLGLOBE` or a curved shape, stops the data migration with an error that names the table and the column. List the table in `migration.exclude`, or change the value on the source.
 
   <!-- TODO(eng): the reader decodes spatial values with SqlServerSpatialConverter (ET-8329, sqlserver.spatial.enabled defaults to true). Confirm the end-to-end path to PostGIS columns on the Portal path, and what happens on a target without PostGIS. -->
-- The stream moves data changes only. Schema changes on the source during the migration aren't applied to the target.
 
 <!-- TODO(eng): computed columns. The reader excludes them at discovery (SqlServerDialect COLS_QUERY, ET-8327/ET-8330). Migration Portal failed computed columns in the 19 Nov run (sqlserver-2016-datasets README) and plte 4 Dec adds more (CHARINDEX). Confirm what happens to a computed column that Portal converts to a plain column kept by a trigger. -->
 
-**Snapshot only.** After the **Data access approval**, select **Confirm no writes** in **Confirm the source takes no writes** once nothing writes to the source, then run **Move the data**. The DMS agent loads every table, finishes the target schema, and completes the migration by itself.
+## 8. Verifying and cutting over
 
-## 8. Verify and cut over
+For the full procedure, see [Verifying and cutting over](../migrating/verifying-and-cutover).
 
-Follow [Verifying and cutting over](../migrating/verifying-and-cutover). In short, for snapshot and streaming:
+### Snapshot and streaming
 
 1. Get the **Cutover approval**.
 1. Stop the application writing to the source, then select **Mark as frozen** in **Freeze writes on the source**. Don't make the source read-only: the stream needs to read the last changes.
 1. In **Watch the stream go quiet, compare and complete the migration**, wait until the stream applies no more changes, optionally select **Compare the data**, then select **Complete the migration**. Completing validates the foreign keys, advances the sequences, and stops the DMS agent's stream. You can't resume the stream afterward.
 1. Run your control queries in **Run the control queries on the completed target**, then point the application at the target.
 
-For snapshot only, run **Compare the data** after the move, then the control queries.
+### Snapshot only
+
+Run **Compare the data** after the move, then the control queries.
+
+### Writing control queries
 
 The data comparison doesn't compare the values of text, date, or binary columns, so write control queries for the columns that matter to you. When you write them, keep in mind that SQL Server and PostgreSQL format, sort, and hash text differently. For example, `HASHBYTES` on an `nvarchar` value hashes UTF-16 and `md5()` in PostgreSQL hashes UTF-8, so the two never match. To get SQL Server's hash on the target, use the helper functions that the converted code uses, for example `edb_sys.mp_hashbytes('SHA2_256', edb_sys.mp_utf16le(name))` for an `nvarchar` column. See [Runtime differences](../reference/sql-server-to-postgresql-known-failures/runtime-differences).
+
+### Testing the converted code
 
 Before the application uses the target, test the code paths that call converted procedures and functions. A converted routine can apply cleanly and still behave differently.
 
