@@ -11,7 +11,7 @@ These terms describe the components of Migration Studio, how it organizes migrat
 
 ### Control plane
 
-The host that runs Migration Studio, the DMS APIServer, Migration Portal, Migration Copilot, the PostgreSQL 18 server of the state databases, and Migration Portal's PostgreSQL 19 execution database. There's one control plane. It never connects to your source or target databases. You install it with the `migration-studio-control-plane` package.
+The host that runs Migration Studio, which you work in, and the internal services behind it: the DMS APIServer, Migration Portal, Migration Copilot, the state databases, and Migration Portal's execution database. There's one control plane. It never connects to your source or target databases. You install it with the `migration-studio-control-plane` package.
 
 ### Data plane
 
@@ -19,29 +19,33 @@ The hosts that run the DMS agent. You can have one or more data plane hosts. Eac
 
 ### Migration Studio
 
-The application you work in, which you open in a browser. One service serves the web application and the API on port 7070. In Migration Studio, you keep the fleet of source databases, plan and track journeys, run the steps of a journey, read the assessment and the converted DDL, fix objects, give approvals, watch the data move, and read the evidence.
+The application that you interact with, which you open in a browser. One service serves the web application and the API on port 7070. In Migration Studio, you keep the fleet of source databases, plan and track journeys, run the steps of a journey, read the assessment and the converted DDL, fix objects, give approvals, watch the data move, and read the evidence.
 
 ### DMS APIServer
 
-The control plane service that runs the work Migration Studio asks for: assessing the source, rehearsing the schema, moving the data, and verifying it. It passes each piece of work to the DMS agent of the right database and returns the agent's results to Migration Studio. It doesn't connect to your databases.
+An internal control plane service, which you don't use directly. It runs the work Migration Studio asks for: assessing the source, rehearsing the schema, moving the data, and verifying it. It passes each piece of work to the DMS agent of the right database and returns the agent's results to Migration Studio. It doesn't connect to your databases.
 
 ### DMS agent
 
-The EDB Data Migration Service (DMS) agent: the migration engine that runs on a data plane host, started by the `dms` command-line tool. One agent runs for each pair of a source database and its target database. It extracts the source schema, applies the converted schema to the target, copies the data, and streams changes. It pulls its work from the DMS APIServer and reports progress and results back.
+The EDB Data Migration Service (DMS) agent: the migration engine that you run on a data plane host, started by the `dms` command-line tool. It's the one component besides Migration Studio that you manage yourself. One agent runs for each pair of a source database and its target database. It extracts the source schema, applies the converted schema to the target, copies the data, and streams changes. It pulls its work from the DMS APIServer and reports progress and results back.
 
 The `dms` launcher creates a separate database, `edb_dms_state`, on the target server for the agent's own tables: its change data capture position, schema history, and row checkpoints. Your target database receives only the migrated objects and rows.
 
 ### Migration Portal
 
-The schema assessment and conversion engine. The DMS agent sends it the source schema, and it assesses each object and converts it for the target. Migration Studio also uses it to read an object's DDL, reassess an edited object, and ask for an AI fix. You work with its results in Migration Studio.
+An internal engine for schema assessment and conversion. The DMS agent sends it the source schema, and it assesses each object and converts it for the target. Migration Studio also uses it to read an object's DDL, reassess an edited object, and ask for an AI fix. You work with its results in Migration Studio.
 
 ### Migration Copilot
 
-An optional AI service that proposes a fix for an object that fails conversion. Migration Portal calls it when you ask for an AI fix. It uses a large language model (LLM) that you choose and configure.
+An optional, internal AI service that proposes a fix for an object that fails conversion. You ask for an AI fix in Migration Studio and review the proposed fix there. Migration Portal calls Migration Copilot to get it. It uses a large language model (LLM) that you choose and configure.
 
 ### State database
 
-The databases on the PostgreSQL 18 server of the control plane where the control plane services keep their state. Migration Studio and the DMS APIServer keep journeys, steps, approvals, evidence, migrations, and queued work in the `studio_cp` database. Migration Portal keeps its metadata in a database of its own on the same server. Each service connects with its own role. The state databases don't hold your data. The DMS agent keeps its own state separately, in the `edb_dms_state` database on the target server.
+Internal databases on the PostgreSQL 18 server of the control plane where the control plane services keep their state. Migration Studio and the DMS APIServer keep journeys, steps, approvals, evidence, migrations, and queued work in the `studio_cp` database. Migration Portal keeps its metadata in a database of its own on the same server. Each service connects with its own role. The state databases don't hold your data. The DMS agent keeps its own state separately, in the `edb_dms_state` database on the target server.
+
+### Execution database
+
+A database server where Migration Portal runs the converted DDL to validate it. Migration Portal creates a database on it for each assessed project, so the execution database holds your schemas, but not your data. The control plane package installs a PostgreSQL 19 server for it on the control plane host. For Oracle sources, and for SQL Server sources with a PostgreSQL 16, 17, or 18 target, the server must match the major version of your target. The packages don't install it, so you provide an EPAS server or a PostgreSQL server for it. See [Prerequisites](../install/prerequisites) and [Installing the control plane](../install/installing-control-plane).
 
 ## Planning a migration
 
@@ -104,7 +108,7 @@ The part of Migration Studio where you do the migration work of a journey: run i
 A decision a person makes by role, which Migration Studio waits for before it continues. An approval is also called a gate. Only a person can give an approval. The templates use these approvals:
 
 - **DDL sign-off:** A DBA approves the converted schema after the rehearsal. Nothing is created on the real target before it. If you run the rehearsal again, Migration Studio asks for a new sign-off.
-- **Data access approval:** A DBA allows Migration Studio and the DMS agent to read the real data in the source. Moving and comparing data waits for it.
+- **Data access approval:** A DBA allows Migration Studio and the DMS agent to read the real data in the source. Moving the data, comparing it, and running the control queries wait for it.
 - **Cutover approval:** An Admin and a DBA, two different people, approve completing the migration.
 
 Asking for an AI fix also needs a **Spend approval** from an Admin, which sets a budget for the journey.
@@ -113,9 +117,13 @@ Asking for an AI fix also needs a **Spend approval** from an Admin, which sets a
 
 The record of what was done and decided: assessments, converted DDL, rehearsal results, approvals and what they approved, notes, comparison results, and the decisions on AI fixes. Migration Studio keeps each evidence record in the state database, chained by hash so that a change to the record can be detected.
 
+### Launch command
+
+The `dms migrate launch` command that attaches a source database to the control plane and starts its DMS agent on a data plane host. Migration Studio shows the command for a database while its agent isn't running. The data plane host authenticates with the control plane's bootstrap token, which you pass in the `DMS_CP_TOKEN` environment variable.
+
 ### Assessment
 
-The first step of a journey. The DMS agent extracts the source schema, and Migration Portal checks each object for compatibility with the target and converts it. The assessment lists every object with its compatibility, complexity, and the issues found, and estimates the effort for the database.
+The first step of a journey. The DMS agent extracts the source schema, and Migration Portal assesses each object for compatibility with the target and converts it. The assessment lists every object with its compatibility, complexity, and the issues found, and estimates the effort for the database.
 
 ### Conversion
 
@@ -131,7 +139,7 @@ The step that applies the converted schema to a throwaway database on the target
 
 ### Verdict
 
-What Migration Studio has proven about an object or a table. For example, **Defines clean** means the object's DDL applied on the target, and **Executes clean** means a view or routine also ran without error. A table that matches in the data comparison is **Executes clean**, and a table that differs is a known gap. A control query that passes gives **Behavior checked**. An object without proof is unverified.
+What Migration Studio has proven about an object or a table. For example, **defines clean** means the object's DDL applied on the target, and **executes clean** means a view or routine also ran without error. A table that matches in the data comparison is **executes clean**, and a table that differs is a **known gap**. A control query that passes gives **behavior checked**. An object without proof is **unverified**.
 
 ### Snapshot migration
 
@@ -147,7 +155,7 @@ Reading the changes made to the source database from its change log, so they can
 
 ### Cutover
 
-The switch of your application from the source database to the target database. You stop the application writing to the source, wait until the target has every change, end the migration, check the target, and then point the application at the target. In the snapshot and streaming template, a cutover has these parts:
+The switch of your application from the source database to the target database. You stop the application writing to the source, wait until the target has every change, end the migration, validate the target, and then point the application at the target. In the snapshot and streaming template, a cutover has these parts:
 
 - **Prepare:** Finishing the target schema while the change stream runs. The DMS agent creates the objects the data load held back: indexes, constraints, foreign keys (not yet validated), views, triggers, and routines. It's part of the step **Move the data and finish the target schema**. Do it well before the cutover window, because it loads the target and can take hours.
 - **Write freeze:** You stop the application writing to the source and record the freeze. The change stream keeps running until it has applied the last changes.
@@ -162,7 +170,3 @@ An optional check that compares each table on the source and the target: the row
 ### Control queries
 
 SQL that you write, which must give the same result on the source and on the target, or an expected value on the target. The last step of a journey runs them on the completed target. If you have none, you can mark the step as done without running it.
-
-### Launch command
-
-The `dms migrate launch` command that attaches a source database to the control plane and starts its DMS agent on a data plane host. Migration Studio shows the command for a database while its agent isn't running. The data plane host authenticates with the control plane's bootstrap token, which you pass in the `DMS_CP_TOKEN` environment variable.
