@@ -8,7 +8,7 @@ deepToC: true
 Some converted objects are created but return different results or fail when called.
 
 !!! Note
-The behavior described here was tested with PostgreSQL 19 as the target. It might differ on other PostgreSQL versions.
+Migration Studio converts for the PostgreSQL version of the target, 16 to 19. Where the result depends on the version, the entry says so. The examples were run with PostgreSQL 19.
 !!!
 
 ## `bit` results display as true or false
@@ -94,53 +94,65 @@ When `@d` is an empty string:
 
 ## `OPENROWSET(BULK ...)`
 
-Reading a file through `OPENROWSET` has no PostgreSQL equivalent. The procedure is created, and it fails when called. PostgreSQL alternatives are `COPY` and `file_fdw`.
+Reading a file through `OPENROWSET` has no PostgreSQL equivalent, and Migration Studio leaves the call as written. A procedure that only returns the result of one `SELECT` with `OPENROWSET` fails to convert. Other procedures are created, and they fail when called. PostgreSQL alternatives are `COPY` and `file_fdw`.
 
-Example:
+Example: a procedure inserts the file text into a table.
 
 ```sql
+INSERT INTO dbo.files (body)
 SELECT BulkColumn FROM OPENROWSET(BULK '/tmp/file.txt', SINGLE_CLOB) AS f;
 ```
 
-| SQL Server               | PostgreSQL 19                     |
-|--------------------------|-----------------------------------|
-| one row with the file text | ERROR: type "bulk" does not exist |
+| SQL Server                   | PostgreSQL 19                     |
+|------------------------------|-----------------------------------|
+| one row with the file text   | ERROR: type "bulk" does not exist |
 
 ## Case-insensitive string comparisons
 
-SQL Server compares strings by the column's collation, which is usually case-insensitive, for example `SQL_Latin1_General_CP1_CI_AS`. PostgreSQL compares strings case-sensitively by default. `CHARINDEX`, `LIKE`, and `PATINDEX` patterns match case-sensitively after translation. A case-insensitive `COLLATE` becomes a nondeterministic collation, which PostgreSQL refuses in `LIKE`, regular expressions, and some searches.
+SQL Server compares strings by the column's collation, which is usually case-insensitive, for example `SQL_Latin1_General_CP1_CI_AS`. Migration Studio gives such a column the nondeterministic collation `edb_sys.mp_ci_as`. See [Column collations](objects-that-change#column-collations). On PostgreSQL, the result depends on the operation and the version:
 
-Workaround: before cutover, find the queries that rely on case-insensitive matching. Use `lower()` on both sides, `ILIKE`, or the `citext` type, and test searches and joins on text keys.
+- `=` and `<>` on the column are case-insensitive on every version.
+- `LIKE`, `CHARINDEX()`, and `REPLACE()` on the column fail with `nondeterministic collations are not supported` on PostgreSQL 16 and 17. On PostgreSQL 18 and 19, they're case-insensitive.
+- `PATINDEX()` with a character class, such as `'%[a-b]%'`, becomes a regular expression, which fails on the column on every version.
+- Variables and parameters use the default collation of the target database, so comparisons between them are case-sensitive.
+
+Example: the table has the values `Abc` and `abc`, and a function counts the rows `WHERE name LIKE 'AB%'`.
+
+| SQL Server | PostgreSQL 16 and 17                                         | PostgreSQL 18 and 19 |
+|------------|--------------------------------------------------------------|----------------------|
+| 2          | ERROR: nondeterministic collations are not supported for LIKE | 2                    |
+
+Workaround: before cutover, test the queries that search text. Where a search fails, add `COLLATE "default"` to the column and match case-insensitively, for example `name COLLATE "default" ILIKE 'ab%'`, `lower()` on both sides, or the `'i'` flag of a regular expression function.
 
 ## Sort order of text
 
-SQL Server sorts text by the column's collation. PostgreSQL sorts text by the target database's collation, so the order of mixed-case and accented values can change.
+SQL Server sorts text by the column's collation. On PostgreSQL, a column with a case-insensitive collation sorts by `edb_sys.mp_ci_as`, a column with a binary collation sorts by `"C"`, and other columns sort by the target database's collation. The order of mixed-case and accented values can change.
 
 Workaround: choose the target database's locale deliberately when you create it, and add `COLLATE` to `ORDER BY` where the order matters.
 
 ## Trailing blanks in `char(n)` values and `N'...'` literals
 
-SQL Server keeps trailing blanks in `char(n)` and `nchar(n)` values when you concatenate them, and treats an `N'...'` literal as a Unicode string. In PostgreSQL, trailing blanks in `char(n)` values aren't significant and are removed when the value is cast to text or concatenated. An `N'...'` literal is a `character` literal, so `'x' || N' ' || 'y'` gives `'xy'`.
+SQL Server keeps trailing blanks in `char(n)` and `nchar(n)` values when you concatenate them. In PostgreSQL, trailing blanks in `char(n)` values aren't significant and are removed when the value is cast to text or concatenated.
 
-Workaround: after the migration, use `varchar` or `text` where trailing blanks matter, and drop the `N` prefix from string literals.
+Example: a function declares `@c char(3) = 'a'` and returns `@c + 'b'`.
 
-## `CONCAT()` in generated columns and index expressions
+| SQL Server | PostgreSQL 19 |
+|------------|---------------|
+| `a  b`     | `ab`          |
 
-SQL Server allows `CONCAT()` in a computed column or an index expression. In PostgreSQL, `concat()` isn't immutable, so a generated column or an index expression that uses it fails with `generation expression is not immutable`.
+Migration Studio removes the `N` prefix from string literals in converted code. In SQL that your application sends, an `N'...'` literal is a `character` literal, so `'x' || N' ' || 'y'` gives `'xy'`.
 
-Workaround: before the migration, use the `||` operator in the target DDL, with `coalesce()` around each operand that can be `NULL`, because `||` returns `NULL` when an operand is `NULL`.
+Workaround: after the migration, use `varchar` or `text` where trailing blanks matter, and drop the `N` prefix from string literals in application SQL.
 
 ## Empty string in a numeric context
 
-SQL Server converts an empty string to 0 in a numeric context. PostgreSQL raises an error. For a PostgreSQL target, translated code calls helper functions in an `edb_sys` schema to keep SQL Server's behavior. The DMS agent doesn't install `edb_sys` on the target, so these objects fail when they run until it exists. SQL that your application sends isn't translated.
+SQL Server converts an empty string to 0 in a numeric context. PostgreSQL raises an error. In converted code, Migration Studio keeps SQL Server's behavior with helper functions in the `edb_sys` schema, for example `edb_sys.mp_to_int()`. SQL that your application sends isn't converted.
 
-<!-- TODO(eng): edb_sys isn't installed on the DMS path (open). Update the entry when it is. -->
-
-Workaround: before the migration, review the converted DDL for calls to `edb_sys`. See [Assessing and converting the schema](../../migrating/assessing-and-converting). After the migration, change application SQL that sends `''` for numeric values.
+Workaround: after the migration, change application SQL that sends `''` for numeric values.
 
 ## `SET IDENTITY_INSERT` and `SCOPE_IDENTITY()`
 
-SQL Server lets you insert explicit values in an identity column with `SET IDENTITY_INSERT ON`, and `SCOPE_IDENTITY()` returns the last identity value of the current scope. In PostgreSQL, an identity column becomes `GENERATED ALWAYS AS IDENTITY`, so an explicit value needs `OVERRIDING SYSTEM VALUE`. `SCOPE_IDENTITY()` and `@@IDENTITY` become a read of the identity sequence's current value, which isn't limited to the current scope.
+An identity column becomes `GENERATED ALWAYS AS IDENTITY`. In converted code, Migration Studio adds `OVERRIDING SYSTEM VALUE` to an insert that runs under `SET IDENTITY_INSERT ON`, and moves the identity sequence past the inserted values. `SCOPE_IDENTITY()` and `@@IDENTITY` become a read of the current value of the table's identity sequence in the session. It returns a different row's identity if an `AFTER INSERT` trigger on the same table also inserts into it, and it needs `SELECT` or `USAGE` on the sequence, not only privileges on the table.
 
 Workaround: after the migration, use `INSERT ... RETURNING` to get generated keys, and add `OVERRIDING SYSTEM VALUE` where the application inserts its own key values.
 
@@ -170,57 +182,53 @@ Workaround: after the migration, don't rely on SQL Server error numbers in the a
 
 ## Triggers that fire once per statement
 
-SQL Server fires a trigger once per statement, and the trigger reads all affected rows from `inserted` and `deleted`. In PostgreSQL, an `INSTEAD OF` trigger on a table becomes a `BEFORE` row trigger, which runs once per row. Triggers run with the privileges of the calling user.
+SQL Server fires a trigger once per statement, and the trigger reads all affected rows from `inserted` and `deleted`. In PostgreSQL, an `AFTER` trigger becomes a statement trigger that reads the rows from transition tables, so it also fires once per statement. An `INSTEAD OF` trigger on a table becomes a `BEFORE` row trigger that runs once per row. Triggers run with the privileges of the calling user.
 
-Workaround: before cutover, review triggers whose logic depends on seeing all rows of a statement at once.
+Example: an `INSTEAD OF DELETE` trigger logs `COUNT(*) FROM deleted`, and a statement deletes three rows.
+
+| SQL Server                      | PostgreSQL 19                        |
+|---------------------------------|--------------------------------------|
+| 1 log row with the count 3      | 3 log rows, each with the count 1    |
+
+Workaround: before cutover, review `INSTEAD OF` triggers on tables whose logic depends on seeing all rows of a statement at once.
 
 ## `DATEFIRST`, `DATEFORMAT`, and `LANGUAGE` settings
 
-In SQL Server, these session settings change week numbers, date parsing, and month names. In PostgreSQL, week and weekday numbers assume `DATEFIRST 7`, and month names from `to_char()` are always English.
+In SQL Server, these session settings change week numbers, date parsing, and month names. Migration Studio doesn't convert a procedure that sets them. See [`SET DATEFIRST`, `SET DATEFORMAT`, and `SET LANGUAGE` in a procedure](objects-that-fail-to-convert#set-datefirst-set-dateformat-and-set-language-in-a-procedure). In other converted code, weekday numbers from `DATEPART()` assume `DATEFIRST 7`, and month names from `to_char()` are always English.
 
 Workaround: before cutover, review date-part logic and date formatting in converted code and reports.
 
 ## Precision of `datetime2(7)`, `time(7)`, and `datetimeoffset(7)`
 
-SQL Server stores 100-nanosecond precision. PostgreSQL timestamps store microseconds, so the seventh fractional digit is lost.
-
-<!-- TODO(eng): Confirm whether the writer rounds or truncates the seventh digit (SqlServerDialect notes TIME(7) maps to nanosecond precision that the writer doesn't support). -->
+SQL Server stores 100-nanosecond precision. These types become `timestamp(6)`, `time(6)`, and `timestamptz(6)`, which store microseconds, so the seventh fractional digit is lost.
 
 Workaround: don't compare or key on the seventh digit.
 
 ## Time zone offsets in `datetimeoffset`
 
-SQL Server keeps the offset of each value. `timestamp with time zone` in PostgreSQL stores an instant and shows it in the session's time zone, so the original offset isn't kept.
-
-<!-- TODO(eng): Confirm the target type Portal and the writer use for datetimeoffset. -->
+SQL Server keeps the offset of each value. A `datetimeoffset` column becomes `timestamp with time zone`, which stores an instant and shows it in the session's time zone, so the original offset isn't kept.
 
 Workaround: before the migration, store the offset in a separate column if the application needs it.
 
 ## Table hints
 
-Hints such as `NOLOCK`, `UPDLOCK`, `HOLDLOCK`, and `ROWLOCK` control locking in SQL Server. In PostgreSQL, readers don't block writers, and most hints have no counterpart.
+Hints such as `NOLOCK`, `UPDLOCK`, `HOLDLOCK`, and `ROWLOCK` control locking in SQL Server. In PostgreSQL, readers don't block writers. Migration Studio drops `NOLOCK` and similar hints, and converts `UPDLOCK` and `HOLDLOCK` in a `SELECT` to `FOR UPDATE`. A `READPAST` hint fails to convert. See [The `READPAST` table hint](objects-that-fail-to-convert#the-readpast-table-hint).
 
-Workaround: after the migration, use `SELECT ... FOR UPDATE` where the code relies on a hint that holds locks.
+Workaround: after the migration, on the target. Use `SELECT ... FOR UPDATE` where the code relies on `UPDLOCK` to lock the rows it reads. `HOLDLOCK` also protects the range that the statement reads, for example in a check-then-insert. `FOR UPDATE` locks only the rows it returns, so a concurrent transaction can still insert a matching row. Where the code relies on that protection, run the transaction at the `SERIALIZABLE` level, and retry the whole transaction when it fails with SQLSTATE `40001`. See [`SET TRANSACTION ISOLATION LEVEL` in a procedure](objects-that-fail-to-convert#set-transaction-isolation-level-in-a-procedure).
 
 ## `OPTION (MAXRECURSION n)`
 
-SQL Server stops a recursive query at the limit. `WITH RECURSIVE` in PostgreSQL has no recursion limit.
+SQL Server stops a recursive query at the limit with an error. `WITH RECURSIVE` in PostgreSQL has no recursion limit. Migration Studio adds a depth column to the recursive query, which raises `division by zero` when the depth passes the limit. Without `OPTION (MAXRECURSION n)`, it uses SQL Server's default limit of 100. With `MAXRECURSION 0`, it adds no limit.
 
-Workaround: before the migration, add a depth column and a condition to stop the recursion in the target DDL.
+| SQL Server                                              | PostgreSQL 19              |
+|---------------------------------------------------------|----------------------------|
+| Msg 530, the maximum recursion has been exhausted       | ERROR: division by zero    |
 
-## `HASHBYTES()` on `nvarchar` values
-
-SQL Server hashes the UTF-16 bytes of the value. Converted `HASHBYTES()` calls use the `pgcrypto` extension, and PostgreSQL hash functions hash the UTF-8 bytes of a text value, so the hashes differ.
-
-<!-- TODO(eng): Confirm that the converted call hashes the UTF-8 text (pgcrypto digest), so the results differ from SQL Server's for nvarchar. -->
-
-Workaround: don't compare hashes computed on the two systems. Compare the values themselves, or convert the encoding first.
+Workaround: after the migration, handle `division by zero` where the application handles SQL Server error 530.
 
 ## Application code that writes `bit` values
 
 A `bit` column becomes `boolean`, so application code that writes or reads 0 and 1 needs to change. See also [`bit` results display as true or false](#bit-results-display-as-true-or-false).
-
-<!-- TODO(eng): Confirm that plte maps bit to boolean for a PostgreSQL target (inferred from the repair handlers "0/1 for a bit column" and "0/1 passed to a bit procedure parameter -> quoted literal '0' / '1'"). -->
 
 Workaround: after the migration, change the application code.
 
@@ -229,13 +237,3 @@ Workaround: after the migration, change the application code.
 SQL Server character data can contain NUL characters (`CHAR(0)`). PostgreSQL text values can't.
 
 Workaround: before the migration, set `agent.config.transformation.enable.nullchar.replacement` to `"true"` in `migration.yaml`, so the DMS agent removes them.
-
-## `DateStyle` on an EPAS target in Oracle compatibility mode
-
-On an EPAS target in Oracle compatibility mode, the default `DateStyle` is `Redwood`, so a timestamp cast to text looks different than on PostgreSQL.
-
-<!-- TODO(eng): Applies only once SQL Server to EPAS works end to end (OPEN-1: Migration Portal allows SQL Server sources only with a PostgreSQL 19 target today). -->
-
-Workaround: after the migration, format timestamps explicitly in queries and reports that compare or display them as text.
-
-<!-- TODO(eng): Entries from "Case-insensitive string comparisons" on are not tested with PostgreSQL 19. Entries on text sorting, trailing blanks, CONCAT(), HASHBYTES(), and the EPAS DateStyle are PostgreSQL and EPAS behavior verified during the WideWorldImporters work (EPAS 15 and postgres:16), not Portal-specific. The rest comes from plte notices and repair handlers (2.53.4). Confirm each against the shipped version. -->

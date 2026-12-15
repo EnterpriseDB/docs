@@ -8,7 +8,7 @@ deepToC: true
 Some differences between SQL Server and PostgreSQL require changes in your application or on the target database. Unless a workaround says otherwise, make them after the migration.
 
 !!! Note
-The behavior described here was tested with PostgreSQL 19 as the target. It might differ on other PostgreSQL versions.
+Migration Studio converts for the PostgreSQL version of the target, 16 to 19. Where the result depends on the version, the entry says so. The examples were run with PostgreSQL 19.
 !!!
 
 ## Identifier case
@@ -47,26 +47,33 @@ After the migration, use the converted names in your application.
 
 SQL Server resolves an unqualified name in the default schema of the user, which is `dbo` when none is set, and then in `dbo`. PostgreSQL resolves it through `search_path`, which defaults to `"$user", public`. A migrated routine whose body uses unqualified table names fails with `relation "t" does not exist` unless the session has `dbo` on its path.
 
-Migration Studio sets the path for the roles it creates:
+Migration Studio doesn't migrate users, so it doesn't set `search_path` for any role. See [Database users, database roles, application roles, and role membership](objects-not-migrated#database-users-database-roles-application-roles-and-role-membership).
 
-- A role created from `CREATE USER` gets `dbo, public` for the migrated database, or its `DEFAULT_SCHEMA` followed by `dbo, public`.
-- Any other role, including a superuser, and any connection pool must set `search_path` itself, either per session or with `ALTER ROLE ... IN DATABASE ... SET search_path`.
-
-Workaround: after the migration, set `search_path` on the target for every role or connection that calls migrated objects. For example:
+Workaround: after the migration, set `search_path` on the target for every role or connection that calls migrated objects. Set it for one role in the migrated database, or for every role in the migrated database. For a user that had a `DEFAULT_SCHEMA` in SQL Server, put that schema first. For example:
 
 ```sql
 ALTER ROLE app_user IN DATABASE mydb SET search_path = dbo, public;
+ALTER DATABASE mydb SET search_path = dbo, public;
 ```
+
+A setting for the role in the database takes precedence over the setting for the database.
 
 ## Users are scoped to the cluster, not the database
 
-A SQL Server user belongs to one database, and `db_datareader` and `db_datawriter` are roles of that database only. A PostgreSQL role belongs to the whole cluster, so it is visible from every database, and a membership such as `pg_read_all_data` applies to every database in the cluster. A migrated user therefore can't be limited to the migrated database.
+A SQL Server user belongs to one database, and `db_datareader` and `db_datawriter` are roles of that database only. A PostgreSQL role belongs to the whole cluster, so it is visible from every database. Migration Studio doesn't migrate users and roles, so you create them on the target.
 
-For example, a user that is a member of `db_datareader` in one SQL Server database has no access to a second database. After the migration, the same user is a member of `pg_read_all_data` and can read every database in the cluster.
+The predefined roles `pg_read_all_data` and `pg_write_all_data` look like `db_datareader` and `db_datawriter`, but they apply to every database in the cluster. For example, a user that is a member of `db_datareader` in one SQL Server database has no access to a second database. If you make the same user a member of `pg_read_all_data`, it can read every database in the cluster.
 
 `ALTER ROLE ... IN DATABASE` limits per-role settings such as `search_path`. It doesn't cover membership or the read and write grants.
 
-Workaround: choose the target before you migrate. Migrate to a cluster that holds only the migrated database. If the cluster is shared, review the generated `GRANT` statements before you run them.
+Workaround: after the migration, grant privileges on the migrated schemas instead of the predefined roles. For example, for read access to `dbo`:
+
+```sql
+GRANT USAGE ON SCHEMA dbo TO app_user;
+GRANT SELECT ON ALL TABLES IN SCHEMA dbo TO app_user;
+```
+
+`GRANT ... ON ALL TABLES` covers only the tables that exist when you run it. For tables created later, also use `ALTER DEFAULT PRIVILEGES`. To keep other databases out of reach completely, migrate to a cluster that holds only the migrated database.
 
 ## Arithmetic on `real` columns can differ by a cent
 
@@ -117,6 +124,18 @@ Example: `inner_p` inserts the key `1`, then inserts it again and fails with a d
 |---------------------------------------------------------|-------------------------------------------------------------------------|
 | The first `INSERT` stays: `rows_after = 1`, `err = 1`. | The first `INSERT` is undone too: `rows_after = 0`, `err = 1`.          |
 
+Workaround: before the migration, put the `@@ERROR` check in the called procedure, right after the statement that can fail, and return a status to the caller with `RETURN`. Migration Studio then wraps only the failing statement, so the earlier changes of the called procedure stay, as on SQL Server. The caller reads the status with `EXEC @rc = inner_p`.
+
+```sql
+CREATE PROCEDURE dbo.inner_p AS BEGIN
+    DECLARE @err int = 0;
+    INSERT INTO dbo.t (id) VALUES (1);
+    INSERT INTO dbo.t (id) VALUES (1);
+    IF @@ERROR <> 0 SET @err = 1;          -- the check
+    RETURN @err;
+END
+```
+
 ## Temporary tables have a different scope
 
 A SQL Server `#temp` table belongs to the procedure that creates it. It is dropped when that procedure returns, every procedure the creator calls can see it, and two procedures that use the same name don't clash.
@@ -134,12 +153,12 @@ Each transaction that calls the procedure creates and drops the table. The role 
 Workaround:
 
 - After the migration, change your application to call a result-set procedure that uses a `#temp` table once per transaction. Read the first result set and commit before the next call.
-- Before the migration, rewrite a pair of procedures that share a `#temp` table. Pass the data in a parameter (a table type or an array), or have your application create one session temporary table that both procedures use.
-- Before the migration, rewrite a recursive procedure that needs one table per level so that it doesn't use a shared table.
+- Before the migration, rewrite a pair of procedures that share a `#temp` table in their target DDL. Pass the data in a parameter, for example an array of a composite type, or have your application create one session temporary table that both procedures use.
+- Before the migration, rewrite a recursive procedure that needs one table per level in its target DDL, so that it doesn't use a shared table.
 
 ## Parameter names get a `p_` prefix
 
-SQL Server parameter names start with `@`. PostgreSQL parameter names can't be the same as a column name in a query, because the reference becomes ambiguous. When Migration Studio removes the `@`, it adds the prefix `p_`, so `@user_id` becomes `p_user_id`.
+SQL Server parameter names start with `@`. PostgreSQL parameter names can't be the same as a column name in a query, because the reference becomes ambiguous. When Migration Studio removes the `@`, it adds the prefix `p_` to every parameter name, so `@user_id` becomes `p_user_id`.
 
 After the migration, update any application code that passes parameters by name to use the new names.
 

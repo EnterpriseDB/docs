@@ -1,17 +1,17 @@
 ---
-title: Migrating from SQL Server to PostgreSQL or EPAS
-navTitle: SQL Server to PostgreSQL or EPAS
-description: End-to-end guide for migrating a SQL Server database to PostgreSQL or EDB Postgres Advanced Server with Migration Studio, Migration Portal, and the DMS agent.
+title: Migrating from SQL Server to PostgreSQL
+navTitle: SQL Server to PostgreSQL
+description: End-to-end guide for migrating a SQL Server database to PostgreSQL with Migration Studio, Migration Portal, and the DMS agent.
 deepToC: true
 ---
 
-Migrate a SQL Server database to PostgreSQL or EDB Postgres Advanced Server (EPAS). Migration Portal converts the schema and translates T-SQL code (procedures, functions, triggers, and views) to PL/pgSQL. The DMS agent copies the data with a consistent snapshot and, if you choose streaming, keeps the target up to date with SQL Server change data capture (CDC) until you cut over.
+Migrate a SQL Server database to PostgreSQL. Migration Portal converts the schema and translates T-SQL code (procedures, functions, triggers, and views) to PL/pgSQL. The DMS agent copies the data with a consistent snapshot and, if you choose streaming, keeps the target up to date with SQL Server change data capture (CDC) until you cut over.
 
 You run the migration as a journey in Migration Studio. The DMS agent on a data plane host does the work: it extracts the schema with Microsoft `sqlpackage`, reads the data over a database connection, and writes the target directly.
 
 T-SQL and PL/pgSQL differ more than PL/SQL and EPAS do, so expect more objects to need a manual fix on this path, and test the converted code before you cut over. For the objects that don't convert automatically and the behavior that changes at run time, see [SQL Server to PostgreSQL: known failures and runtime differences](../reference/sql-server-to-postgresql-known-failures).
 
-<!-- TODO(eng): OPEN-1. Product intent is SQL Server to PostgreSQL or EPAS. Migration Portal main allows SQL Server sources only with PostgreSQL 16 to 19 targets (MigrationPathPolicy, MS-309: "EPAS targets are not offered yet"), while the agent tells Portal the real target type and major version from version(). Its supported_db also has SQL Server 2019 as the only SQL Server source (MS-191). Confirm the versions with agent A's supported-versions page before release. -->
+<!-- TODO(eng): supported_db has SQL Server 2019 as the only SQL Server source (MS-191). Confirm the source versions with the agent's supported-versions page before release. -->
 
 ## 1. Before you begin
 
@@ -57,9 +57,7 @@ For the full list of settings and privileges, see [Preparing a SQL Server source
 
 Create the target database and the migration role as described in [Preparing the target database](../prepare/target-database): a login role with `CREATEDB` that owns the target database and can set `session_replication_role`. It doesn't need to be a superuser. The DMS agent creates the schema in the target database, and keeps its own state in a separate `edb_dms_state` database on the target server.
 
-If the source has `geography` or `geometry` columns, install the PostGIS extension in the target database. Migration Portal converts these columns to PostGIS types. See [Extensions for a SQL Server source](../prepare/target-database#extensions-for-a-sql-server-source).
-
-<!-- TODO(eng): plte's repair handler maps geography/geometry to "PostGIS type, with CREATE EXTENSION postgis SCHEMA public". Confirm whether the exported DDL creates the extension itself (then the target only needs the PostGIS package) or the user creates it. -->
+If the source has `geography` or `geometry` columns, install PostGIS on the target server. Migration Portal converts these columns to PostGIS types, and the converted schema creates the `postgis` extension, which needs a superuser. See [Extensions for a SQL Server source](../prepare/target-database#extensions-for-a-sql-server-source).
 
 ## 4. Configure the DMS agent for this path
 
@@ -76,7 +74,7 @@ source:
   sslmode: WEAK
   resourceId: mssql-sales
 target:
-  type: postgres                 # also for an EPAS target
+  type: postgres
   host: pg-target.example.com
   port: 5432
   catalog: sales                 # the target database, which must exist
@@ -111,7 +109,7 @@ The settings that are specific to this path:
 |---|---|
 | `source.type` | `sqlserver` |
 | `source.catalog` | The SQL Server database to migrate. |
-| `target.type` | `postgres`, for both a PostgreSQL and an EPAS target |
+| `target.type` | `postgres` |
 | `migration.include`, `migration.exclude` | The tables to migrate, as `SCHEMA.TABLE`, with `*` and `?` in the table name: `dbo.*` is every table of the `dbo` schema. Names match ignoring case. List the tables to leave out in `exclude`. Each table is loaded into the table Migration Portal creates for it: every name becomes lower case (`dbo.Customers` becomes `dbo.customers`, and `dbo.Order Details` becomes `dbo."order details"`). A name longer than 63 bytes is cut to 63 bytes, as PostgreSQL does. |
 | `migration.schemaTransformationHandlers` | `kind: mp` with the URL of Migration Portal on the control plane (port 9090). Set it explicitly: without it, the DMS agent doesn't use Migration Portal, and Migration Studio's schema steps depend on it. Naming Migration Portal here is enough for both assessment and conversion. |
 | `migration.snapshotOnly` | `true` if you use the **Database migration with EDB DMS, snapshot only** template. Leave it out for snapshot and streaming. You can't change it after you launch the migration. |
@@ -142,7 +140,7 @@ For the details, see [Connecting the migration to its journey](../configure/dms-
 Run the steps of the Assess and Rehearse phases as described in [Assessing and converting the schema](../migrating/assessing-and-converting). On this path:
 
 - **1.1 Assess the source database** extracts the schema with `sqlpackage` and uploads it to Migration Portal. Migration Portal converts every object, translates T-SQL code to PL/pgSQL, and runs the result on its execution database. Migration Studio lists each object with its compatibility, Migration Portal's warnings, and its errors.
-- The DMS agent leaves `GRANT`, `REVOKE`, and `DENY` statements out of what it sends to Migration Portal, because Migration Portal can't yet convert most of them. Permissions aren't migrated: re-create them on the target. See [Limitations](../planning/limitations#assessment-and-conversion-limitations).
+- The DMS agent leaves `GRANT`, `REVOKE`, and `DENY` statements out of what it sends to Migration Portal, because Migration Portal can't yet convert most of them. Permissions aren't migrated, and neither are users, roles, and role membership: re-create them on the target. See [Limitations](../planning/limitations#assessment-and-conversion-limitations).
 - Procedures, functions, triggers, and views are created on the target as Migration Portal converted them when you finish the target schema. Review each one in **1.2 Review the assessment and the converted DDL** before the DDL sign-off, and test the ones your application calls.
 - **2.1 Rehearse the schema on the target** applies Migration Portal's DDL to a throwaway database on the target server (`dms_rehearsal_<migration name>`), which it creates and drops. It fails on any object Migration Portal couldn't convert, and the data move can't start until every object converts.
 
@@ -152,11 +150,7 @@ The translated code changes how the application calls some objects:
 - A procedure that returns a status value gets an `INOUT` parameter for it. A caller passes a variable for that parameter.
 - An `INSTEAD OF` trigger on a table becomes a `BEFORE` row trigger, because PostgreSQL has `INSTEAD OF` triggers on views only.
 
-For a PostgreSQL target, the translated code can call helper functions in an `edb_sys` schema for T-SQL behavior PostgreSQL doesn't have, such as an empty string converting to 0. Migration Portal installs `edb_sys` on its own execution database, so those objects pass the assessment, but the DMS agent doesn't install it on the target. An object that calls `edb_sys` is created on the target and fails when it runs. Check the converted DDL for calls to `edb_sys` before the DDL sign-off. The translation for an EPAS target doesn't use `edb_sys`.
-
-<!-- TODO(eng): open. edb_sys is not installed on the DMS path: Migration Portal installs it on its execution database, on the target in an online deploy, and ships it as edb_sys.sql in an offline export (EdbSysSupport, OfflineExportRepository, OnlineExportRepository), but the DMS export (DmsSchemaExportService.exportDdl, ExportSchemaOfflineService.exportWithIds) doesn't include it. Decide how edb_sys gets onto the target, and replace this paragraph with the step. -->
-
-Converted `HASHBYTES` calls use the `pgcrypto` extension, which the DMS agent creates on the target. Install the contrib package of your target version on the target server. See [Extensions for a SQL Server source](../prepare/target-database#extensions-for-a-sql-server-source).
+The translated code can call helper functions and collations in an `edb_sys` schema for T-SQL behavior that PostgreSQL doesn't have, such as an empty string converting to 0, `HASHBYTES`, and case-insensitive collations. Migration Portal adds `edb_sys` to the converted DDL, and the DMS agent creates it on the target with the rest of the schema.
 
 To fix an object that doesn't convert, edit its target DDL on the Workbench **Objects** page and select **Reassess**, or ask for an AI fix. Then run **2.1 Rehearse the schema on the target** again. See [Fixing an object's DDL by hand](../migrating/assessing-and-converting#fixing-an-objects-ddl-by-hand) and [Asking for an AI fix](../migrating/assessing-and-converting#asking-for-an-ai-fix).
 
@@ -192,7 +186,7 @@ Follow [Verifying and cutting over](../migrating/verifying-and-cutover). In shor
 
 For snapshot only, run **Compare the data** after the move, then the control queries.
 
-The data comparison doesn't compare the values of text, date, or binary columns, so write control queries for the columns that matter to you. When you write them, keep in mind that SQL Server and PostgreSQL format, sort, and hash text differently. For example, `HASHBYTES` on an `nvarchar` value hashes UTF-16 and `md5()` in PostgreSQL hashes UTF-8, so the two never match. See [Runtime differences](../reference/sql-server-to-postgresql-known-failures/runtime-differences).
+The data comparison doesn't compare the values of text, date, or binary columns, so write control queries for the columns that matter to you. When you write them, keep in mind that SQL Server and PostgreSQL format, sort, and hash text differently. For example, `HASHBYTES` on an `nvarchar` value hashes UTF-16 and `md5()` in PostgreSQL hashes UTF-8, so the two never match. To get SQL Server's hash on the target, use the helper functions that the converted code uses, for example `edb_sys.mp_hashbytes('SHA2_256', edb_sys.mp_utf16le(name))` for an `nvarchar` column. See [Runtime differences](../reference/sql-server-to-postgresql-known-failures/runtime-differences).
 
 Before the application uses the target, test the code paths that call converted procedures and functions. A converted routine can apply cleanly and still behave differently.
 
