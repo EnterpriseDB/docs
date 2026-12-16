@@ -52,7 +52,7 @@ You can also set the following optional parameters to values other than their de
 |-----------|-------------|
 | `CHEM_LISTEN_ADDR` | The address that the web console and API listen on. The default is `:8080`. |
 | `CHEM_ADMIN_PASSWORD` | The initial password for the `admin` user. If you leave it empty, the installation generates one and writes it to this file. |
-| `CHEM_SECURE_COOKIES` | Set to `0` only if you serve the web console over plain HTTP. Otherwise, sign-in fails without an error message. |
+| `CHEM_SECURE_COOKIES` | Set to `0` only if you serve the web console over plain HTTP. Otherwise, sign-in fails without an error message. To use HTTPS instead, see [Serving the console over HTTPS](#serving-the-console-over-https). |
 
 For the complete list of parameters, including the metrics store and host agent settings, see [Configuration parameters](../reference).
 
@@ -97,6 +97,85 @@ sudo /usr/edb/chem/bin/chem reset-password
 ```
 
 On the sign-in page, select **Forgot Password?** and paste the token.
+
+## Serving the console over HTTPS
+
+To serve the CHEM web console over HTTPS, place a reverse proxy such as nginx in front of CHEM. The proxy handles TLS with your certificate and forwards requests to the CHEM port, where the console listens for HTTP.
+
+1. Install nginx on the host where the proxy runs. For example, on RHEL-compatible systems:
+
+    ```bash
+    sudo dnf install -y nginx
+    ```
+
+1. Leave `CHEM_SECURE_COOKIES` unset in `/etc/edb/chem/chem.conf`, and remove the `CHEM_SECURE_COOKIES=0` setting if you added it. Session cookies are then marked secure, and browsers send them only over HTTPS. See [`CHEM_SECURE_COOKIES`](../reference#sign-in-and-storage).
+
+1. Get a TLS certificate and its private key for the CHEM host from your organization's certificate authority. Copy them to the host where the proxy runs, for example to `/etc/nginx/certs`, and restrict access to the private key with `chmod 600`.
+
+    If you don't have a certificate from a certificate authority, create a self-signed certificate. Browsers show a warning for a certificate that users haven't chosen to trust:
+
+    ```bash
+    sudo mkdir -p /etc/nginx/certs
+    sudo openssl req -x509 -nodes -days 30 -newkey rsa:2048 \
+      -keyout /etc/nginx/certs/<chem-host>.key -out /etc/nginx/certs/<chem-host>.crt \
+      -subj "/CN=<chem-host>" -addext "subjectAltName=DNS:<chem-host>"
+    ```
+
+    The `-addext` option needs OpenSSL 1.1.1 or later.
+
+1. Configure the proxy to listen on port 443 with your certificate and forward requests to the port where CHEM listens. For example, save the following nginx configuration as `/etc/nginx/conf.d/chem.conf`:
+
+    ```nginx
+    server {
+        listen 443 ssl;
+        server_name <chem-host>;
+
+        ssl_certificate     <path-to-certificate>;
+        ssl_certificate_key <path-to-private-key>;
+
+        location / {
+            proxy_pass http://127.0.0.1:<chem-port>;
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+    }
+    ```
+
+    Where:
+
+    - `<chem-host>` is the host name of the CHEM host.
+    - `<path-to-certificate>` is the path to the certificate file for the CHEM host.
+    - `<path-to-private-key>` is the path to the certificate's private key.
+    - `<chem-port>` is the port in `CHEM_LISTEN_ADDR`, which is `8080` by default.
+
+    The `X-Forwarded-Proto` header is required. CHEM uses it to detect that the request arrived over HTTPS.
+
+    The `Host` header must keep the port that browsers use, which the built-in nginx variable `$http_host` does. If the proxy drops a non-default port, CHEM answers requests that carry an `Origin` header, such as sign-in, with a `403` error and no message.
+
+1. On RHEL-compatible systems where SELinux is enforcing, allow nginx to connect to CHEM. Otherwise, the proxy returns a `502` error:
+
+    ```bash
+    sudo setsebool -P httpd_can_network_connect 1
+    ```
+
+1. Check the nginx configuration and start nginx:
+
+    ```bash
+    sudo nginx -t
+    sudo systemctl enable --now nginx
+    ```
+
+1. Allow inbound connections to port 443 on the proxy host in your firewall or cloud security group.
+
+1. Browse to `https://<chem-host>`.
+
+!!! Note
+    The proxy only handles browser traffic to the web console. Host agents connect directly to CHEM on the agent relay port, `8081` by default, using mutual TLS. Don't route that connection through the proxy. See [Enabling host metrics](host_metrics).
+
+    CHEM keeps listening for HTTP on its port on all network interfaces. To allow only HTTPS, block that port from outside the CHEM host with a firewall.
+
+    The connection between the proxy and CHEM is plain HTTP. Run the proxy on the CHEM host so this traffic stays on the host.
 
 ## Next steps
 
