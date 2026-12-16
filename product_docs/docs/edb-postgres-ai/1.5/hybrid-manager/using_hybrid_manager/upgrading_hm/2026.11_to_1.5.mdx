@@ -9,9 +9,20 @@ Upgrade from 2026.11 to 1.5.0.
 
 > **Role:** Infrastructure engineer
 
-This path is for installations already on 2026.11, the last Innovation Release before HM consolidates into the 1.5.0 Long-Term Support (LTS) release. If you're upgrading from a 1.4.x patch instead, see [Upgrading from the latest 1.4.x patch to 1.5.0](1.4.x_to_1.5).
+This path is for installations already on 2026.11, the last Innovation Release before HM consolidates into the 1.5.0 Long-Term Support (LTS) release. If you're upgrading from a 1.4.x patch instead, see [Upgrading from the latest 1.4.x patch to 1.5.0](1.4.x_to_1.5). For background on how Innovation Releases consolidate into an LTS release, see [IR upgrade paths](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/upgrading_hm/#ir-upgrade-paths).
 
-Because you're already on 2026.11, you've already been through the changes bundled into the 1.4.x > 1.5.0 path: the move to the `edb-system` namespace, the removal of the `ai` and `migration` scenarios, and the Postgres operand-set migration. This page doesn't repeat any of that.
+You've already applied the changes bundled into the 1.4.x > 1.5.0 path: the move to the `edb-system` namespace, the removal of the `ai` and `migration` scenarios, and the Postgres operand-set migration. What's left for you is restarting Postgres clusters, upgrading the operator and HM, and the two things that still work differently on this path — see [What to expect during the upgrade](#what-to-expect-during-the-upgrade). For the full list of changes introduced since 1.4.x, see [Contributing Innovation Releases](/edb-postgres-ai/current/hybrid-manager/release_notes/contributing_ir_releases/).
+
+!!!warning Every Postgres cluster restarts during this upgrade
+This release bumps the Barman Cloud Plugin, which restarts every Postgres cluster in your estate as part of applying the HM upgrade — not on your own database maintenance schedule. If you manage a large estate and rely on scheduling platform and Postgres upgrades independently, plan for this before you upgrade.
+!!!
+
+While the upgrade runs:
+
+- The `HybridControlPlane` stays in `deploying` until the post-upgrade job finishes.
+- Don't manage databases from the HM console, the API, or `edbctl`.
+- Don't use the HM console or the API until the `HybridControlPlane` is `deployed`.
+- Don't delete or restart the upgrade jobs while they run. The operator creates and manages them; you shouldn't need to create any yourself.
 
 ## Prerequisites
 
@@ -20,39 +31,22 @@ Because you're already on 2026.11, you've already been through the changes bundl
     - `helm` (latest version recommended)
     - `kubectl`
     - [`edbctl`](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/edbctl/), the Hybrid Manager CLI, version 1.11 or later. See the [edbctl compatibility matrix](/edbctl/latest/compatibility_matrix/) for the supported version.
-- You're running **HM 2026.11**.
-
-!!!warning Postgres clusters restart during this upgrade
-The upgrade recreates the pods of every HM-managed Postgres cluster once, and in PGD clusters all data nodes restart at the same time. Plan the upgrade for a maintenance window.
-!!!
+- You're running HM 2026.11.
 
 ## What to expect during the upgrade
 
-### Chatbot and scenario changes don't apply here
+Two things that change on the 1.4.x > 1.5.0 path don't apply here, because you're already on 2026.11:
 
-Unlike the 1.4.x > 1.5.0 path, this upgrade needs no installation scenario changes. `pgd`, `marketplace`, and `chatbot` were already introduced earlier in the Innovation Release line, and `ai` and `migration` were already removed when you upgraded to 2026.11. If `spec.scenarios` is already correct for 2026.11, it's correct for 1.5.0 too.
-
-### While the upgrade runs
-
-!!!note
-We don't recommend managing databases from the HM console, the API, or `edbctl` while the upgrade is in progress.
-!!!
-
-- **The `HybridControlPlane` stays in `deploying` until the post-upgrade job finishes.**
-- **Don't use the HM console or the API until the `HybridControlPlane` is `deployed`.**
-- **Don't delete or restart the upgrade jobs while they run.**
-
-### Historical monitoring data carries forward
-
-2026.11 already uses the same ClickHouse-based observability stack as HM 1.5.0, so this upgrade doesn't change your observability stack. Historical metrics and query data from before the upgrade stay available afterward. This upgrade path differs from upgrading directly from a 1.4.x patch, where the move to the new stack means historical monitoring data doesn't carry forward.
+- This upgrade needs no scenario changes. `pgd`, `marketplace`, and `chatbot` were already introduced earlier in the Innovation Release line, and `ai` and `migration` were already removed when you upgraded to 2026.11. If `spec.scenarios` is already correct for 2026.11, it's correct for 1.5.0 too.
+- Historical monitoring data carries forward. 2026.11 already uses the same ClickHouse-based observability stack as HM 1.5.0, so this upgrade doesn't change your observability stack. Historical metrics and query data from before the upgrade stay available afterward. On the 1.4.x path, the move to the new stack means historical monitoring data doesn't carry forward — that's not a concern here.
 
 ## Upgrade 2026.11 > 1.5.0
 
 Complete the steps in the order given:
 
-1. Create the install secrets, if you haven't already.
-1. Upgrade the operator to `2.4`, if it isn't already.
-1. Update `spec.version` and apply the manifest.
+1. [Create the install secrets](#create-install-secrets), if you haven't already.
+1. [Upgrade the operator](#upgrade-the-operator) to `2.4`, if it isn't already.
+1. [Upgrade Hybrid Manager](#upgrade-hybrid-manager) by updating `spec.version` and applying the manifest.
 
 ### Create install secrets
 
@@ -62,21 +56,19 @@ Before upgrading, use `edbctl` 1.11 or later to confirm the install secrets exis
 edbctl hm create-install-secrets --version v1.5.0
 ```
 
-`edbctl` reuses the values of secrets that already exist, so nothing changes for secrets you already created on 2026.11. For more information, see [Create component secrets](/edb-postgres-ai/current/hybrid-manager/install/install_guide/environment_prep/#create-component-secrets).
+`edbctl` reuses the values of secrets that already exist, so you don't need to re-create the secrets you already have on 2026.11. For more information, see [Create component secrets](/edb-postgres-ai/current/hybrid-manager/install/install_guide/environment_prep/#create-component-secrets).
 
 For more CLI options, see [edbctl hybrid-manager](/edbctl/latest/using/edbctl_hybrid_manager/). To customize your component's secrets, see [Customizing secrets](/edb-postgres-ai/current/hybrid-manager/install/configuration/customizing_secrets/).
 
 ### Upgrade the operator
 
-!!!note
 HM 1.5.0 requires operator version `2.4`. If your operator is already on `2.4`, skip this section.
-!!!
 
 !!!Note Red Hat OpenShift
-On RHOS, upgrade the operator through OperatorHub (OLM). See [Upgrade the operator on Red Hat OpenShift](upgrade_operator_rhos).
+On RHOS, upgrade the operator through OperatorHub (OLM). See [Upgrade the operator on Red Hat OpenShift](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/upgrading_hm/upgrade_operator_rhos/).
 !!!
 
-The operator's namespace depends on how it was installed. Fresh operator installs use `edb-hcp-operator-system`. Installations converted from the bootstrap method usually remain in `edbpgai-bootstrap`. Set `OPERATOR_NS` to the namespace of your operator release:
+Set `OPERATOR_NS` to the namespace of your operator release before you continue. The namespace depends on how the operator was installed: fresh operator installs use `edb-hcp-operator-system`, and installations converted from the bootstrap method usually remain in `edbpgai-bootstrap`.
 
 ```shell
 OPERATOR_NS=$(helm list -A --filter '^edb-hcp-operator$' --no-headers | awk '{print $2}')
@@ -95,8 +87,6 @@ edbctl hm upgrade-operator \
   --registry-username pgai-platform \
   --registry-password <password>
 ```
-
-#### What to expect after the operator upgrade
 
 The new operator reconciles your 2026.11 installation. Wait until the `HybridControlPlane` is back in `deployed` before you continue:
 
@@ -144,8 +134,6 @@ The upgrade is complete when the `HybridControlPlane` reaches `deployed`.
 In a [multi-DC deployment](/edb-postgres-ai/current/hybrid-manager/install/configuration/multi_dc/), all locations must run the same HM version. Upgrade the primary location first, then upgrade each data-only secondary location to the same version immediately after. For the full procedure, see [Upgrading a multi-DC deployment](/edb-postgres-ai/current/hybrid-manager/install/configuration/multi_dc/multi-dc/#upgrading-a-multi-dc-deployment).
 
 ## Troubleshooting upgrade job failures
-
-The operator creates and manages the upgrade jobs. Don't create upgrade jobs manually.
 
 To investigate a failed upgrade job:
 
