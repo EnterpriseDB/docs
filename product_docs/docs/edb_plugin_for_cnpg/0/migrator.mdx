@@ -1,0 +1,141 @@
+---
+title: Migrator Tool (unreleased)
+originalFilePath: https://github.com/EnterpriseDB/edb-plugin-for-cnpg/blob/main/docs/migrator.md
+
+---
+
+The migrator tool performs live migration of PostgreSQL clusters and its related objects in the Kubernetes cluster from the legacy `postgresql.k8s.enterprisedb.io/v1` API to CloudNativePG `postgresql.cnpg.io/v1` API. This enables minimal downtime transition from EDB Postgres for Kubernetes (PG4K) operator to the CloudNativePG operator with minimal downtime.
+
+## What It Does
+
+The migrator automatically converts cluster resources and their associated objects from the PG4K API group to the CloudNativePG API group. It handles:
+
+-   **Resources**: Converts `Cluster`, `Backup` and `ScheduledBackup` objects from `postgresql.k8s.enterprisedb.io/v1` to `postgresql.cnpg.io/v1`
+    -   **Metadata and state preservation**: Maintains metadata and resource state, including hibernation and reconciliation settings
+-   **Sub-resources**: Updates labels, annotations, and owner references for all cluster-owned resources (Services, Secrets, PVCs, Jobs, etc.)
+
+The Cluster migration process:
+
+1.  Saves the cluster's initial state (hibernation, reconciliation status)
+2.  Hibernates the source cluster to ensure data consistency
+3.  Stops reconciliation on the source cluster
+4.  Creates the equivalent CloudNativePG cluster with converted specifications (and TDE object if necessary)
+5.  Migrates all sub-resources and updates their metadata and necessary specs
+6.  Restores the initial state to the new cluster
+7.  Restore the cluster's initial state, waiting for it to become healthy if it was running before the migration
+8.  Deletes the old PG4K cluster, if it has no owned resources
+
+## Enabling the Migrator
+
+The migrator is a command of the plugin image, `edb-plugin-for-cnpg migrator run`. Enable it when you install or upgrade
+the chart (Helm 3.8 or later, as the chart is in an OCI registry):
+
+```bash
+helm upgrade --install edb-plugin-for-cnpg oci://helm.oci.cloudsmith.io/enterprisedb/k8s/edb-plugin-for-cnpg-chart \
+  --version <VERSION> \
+  --set migrator.enabled=true \
+  --namespace cnpg-system \
+  --values values.yaml
+```
+
+The migrator job will automatically discover and migrate all clusters, backups and scheduledBackup in the `postgresql.k8s.enterprisedb.io/v1` API group.
+
+The Job uses its own ServiceAccount and ClusterRole, separate from the plugin's, and they are created only when `migrator.enabled` is `true`.
+
+### Running the command directly
+
+The command can also be run from the image, for example in a Job you write yourself. It takes the credentials of the pod's ServiceAccount, so that account needs the permissions of the migrator:
+
+```bash
+edb-plugin-for-cnpg migrator run [--labels <selector>] [--batch-size <n>] [--healthy-wait-timeout <duration>] [--log-level <level>]
+```
+
+| Flag                     | Description                                                                                                                             |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `--labels`               | Only migrate the objects matching the label selector, for example `environment=production,tier=critical`                                |
+| `--batch-size`           | The number of resources to migrate in one batch. `0`, the default, means all at once                                                    |
+| `--healthy-wait-timeout` | How long to wait for each migrated cluster to become healthy before it is marked as failed and the next one is migrated. Default: `15m` |
+| `--log-level`            | `error`, `info` (default), `debug` or `trace`                                                                                           |
+
+### Advanced Configuration
+
+The Job always runs `edb-plugin-for-cnpg migrator run`. Pass flags with `extraArgs`.
+
+**Filter resources by labels**:
+
+```yaml
+migrator:
+  enabled: true
+  extraArgs:
+    - --labels=environment=production,tier=critical
+```
+
+**Process resources in batches**:
+
+```yaml
+migrator:
+  enabled: true
+  extraArgs:
+    - --batch-size=5
+```
+
+**Suspend the job for manual execution**:
+
+```yaml
+migrator:
+  enabled: true
+  job:
+    suspend: true
+```
+
+Unsuspend when ready:
+
+```bash
+kubectl patch job -n cnpg-system <job-name> --type=merge -p '{"spec":{"suspend":false}}'
+```
+
+The other Job settings are under `migrator.job` (`backoffLimit`, `ttlSecondsAfterFinished`, `completions`, `completionMode`, `parallelism` and `activeDeadlineSeconds`). The pod settings (`resources`, `podSecurityContext`, `containerSecurityContext`, `nodeSelector`, `tolerations` and `affinity`) are directly under `migrator`. See the [chart values](https://github.com/EnterpriseDB/edb-plugin-for-cnpg/blob/main/charts/edb-plugin-for-cnpg/README.md#values).
+
+## Migration Example
+
+### Before Migration
+
+A cluster using the legacy PG4K API:
+
+```yaml
+apiVersion: postgresql.k8s.enterprisedb.io/v1
+kind: Cluster
+metadata:
+  name: cluster-example
+  namespace: default
+spec:
+  instances: 1
+  storage:
+    size: 1Gi
+```
+
+### After Migration
+
+The same cluster automatically converted to CloudNativePG API:
+
+```yaml
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: cluster-example
+  namespace: default
+spec:
+  instances: 1
+  storage:
+    size: 1Gi
+  plugins:
+    - name: cnpg.enterprisedb.io
+```
+
+**Key changes**:
+
+-   API group changed from `postgresql.k8s.enterprisedb.io/v1` to `postgresql.cnpg.io/v1`
+-   All metadata (labels, annotations) preserved or migrated to `postgresql.cnpg.io/v1`
+-   Specification remains identical, except to the addition of `cnpg.enterprisedb.io` to `spec.plugins`
+-   Sub-resources (Pods, Services, Secrets, PVCs, VolumeSnapshots, etc) updated with new owner references
+-   Data remains intact with no volume recreation
