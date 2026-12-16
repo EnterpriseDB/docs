@@ -216,6 +216,11 @@ const products = {
     shortName: "MCP Server",
     iconName: IconNames.IMPROVE,
   },
+  chem: {
+    name: "EDB Postgres AI for ClickHouse® Enterprise Manager",
+    shortName: "Enterprise Manager",
+    iconName: IconNames.IMPROVE,
+  },
   pg_stat_ch: {
     name: "pg_stat_ch",
     iconName: IconNames.IMPROVE,
