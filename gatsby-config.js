@@ -88,8 +88,8 @@ const sourceToPluginConfig = {
     name: "vector-plus",
     path: "product_docs/docs/vector-plus",
   },
-  edb_plugin: {
-    name: "edb_plugin",
+  edb_plugin_for_cnpg: {
+    name: "edb_plugin_for_cnpg",
     path: "product_docs/docs/edb_plugin_for_cnpg",
   },
   efm: { name: "efm", path: "product_docs/docs/efm" },
