@@ -20,6 +20,11 @@ Apache HTTP Server will also handle the following:
 
 Once completed you will be able to use a client key and certificate to authenticate to Postgres backup API over an encrypted TLS connection.
 
+!!! Warning
+    Postgres backup API has no built-in authentication or authorization.
+    Anyone who can reach it can trigger Barman operations.
+    By default it only listens on `localhost`. Don't change that to `0.0.0.0` or any other non-local address unless a reverse proxy enforcing client certificate authentication, as described in this guide, sits in front of it.
+
 ### Prerequisites
 
 You must already have installed [Barman](https://docs.pgbarman.org/#installation) and [Postgres backup API](01-installation) via your system package manager.
@@ -253,7 +258,7 @@ The contents of `pgbapi.conf` should be as follows:
     ProxyPassReverse "/" "http://localhost:7480/"
 </VirtualHost>
 ```
-Note that the CA certificate, server certificate and server key are expected to be available in `/usr/local/lib/pgabi`.
+Note that the CA certificate, server certificate and server key are expected to be available in `/usr/local/lib/pgbapi`.
 If your key and certificates are located elsewhere then update the SSL certificate paths as required.
 Be sure to change `$SERVER_FQDN` to its actual value.
 
@@ -276,6 +281,55 @@ If SELinux is enabled you will also need to allow Apache HTTP Server to connect 
 ```bash
 sudo setsebool -P httpd_can_network_connect on
 ```
+
+### Optional: restricting local access with a Unix socket
+
+By default Postgres backup API listens on `localhost:7480`, which any local user of the Barman server can reach.
+To keep the same privilege boundary as the Barman command-line tools, you can instead make it listen on a Unix domain socket that only the `barman` user and `root` can access.
+This requires running Postgres backup API through `gunicorn`, which is how the packaged service runs it.
+
+Edit `/etc/pg-backup-api-config.py` and replace the `bind` setting:
+
+```python
+bind = "unix:/run/pg-backup-api/pg-backup-api.sock"
+umask = 0o117
+```
+
+With `umask = 0o117` the socket is created with mode `0660`, so the `barman` user and members of the `barman` group can access it.
+Use `umask = 0o177` instead if no proxy needs to connect (mode `0600`, `barman` user only).
+
+Then make systemd create the directory for the socket, by adding the following to the `[Service]` section of `/etc/systemd/system/pg-backup-api.service`:
+
+```ini
+RuntimeDirectory=pg-backup-api
+RuntimeDirectoryMode=0750
+```
+
+Add the user which Apache HTTP Server runs as to the `barman` group, so that it can connect to the socket (`www-data` on Debian/Ubuntu, `apache` on RHEL, `wwwrun` on SLES). For example, on Debian/Ubuntu:
+
+```bash
+sudo usermod -aG barman www-data
+```
+
+Update the `ProxyPass` and `ProxyPassReverse` directives in `pgbapi.conf` to use the socket. This requires Apache HTTP Server 2.4.7 or later:
+
+```text
+    ProxyPass "/" "unix:/run/pg-backup-api/pg-backup-api.sock|http://localhost/"
+    ProxyPassReverse "/" "unix:/run/pg-backup-api/pg-backup-api.sock|http://localhost/"
+```
+
+Reload systemd and restart Postgres backup API:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart pg-backup-api
+```
+
+Finally, restart `apache2` (Debian/Ubuntu and SLES) or `httpd` (RHEL) so that the new group membership and proxy configuration take effect.
+
+!!! Note
+    The `pg-backup-api status` command only checks `127.0.0.1` over TCP, so it reports Postgres backup API as unavailable when it listens on a Unix socket.
+    Use `curl --unix-socket /run/pg-backup-api/pg-backup-api.sock http://localhost/status` instead.
 
 ### Client configuration
 
