@@ -1,0 +1,86 @@
+# Backs up a cluster with Klio to a Klio server, which keeps the base backups and the WAL on its volume (Tier 1) and
+# copies them to an object store (Tier 2).
+#
+# Before applying it:
+#  - install the Klio operator in the CloudNativePG operator namespace
+#  - deploy a Klio server with Tier 2 in the Klio namespace: its spec.tier2.s3 names the bucket, the endpoint and the
+#    credentials of the object store
+#  - create the secrets of the client in the cluster namespace: cluster-backup-with-klio-tier2-klio-user, the
+#    certificate of the client with the common name klio@cluster-backup-with-klio-tier2, and klio-server-ca, the CA
+#    certificate of the Klio server
+#
+# The PluginConfiguration has to exist before the Cluster, and its clusterName is the host of the common name of the
+# client certificate. The server address is the service klio-server of the Klio namespace, here klio.
+apiVersion: klio.cnpg.io/v1alpha1
+kind: PluginConfiguration
+metadata:
+  name: klio-plugin-config-tier2
+spec:
+  serverAddress: klio-server.klio
+  # the name of the cluster on the Klio server, unique on the server
+  clusterName: cluster-backup-with-klio-tier2
+  # keep the 2 most recent base backups on the volume of the Klio server
+  tier1:
+    retention:
+      latest: 2
+  # copy the base backups and the WAL to the object store, keep the 7 most recent base backups there, and recover
+  # from it when they are no longer on the server
+  tier2:
+    enableBackup: true
+    enableRecovery: true
+    retention:
+      latest: 7
+  tls:
+    clientIdentity:
+      volume:
+        secret:
+          secretName: cluster-backup-with-klio-tier2-klio-user
+      certPath: tls.crt
+      keyPath: tls.key
+    serverCa:
+      volume:
+        secret:
+          secretName: klio-server-ca
+          items:
+            - key: ca.crt
+              path: ca.crt
+      path: ca.crt
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: cluster-backup-with-klio-tier2
+spec:
+  instances: 1
+  imageCatalogRef:
+    apiGroup: postgresql.cnpg.io
+    kind: ClusterImageCatalog
+    name: pge-minimal-ubi9
+    major: 18
+
+  storage:
+    size: 1Gi
+
+  postgresql:
+    pg_hba:
+      - local replication all peer map=local
+
+  plugins:
+    - name: cnpg.enterprisedb.io
+    - name: klio.cnpg.io
+      parameters:
+        pluginConfigurationRef: klio-plugin-config-tier2
+---
+# An on-demand base backup to the Klio server, which copies it to the object store. Check it with
+#   kubectl get backup cluster-backup-with-klio-tier2
+apiVersion: postgresql.cnpg.io/v1
+kind: Backup
+metadata:
+  name: cluster-backup-with-klio-tier2
+spec:
+  method: plugin
+  target: primary
+  cluster:
+    name: cluster-backup-with-klio-tier2
+  pluginConfiguration:
+    name: klio.cnpg.io

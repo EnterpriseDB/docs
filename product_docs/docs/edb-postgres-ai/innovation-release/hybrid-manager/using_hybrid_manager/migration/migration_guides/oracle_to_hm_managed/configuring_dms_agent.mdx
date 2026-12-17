@@ -99,8 +99,8 @@ Migration credentials authenticate the DMS agent to Hybrid Manager (HM). You nee
     # but the env structure looks like this
     export DBCONFIG_DATABASES_0__PASSWORD=<password>
 
-    # The resource_id is configured by the customer in the configuration file of the beacon agent
-    # need to make sure that the resource_id is set to the same value as in the beacon agent
+    # Required for 'Schema and data' or 'Schema only' scope. 
+    # Must match resource_id in beacon_agent.yaml.
     export DBCONFIG_DATABASES_0__RESOURCEID=<resource_id>
 
     # Table filters for databases, only tables passing the filter will be discovered and therefore can be chosen for migration:
@@ -147,9 +147,31 @@ Migration credentials authenticate the DMS agent to Hybrid Manager (HM). You nee
     #export DBCONFIG_DATABASES_1__PASSWORD=<password>
     #export DBCONFIG_DATABASES_1__RESOURCEID=<resource_id>
 
+    # Oracle Wallet authentication (Oracle only)
+    # WALLET_LOCATION: path to the Oracle Wallet directory. When set, wallet authentication is used
+    #   and password is not required. The agent auto-generates oracle.net.wallet_location and
+    #   oracle.net.tns_admin connection properties from this path.
+    # WALLET_TNS_ALIAS: optional TNS alias for wallet mode.
+    #   When set: uses TNS alias URL (jdbc:oracle:thin:/@<alias>), requires matching tnsnames.ora entry.
+    #   When absent: uses EZConnect URL (jdbc:oracle:thin:/@//host:port/service),
+    #     wallet credential entry must match "//host:port/service".
+    # username is still required for schema discovery and Debezium log mining.
+    #
+    # Example: Oracle Wallet with TNS alias
+    #export DBCONFIG_DATABASES_1__WALLET_LOCATION=/path/to/wallet
+    #export DBCONFIG_DATABASES_1__WALLET_TNS_ALIAS=MY_ORACLE_DB
+    #
+    # Example: Oracle Wallet with EZConnect
+    #export DBCONFIG_DATABASES_1__WALLET_LOCATION=/path/to/wallet
+
     ##########################################
     # Optional Parameters Below              #
     ##########################################
+
+    # Enables performance metrics reporting to HM. Required for the
+    # Migration details > Metrics tab to populate for this agent.
+    # Recommended for all production migrations.
+    #export METRICS_TASK_ENABLED=true
 
     # FIPS mode can be enabled by setting the FIPS_MODE env variable to true
     #export FIPS_MODE=true
@@ -181,29 +203,34 @@ Migration credentials authenticate the DMS agent to Hybrid Manager (HM). You nee
 
     echo "Starting in mode: $RUN_MODE"
 
+    # JDK-8241239: disable JSSE's TLS 1.3 AES-GCM KeyUpdate (auto-fired ~137GB) that deadlocks a
+    # blocking SSLSocket during a large snapshot read
+    KEYLIMITS_PROPS="$(mktemp)"
+    printf '%s\n' 'jdk.tls.keyLimits=AES/GCM/NoPadding KeyUpdate 2^60, ChaCha20-Poly1305 KeyUpdate 2^60' > "$KEYLIMITS_PROPS"
+
     case "$RUN_MODE" in
-      reader)
-        java -jar ./reader/quarkus-run.jar
-        ;;
-      writer)
-        java -jar ./writer/quarkus-run.jar
+      reader|writer)
+        # RUN_MODE env var auto-maps to the run.mode config property via MicroProfile
+        # Config's standard env-var-to-property naming rule (RUN_MODE -> run.mode).
+        exec java -Djava.security.properties="$KEYLIMITS_PROPS" -jar ./quarkus-run.jar
         ;;
       *)
-        echo "Unknown RUN_MODE: $RUN_MODE"
+        echo "Unknown RUN_MODE: $RUN_MODE (expected: reader|writer)"
         exit 1
         ;;
     esac
     ```
 
-!!!important
-`DBCONFIG_DATABASES_0__RESOURCEID` must match the `resource_id` you set for this database in `beacon_agent.yaml`. This is how HM correlates the DMS agent source with the registered database.
+!!!important Required for the Schema and data and Schema only migration scopes
+`DBCONFIG_DATABASES_<N>__RESOURCEID` is required if you plan to use the **Schema and data** or **Schema only** migration scope. The value must match the `resource_id` set for this database in the EDB Postgres AI agent's `beacon_agent.yaml`. Without it, HM can't resolve the Migration Portal project for the source database and the migration will fail.
 !!!
 
 ## Running the DMS agent
 
-Run the agent by executing the configuration script you edited earlier:
+Navigate to the DMS agent directory and run the configuration script:
 
 ```shell
+cd /opt/cdcagent
 ./run-cdcagent.sh
 ```
 

@@ -25,12 +25,15 @@ Image discovery ensures that when you sync new database versions to your registr
 
 ## Configure image discovery
 
-To enable this feature, you must configure the Beacon agent with your registry details.
+To enable this feature, you must tell HM where your registry is and how to reach it.
 
-<TabContainer>
-<Tab title="Operator">
+All of the container registry settings of a `HybridControlPlane` live under a single `spec.registry` block:
 
-Edit your `HybridControlPlane` CR to add the image discovery settings under `spec.beaconAgent`:
+-   `spec.registry.url` and `spec.registry.imagePullSecrets` for pulling the HM images
+-   `spec.registry.tls` for the trust used to reach the registry
+-   `spec.registry.discovery` for image discovery itself
+
+Edit your `HybridControlPlane` CR to add the image discovery settings under `spec.registry`:
 
 ```yaml
 apiVersion: edbpgai.edb.com/v1alpha1
@@ -38,53 +41,91 @@ kind: HybridControlPlane
 metadata:
   name: edbpgai
 spec:
-  beaconAgent:
-    provisioning:
-      imageDiscovery: true
-      imagesetDiscoveryContainerRegistryURL: "<your-private-registry-uri>"
-      # Set to true only for self-signed/internal CA scenarios
-      imagesetDiscoveryAllowInsecureRegistry: false
-    # ... your other beaconAgent settings
+  registry:
+    # The registry the HM images are pulled from. Image discovery scans this
+    # same registry unless you set spec.registry.discovery.url.
+    url: "<your-private-registry-uri>"
+    imagePullSecrets:
+      - name: edb-cred
+        namespace: edbpgai-bootstrap
+    discovery:
+      enabled: true
+      provider: "oci"
+      authenticationType: "token"
+      credentialsSecretName: "edb-cred"
+    tls:
+      # Optional: PEM-encoded CA certificate to verify a private-CA registry over HTTPS
+      caCerts: |
+        -----BEGIN CERTIFICATE-----
+        <your-private-CA-certificate>
+        -----END CERTIFICATE-----
+      # Keep false; to trust a private or internal CA, set caCerts above
+      dangerousSkipTLSVerify: false
 ```
 
-</Tab>
-<Tab title="Bootstrap (Deprecated)">
+Apply the updated CR:
 
-Edit your `values.yaml` to add the image discovery settings under `beaconAgent`:
-
-```yaml
-beaconAgent:
-  provisioning:
-    imageDiscovery: true
-    imagesetDiscoveryContainerRegistryURL: "<your-private-registry-uri>"
-    # Set to true only for self-signed/internal CA scenarios
-    imagesetDiscoveryAllowInsecureRegistry: false
+```bash
+kubectl apply -f hybridmanager.yaml
 ```
 
-</Tab>
-</TabContainer>
+!!! Note Operator version
+`spec.registry` requires HM operator 2.2.0 or later, which is the minimum operator version for this HM release. See the [operator compatibility matrix](/hm-operator/latest/compatibility_matrix/).
+!!!
 
-### imageDiscovery
+### Deprecated registry fields
 
-This boolean option enables or disables the image discovery feature. 
+The registry fields that `spec.registry` replaces are deprecated. An existing manifest keeps working unchanged where the corresponding `spec.registry` value is unset, but applying it returns an admission warning naming the field to use instead. A future API version removes the deprecated fields. A value under `spec.registry` takes precedence over its older counterpart.
+
+| Deprecated field                                                                | Use instead                                   |
+|:--------------------------------------------------------------------------------|:----------------------------------------------|
+| `spec.imageRegistry`                                                            | `spec.registry.url`                           |
+| `spec.imagePullSecrets`                                                         | `spec.registry.imagePullSecrets`              |
+| `spec.beaconAgent.provisioning.imageDiscovery`                                  | `spec.registry.discovery.enabled`             |
+| `spec.beaconAgent.provisioning.imagesetDiscoveryContainerRegistryURL`           | `spec.registry.discovery.url`                 |
+| `spec.beaconAgent.provisioning.imagesetDiscoveryContainerRegistryProvider`      | `spec.registry.discovery.provider`            |
+| `spec.beaconAgent.provisioning.imagesetDiscoveryAuthenticationType`             | `spec.registry.discovery.authenticationType`  |
+| `spec.componentsParameters.upm-beacon.image_discovery_credentials_secret_name`   | `spec.registry.discovery.credentialsSecretName` |
+| `spec.beaconAgent.provisioning.imagesetDiscoveryCACerts`                        | `spec.registry.tls.caCerts`                   |
+| `spec.componentsParameters.upm-beacon.imageset_discovery_ca_certs`              | `spec.registry.tls.caCerts`                   |
+| `spec.kappController.caCerts`                                                   | `spec.registry.tls.caCerts`                   |
+| `spec.beaconAgent.provisioning.imagesetDiscoveryAllowInsecureRegistry`          | `spec.registry.tls.dangerousSkipTLSVerify`    |
+| `spec.kappController.dangerousSkipTLSVerify`                                    | `spec.registry.tls.dangerousSkipTLSVerify`    |
+
+When you point at an [in-cluster registry](./in_cluster_registry) with `spec.hmRegistryRef`, the operator populates `spec.registry.url`, `spec.registry.tls.dangerousSkipTLSVerify`, and the `spec.registry.discovery` URL, provider, and authentication type for you.
+
+### discovery.enabled
+
+This boolean option enables or disables the image discovery feature.
 It defaults to `false`.
 
-### imagesetDiscoveryContainerRegistryURL
+### discovery.url
 
-This option specifies the URL of the container registry from which to discover PostgreSQL container images.
+This option specifies the URL of the container registry to scan for Postgres images.
 
-| Registry provider                                                                               | Registry URL                                             | Example                                        |
-|:------------------------------------------------------------------------------------------------|:---------------------------------------------------------|:-----------------------------------------------|
-| [EDB Repo 2.0](https://www.enterprisedb.com/docs/repos/)                                        | `docker.enterprisedb.com/pgai-platform`                  | `docker.enterprisedb.com/pgai-platform`        |
-| [Azure Container Registry (ACR)](https://azure.microsoft.com/en-us/products/container-registry) | `<registry-name>.azurecr.io`                             | `myregistry.azurecr.io`                        |
-| [Amazon Elastic Container Registry (ECR)](https://aws.amazon.com/ecr/)                          | `<aws-account-id>.dkr.ecr.<aws-region-id>.amazonaws.com` | `123456079902.dkr.ecr.us-east-1.amazonaws.com` |
-| [Google Artifact Registry (GAR)](https://cloud.google.com/artifact-registry/docs)               | `<gcp-region-id>-docker.pkg.dev`                         | `us-east1-docker.pkg.dev`                      |
-| [GitLab Container Registry](https://docs.gitlab.com/user/packages/container_registry/)          | `registry.gitlab.com`                                    | `registry.gitlab.com`                          |
-| [MicroK8s Built-in Registry](https://canonical.com/microk8s/docs/registry-built-in)             | `localhost:32000`                                        | `localhost:32000`                              |
+It's optional. When it's unset, discovery scans the registry that pulls the HM images (`spec.registry.url`). In the common case where both are the same registry, you declare the URL only once. Set it when discovery targets a different repository or host, or when `spec.registry.url` includes a path and your registry isn't EDB Repo 2.0 (see below).
 
-## imagesetDiscoveryContainerRegistryProvider
+For most registries, use the host only, with no path, even if `spec.registry.url` uses one. Discovery calls a separate endpoint (`/v2/_catalog`) that lists the entire registry, and most providers support that call only at the root.
 
-This option defines the provider for the registry located at `imagesetDiscoveryContainerRegistryURL`. It defaults to `oci`.
+| Registry provider                                                                               | Registry URL                                             | Includes a path? | Example                                        |
+|:------------------------------------------------------------------------------------------------|:---------------------------------------------------------|:------------------|:-----------------------------------------------|
+| [EDB Repo 2.0](https://www.enterprisedb.com/docs/repos/)                                        | `docker.enterprisedb.com/pgai-platform` (`/pgai-platform` is the path)                  | Yes               | `docker.enterprisedb.com/pgai-platform`        |
+| [Azure Container Registry (ACR)](https://azure.microsoft.com/en-us/products/container-registry) | `<registry-name>.azurecr.io`                             | No                | `myregistry.azurecr.io`                        |
+| [Amazon Elastic Container Registry (ECR)](https://aws.amazon.com/ecr/)                          | `<aws-account-id>.dkr.ecr.<aws-region-id>.amazonaws.com` | No                | `123456079902.dkr.ecr.us-east-1.amazonaws.com` |
+| [Google Artifact Registry (GAR)](https://cloud.google.com/artifact-registry/docs)               | `<gcp-region-id>-docker.pkg.dev`                         | No                | `us-east1-docker.pkg.dev`                      |
+| [GitLab Container Registry](https://docs.gitlab.com/user/packages/container_registry/)          | `registry.gitlab.com`                                    | No                | `registry.gitlab.com`                          |
+| [Harbor Registry](https://goharbor.io/)                                                          | `<harbor-host>`                                          | No                | `harbor.example.com`                           |
+| [MicroK8s Built-in Registry](https://canonical.com/microk8s/docs/registry-built-in)             | `localhost:32000`                                        | No                | `localhost:32000`                              |
+
+!!! Note EDB Repo 2.0
+When discovery targets EDB Repo 2.0, the catalog-listing call needs a path (`/v2/pgai-platform/_catalog`), so its discovery URL includes `/pgai-platform`. Other registries take the host only, even if `spec.registry.url` includes a path.
+!!!
+
+If `spec.registry.url` uses a path (for example, a Harbor project path), pass only the registry host to `edbctl image-pull-secret create --registry` (for example `harbor.example.com`, not `harbor.example.com/<project>`). A host-only entry in your credentials secret works for both image pulls and discovery, while an entry that includes the path isn't found when the discovery URL is the host only.
+
+### discovery.provider
+
+This option defines the provider for the registry that discovery scans. It defaults to `oci`.
 
 | Provider | Description                                                                                                                                                                          |
 |:---------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -103,12 +144,9 @@ The recommended provider value per registry provider is as follows:
 | [Harbor Registry](https://goharbor.io/) | `oci` |
 | [MicroK8s Built-in Registry](https://canonical.com/microk8s/docs/registry-built-in) | `oci` |
 
-### imagesetDiscoveryAllowInsecureRegistry
+### discovery.authenticationType
 
-If this option is enabled, it allows establishing a TLS connection without certificate validation.
-It defaults to `false`.
-
-## imagesetDiscoveryAuthenticationType
+This option indicates the type of authentication to use when connecting to the registry during image discovery.
 
 The supported authentication types by registry provider are as follows:
 
@@ -121,10 +159,63 @@ The supported authentication types by registry provider are as follows:
 | [GitLab Container Registry](https://docs.gitlab.com/user/packages/container_registry/) | `token` | `token` |
 | [MicroK8s Built-in Registry](https://canonical.com/microk8s/docs/registry-built-in) | `none` | `none` |
 
-### image_discovery_credentials_secret_name
+### discovery.credentialsSecretName
 
-This value is the name of the Kubernetes secret containing the credentials of registry for image discovery. 
-Defaults to "edb-cred".
+This value is the name of the Kubernetes secret containing the credentials of the registry used for image discovery.
+Defaults to `edb-cred`.
+
+### tls.caCerts
+
+Use this option to have HM trust a container registry that's served with a certificate signed by a private or internal certificate authority (CA), without disabling certificate validation.
+
+Provide the CA as an inline, PEM-encoded certificate bundle. When this option is set and `dangerousSkipTLSVerify` is `false`, HM verifies the CA in addition to the system trust store, and the connection uses TLS 1.2 or later.
+
+This is the recommended way to reach a private-CA registry over HTTPS in regulated or air-gapped environments that must use HTTPS and can't enable insecure mode.
+
+You supply the CA once, and both consumers that contact the registry from inside HM use it: the beacon agent scanning for image tags, and kapp-controller pulling the HM component packages. Earlier releases required the same PEM bundle in two independent fields, which risked drifting out of sync.
+
+```yaml
+spec:
+  registry:
+    tls:
+      caCerts: |
+        -----BEGIN CERTIFICATE-----
+        <your-private-CA-certificate>
+        -----END CERTIFICATE-----
+      dangerousSkipTLSVerify: false
+```
+
+!!! note
+`caCerts` and `dangerousSkipTLSVerify` solve the same problem in different ways. Prefer `caCerts`, which keeps certificate validation enabled. Enable `dangerousSkipTLSVerify` only when you can't supply a CA, because it disables validation entirely. If `dangerousSkipTLSVerify` is `true`, certificate validation is skipped and `caCerts` has no effect.
+!!!
+
+#### Rotating the CA
+
+To rotate or replace the CA, replace the `spec.registry.tls.caCerts` value on the `HybridControlPlane` CR with the new CA certificate and apply it. You don't need to keep the old certificate alongside the new one. For image discovery, the change is applied automatically and **no beacon agent pod restart is required**:
+
+1. The `edb-hcp-operator` reconciles the updated CR and refreshes the ConfigMap that holds the CA certificate.
+2. Kubernetes syncs the updated certificate into the beacon agent pod's mounted volume (typically within about a minute).
+3. The beacon agent re-reads the certificate file on its next discovery cycle and uses the new CA from then on.
+
+The new CA typically takes effect within a couple of minutes. Removing the field reverts to the system trust store only, so a private-CA registry stops being trusted.
+
+!!! note
+This option covers the connections HM makes to the registry — the beacon agent scanning it for available tags, and kapp-controller pulling component packages from it. It does **not** configure the trust that the Kubernetes nodes use when they pull the discovered images to provision a cluster.
+
+If the registry is served with a private CA, node image pulls fail independently — even when discovery succeeds — with an error such as `x509: certificate signed by unknown authority`. Trusting the private CA at the node level is the responsibility of your **Kubernetes cluster administrator**; it's outside the scope of Hybrid Manager configuration. The administrator must add the CA to each node's container runtime or operating system trust store, for example:
+
+- **containerd:** add the CA under the registry's `certs.d` directory (for example, `/etc/containerd/certs.d/<registry-host>/`).
+- **Operating system:** install the CA into the node's system trust store (for example, `/etc/pki/ca-trust` or `/usr/local/share/ca-certificates`) and refresh it.
+
+Apply this configuration to every node that pulls images, and reapply it as nodes are added or replaced.
+!!!
+
+### tls.dangerousSkipTLSVerify
+
+Enabling this option treats the registry as fully insecure: it disables certificate validation and permits a plaintext HTTP fallback.
+It defaults to `false`.
+
+Because both image discovery and kapp-controller image pulls read the same `spec.registry.tls` block, enabling this option makes both connections insecure.
 
 * * *
 
@@ -270,12 +361,7 @@ Only `legacy` tokens are supported.
 
 The final step is ensuring HM knows which Kubernetes Secret contains the registry credentials (if not using Cloud Identity).
 
-In your `values.yaml`, confirm the `image_discovery_credentials_secret_name` value. 
-
-<TabContainer>
-<Tab title="Operator">
-
-Confirm or update the credentials secret name in your `HybridControlPlane` CR under `spec.componentsParameters.upm-beacon`:
+Confirm or update the credentials secret name in your `HybridControlPlane` CR under `spec.registry.discovery`:
 
 ```yaml
 apiVersion: edbpgai.edb.com/v1alpha1
@@ -283,10 +369,10 @@ kind: HybridControlPlane
 metadata:
   name: edbpgai
 spec:
-  componentsParameters:
-    upm-beacon:
-      image_discovery_credentials_secret_name: "edb-cred"
-    # ... your other componentsParameters
+  registry:
+    discovery:
+      credentialsSecretName: "edb-cred"
+    # ... your other registry settings
 ```
 
 Apply the updated CR:
@@ -295,30 +381,7 @@ Apply the updated CR:
 kubectl apply -f hybridmanager.yaml
 ```
 
-</Tab>
-<Tab title="Bootstrap (Deprecated)">
-
-Confirm or update the credentials secret name in your `values.yaml` under `parameters.upm-beacon`:
-
-```yaml
-parameters:
-  upm-beacon:
-    image_discovery_credentials_secret_name: "edb-cred"
-```
-
-Apply the change:
-
-```bash
-helm upgrade \
-    -n edbpgai-bootstrap \
-    --install \
-    -f my-values.yaml
-```
-
-</Tab>
-</TabContainer>
-
 **Verification:**
 
-After applying these changes via `helm upgrade`, check the logs of the **HM-internal beacon agent** pod. 
+After applying these changes, check the logs of the **HM-internal beacon agent** pod. 
 You should see messages indicating that it is scanning the registry and discovering image tags.

@@ -164,9 +164,9 @@ pgd-sample-2   179m   1           1       Cluster in healthy state   pgd-sample-
 pgd-sample-3   176m   1           1       Cluster in healthy state   pgd-sample-3-1
 ```
 
-## PGD Node pod information
+## Node pod information
 
-Each PGD node is a single-instance PG4K cluster running on Kubernetes.
+Each [EDB Postgres® AI Distributed](/pgd/latest/) (PGD) node is a single-instance PG4K cluster running on Kubernetes.
 To retrieve the list of instances belonging to a specific PGDGroup, use the following command:
 
 ```shell
@@ -370,10 +370,206 @@ To restart the Connection Manager, execute the following SQL command on the affe
 SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE backend_type = 'pgd connection_manager';
 ```
 
+### Restart held, raft has no spare member
+
+The operator does not restart a data node while the Raft consensus has no spare
+member, because restarting one would lose consensus. When every node that needs a
+pod change is held, the PGDGroup reports the
+"PGD - Restart held, raft has no spare member" phase and no node is patched.
+
+To confirm, check the reported phase and the Raft conditions of the PGDGroup:
+
+```shell
+kubectl get pgdgroup <NAME> -n <NAMESPACE>
+kubectl get pgdgroup <NAME> -n <NAMESPACE> \
+  -o jsonpath='{range .status.conditions[?(@.type=="GlobalRaftHealthy")]}{.type}{"="}{.status}{" "}{.message}{"\n"}{end}'
+```
+
+The `GlobalRaftHealthy` and `LocalRaftHealthy` conditions report which Raft is
+short of a member. The operator asks the Raft leader which voters it counts and
+when it last heard from each of them. A voter counts as a spare member only when
+the leader heard from it within one heartbeat interval, a third of the election
+timeout (about 6.7 seconds with the default 20-second
+`bdr.raft_global_election_timeout`). A voter that stopped answering, or that the
+leader hasn't heard from since its pod restarted, isn't a spare member, and the
+conditions name it, for example `silent: region-a-2`. The operator log has the
+time since its last message, for example `silent: region-a-2 (silent 13s)`, in
+the `reason` of `the raft has no spare member for this node`. A voter must also
+answer the operator's `bdr.group_raft_details` query to count: right after an
+election, the new leader reports every voter as heard from, a stopped one too.
+
+When the operator can't ask the Raft leader, for example during an election, or
+while another node names a different leader, the conditions read
+`no raft leader view for group <name>`. The operator then holds
+restarts for a settling window, and after it counts every voter that answered.
+
+To see what the leader counts, use the queries in [Physical join](#physical-join),
+with the parent group name for `GlobalRaftHealthy`, and the PGDGroup name for
+`LocalRaftHealthy`. Only members with `voting: true` count. A joining, parting or
+subscriber-only node is not counted as a spare member, and is not held once the
+settling window has passed. While the leader can't commit, this applies only when
+the node the operator asked for `bdr.group_raft_details` also lists it with
+`voting: false`: each node reads the voting flags from its own catalog, and the
+two can differ for a while.
+
+Prefer the following options, in order:
+
+1.  Bring the unreachable nodes back, or wait for a restarted node to catch up.
+    Any one of them rejoining restores the spare, and the held change rolls out by
+    itself. Restarting a voter the leader hasn't heard from for one heartbeat
+    interval (a third of `bdr.raft_global_election_timeout` for
+    `GlobalRaftHealthy`, and of `bdr.raft_group_election_timeout` for
+    `LocalRaftHealthy`, about 6.7 and 3.3 seconds with the defaults) is not held
+    once the condition has been `False` for a settling window of three election
+    timeouts (60 and 30 seconds with the defaults). While the leader can't commit, the voter must also fail to answer
+    the operator's `bdr.group_raft_details` query: a voter that still answers it
+    counts as alive, and its restart stays held until the raft has a spare
+    member. This is the only option that changes nothing about the group.
+
+2.  Add a node. Raising `spec.instances` or `spec.witnessInstances` gives the Raft
+    the spare it is missing, and a witness is the cheapest node to add:
+
+    ```shell
+    kubectl patch pgdgroup <NAME> -n <NAMESPACE> --type merge \
+      -p '{"spec":{"witnessInstances":1}}'
+    ```
+
+3.  Remove the nodes that are never coming back. Lower the spec to the number of
+    nodes to keep first, then delete the `Cluster` of each node to drop:
+
+    ```shell
+    kubectl patch pgdgroup <NAME> -n <NAMESPACE> --type merge \
+      -p '{"spec":{"instances":2}}'
+    kubectl delete cluster <CLUSTER_NAME> -n <NAMESPACE>
+    ```
+
+     The operator parts a node only once its `Cluster` object is actually gone, which
+     finalizers may hold for a while: until then the group keeps reporting the hold.
+     Lowering the spec alone parts nothing, since the operator never picks which node
+     to remove.
+
+     !!! Warning
+         Deleting a `Cluster` deletes its PVCs and the data on them, and a parted
+         node cannot rejoin the group. Lower the spec before deleting the `Cluster`,
+         otherwise the operator recreates it. Delete only nodes that are unreachable
+         and whose data you do not need, and make sure you have a current backup.
+
+4.  Only then set the `k8s.pgd.enterprisedb.io/unsafeIgnoreRaftCheck` annotation, and only
+    when the restart is itself the fix, such as rolling back a bad image or
+    restarting a stuck pod. It permits a restart with no quorum margin: if the
+    restarted node doesn't come back, the group loses Raft consensus and stops
+    accepting writes. Remove the annotation as soon as the group is healthy.
+
+### Eviction held, drain retrying
+
+Before a PGD node pod is evicted, for example by `kubectl drain`, the operator hands
+the write and Raft leaderships of the node off to other nodes. It rejects the
+eviction with `429 Too Many Requests`, which the drain retries, while:
+
+-   The eviction of another pod of the PGD group is in progress: its hand-off runs, or
+    its eviction is admitted and the pod is still terminating. The message reads
+    `eviction of pod <pod> of PGD group <group> in progress, retry shortly`.
+-   Another pod of the PGD group is unavailable. The `PodDisruptionBudget` of the
+    group lets one of its pods be unavailable at a time. The message reads
+    `another pod of PGD group <group> is unavailable, retry shortly`.
+-   The hand-off is running. The message reads
+    `transferring PGD leaderships off this node, retry shortly`. Every eviction takes at
+    least one retry: the first request starts the hand-off, a retry gets its result.
+-   Another node of the PGD group is restarting or about to restart.
+    `CLUSTERS_ROLLOUT_DELAY` stretches this to minutes. The message reads
+    `PGD node <node> of group <group> has a restart pending, retry shortly`.
+
+Other 429 messages, such as a failed read of the `PodDisruptionBudget` or the
+Clusters, are transient.
+
+Each retry prints the reason, for example:
+
+```text
+error when evicting pods/"region-a-1-1" -n "pgd" (will retry after 5s): admission webhook "vpodeviction.kb.io" denied the request: another pod of PGD group region-a is unavailable, retry shortly
+```
+
+A few retries per PGD node are normal. A drain that keeps retrying has a pod of the
+group that stays unavailable: look at that pod, not at the one being evicted.
+
+The operator admits the eviction with a warning in the drain output when:
+
+-   The operator can't reach the node for 60 seconds: the pod is down, crash-looping,
+    starting up or shutting down. The warning starts with
+    `PGD leaderships not transferred: node unreachable for <time>`. The eviction of such a pod
+    takes up to about a minute and a half.
+-   The node is not joined to the PGD cluster, so it has no leadership to hand off.
+    The eviction is admitted with no warning, or with a warning that starts with
+    `PGD leaderships not transferred, expected: node not joined`.
+-   The hand-off didn't finish, for example because it ran out of time: it's bounded
+    by the Raft election timeouts of the node, 160 seconds with the defaults. With the
+    retries of an unreachable node, the operator holds the eviction of one pod
+    under 4 and a half minutes with the defaults, longer with larger election timeouts;
+    see [Draining nodes](node_configuration.md#draining-nodes). The warning starts
+    with `PGD leaderships partly transferred` and names each leadership left on the
+    node and why, for example
+    `write lead of <group> not transferred: switchover timed out`. When the
+    leaderships moved but the new write leads didn't confirm the node's last writes
+    in time, the warning starts with `PGD leaderships transferred, LSN catch-up`.
+    Another failure starts with `PGD leaderships not transferred`. In a group with
+    one data node and no witness, no other node can take the Raft leadership of
+    the group: the eviction is admitted at once with
+    `Raft lead of <group> not transferred, expected: the node is its only member`.
+    With a witness, the witness takes it.
+
+The `<group>-eviction` Lease in the namespace of the group records the eviction in
+progress. Its `holderIdentity` is the evicted pod; its annotations are described in
+[Labels and annotations](labels_annotations.md). The Lease holds the other pods of
+the group until the evicted pod is gone; the `PodDisruptionBudget` then holds them
+until the replacement pod is Ready.
+
+```shell
+kubectl get lease -n <namespace> <group>-eviction -o yaml
+```
+
+A Lease that expired, or whose pod is gone, no longer holds the group: the next
+eviction in the group takes it over. If an operator replica stops during a hand-off,
+the Lease expires within 175 seconds with the defaults. Once the hand-off ends,
+the Lease waits 20 seconds for a retry of the eviction, for example when the drain
+was canceled. The retry that admits the eviction keeps the Lease for the termination
+grace period it gives the pod plus 20 seconds: the `--grace-period` of
+`kubectl drain`, else the one of the pod, 200 seconds with the default
+`maxStopDelay`. To release it at once, delete it; the next eviction creates it
+again:
+
+```shell
+kubectl delete lease -n <namespace> <group>-eviction
+```
+
+The operator replicas compare the expiry of the Lease with their own clocks, so the
+clocks of the Kubernetes nodes must be in sync, for example with NTP.
+
+Pods removed without the Eviction API, for example with `kubectl delete pod`, aren't
+checked: the node stops without handing its leadership off, and PGD elects new
+leaders once it's gone.
+
 ### Physical join
 
-Physical join needs the global Raft consensus. The PGD4K operator waits for the global Raft consensus and then
-starts the physical join, but there is probably still a chance that a physical join fails. If a physical join job fails:
+Physical join needs a global Raft consensus that can commit: the Raft leader must have heard from a majority of its
+voters within one heartbeat interval, a third of the election timeout. A voter that restarted and hasn't reached the leader yet does not count. The
+PGD4K operator waits for that before it starts the physical join, and the physical join job holds back until it is
+true and the node it joins through follows that leader. While the job holds back, its log shows
+`held back: the raft consensus of the target node cannot commit`, with a `reason` naming the silent voters, for
+example `raft leader "region-a-1" of group "world" heard from 1 of 2 voting nodes within 6.666s; silent: region-a-2
+(never heard)`.
+
+Right before it starts the join, the job reads the leader's view twice, one heartbeat interval plus 500 ms apart, and
+counts only the voters the leader heard from within one heartbeat interval in both readings. A voter that has just
+stopped still looks healthy in one reading, and a join request sent then can time out while the leader steps down.
+This adds about 7 seconds to every physical join with the default election timeout. When the two readings disagree,
+the log shows `held back:` with a reason naming the voters that weren't confirmed, for example
+`raft leader "region-a-1" of group "world" heard from 1 of 2 voting nodes within 6.666s in both readings 7.166s
+apart; not confirmed: region-b-1 (silent 3s, then silent 10.2s)`.
+
+The join request waits up to 60 seconds for the Raft to commit it (`bdr.raft_response_timeout`), so a short leader
+election while the join starts doesn't fail it.
+
+The physical join job retries transient failures automatically (its `BackoffLimit` is `3`), so a job that's still
+retrying doesn't require any action. The job is reported as `Failed` only once those retries are exhausted:
 
 ```shell
 kubectl get job -n <NAMESPACE>
@@ -381,20 +577,124 @@ NAME                                     STATUS   COMPLETIONS   DURATION   AGE
 pgdgroup-backup-barman-2-physical-join   Failed   0/1           10m        10m
 ```
 
-you can try to delete the job to trigger the physical join again:
+To tell what to do, check the log of the physical join job. It says either
+`Physical join failed before the non-retriable step` or `Physical join failed after the non-retriable step started`.
+
+#### Failed before the non-retriable step
+
+Nothing was copied yet. Delete the job, and the operator creates it again:
 
 ```shell
 kubectl delete job pgdgroup-backup-barman-2-physical-join -n <NAMESPACE>
 ```
 
-A key pre-condition for a physical join is the establishment of a global Raft consensus.
-If a physical join job is pending, you can use the PGD function `bdr.monitor_group_raft` to verify whether this
-pre-condition has been satisfied.
+#### Failed after the non-retriable step started
+
+`bdr_init_physical` may have started copying data, and the node may already be registered in the PGD cluster, for
+example in state `JOIN_START`. The data on the volume can't be reused. Delete the Cluster of the node:
+
+```shell
+kubectl delete cluster pgdgroup-backup-barman-2 -n <NAMESPACE>
+```
+
+Then the operator:
+
+-   parts the old node from the PGD cluster. Until it's parted, other joins in the cluster hold back, because the old
+    node is still listed as joining;
+-   creates a replacement node with a new name and a fresh volume, for example `pgdgroup-backup-barman-3`, and joins
+    it.
+
+Deleting only the job doesn't help: the new job runs on the same volume and fails at once, because a marker file on
+the volume records that `bdr_init_physical` already ran. This is on purpose, to avoid running the join step a second
+time on partially initialized data.
+
+The failed job of the old node is ignored once its Cluster is gone, and Kubernetes deletes it 2 days after it
+finished. You can delete it by hand to tidy up.
+
+If a physical join job is pending, you can check what the global Raft leader counts. Find the leader on any node of
+the cluster:
+
+```sql
+SELECT node_name FROM bdr.node
+WHERE node_id = (bdr.get_raft_status('<PARENT_GROUP_NAME>')::jsonb ->> 'leader_id')::oid;
+```
+
+Then run on that leader:
+
+```sql
+SELECT n.node_name, p->>'voting' AS voting,
+       now() - (p->>'last_message_time')::timestamptz AS since_last_message
+FROM jsonb_array_elements(bdr.get_raft_status('<PARENT_GROUP_NAME>', true)::jsonb -> 'node_list') p
+LEFT JOIN bdr.node n ON n.node_id = (p->>'node_id')::oid;
+```
+
+Only members with `voting: true` count. A joining, parting or subscriber-only node can be heard from without voting.
+The leader has no message time of its own.
+
+### Certificates not renewed with cert-manager owner references
+
+When cert-manager runs with the `--enable-certificate-owner-ref` flag, it can't
+write the server and replication certificate Secrets that have the PGDGroup as
+their controller. Kubernetes allows only one controller per object. Operator
+versions before 2.2.1 create the Secrets this way.
+
+Possible symptoms:
+
+-   The cert-manager log repeats
+    `Only one reference can have Controller set to true. Found "true" in references for PGDGroup/<NAME> and Certificate/<SECRET>`.
+    This is the only error shown for PGD groups that already have their
+    certificates.
+-   A due renewal never completes: the Certificate stays `Issuing=True`, while
+    `Ready=True` and the PGD group stays `Ready`. The Secret keeps the old
+    certificate until it expires.
+-   An empty certificate Secret is never filled, for example for a new node or
+    after deleting the Secret: the Certificate stays `Ready=False` with
+    `Secret does not contain any data`, and the PGD group stays in the
+    `Connectivity - Certificates - Waiting for the certificates to be ready` phase.
+
+To find the affected Secrets of a PGD group, run:
+
+```shell
+kubectl get secrets -n <NAMESPACE> \
+  -l 'k8s.pgd.enterprisedb.io/group=<NAME>,k8s.pgd.enterprisedb.io/certificateType in (server,replication)' \
+  -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.ownerReferences[?(@.kind=="PGDGroup")].controller}{"\n"}{end}'
+```
+
+A Secret shown with `true` is affected.
+
+After upgrading to version 2.2.1 or later, run the following commands once on
+every Kubernetes cluster where the flag is on, or may be turned on later. They
+change the PGDGroup owner reference of the server and replication certificate
+Secrets of every PGD group to `controller: false`:
+
+```shell
+kubectl get pgdgroups --all-namespaces -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.metadata.uid}{"\n"}{end}' |
+while read -r namespace group uid; do
+  for secret in $(kubectl get secrets -n "$namespace" -o name \
+      -l "k8s.pgd.enterprisedb.io/group=$group,k8s.pgd.enterprisedb.io/certificateType in (server,replication)"); do
+    kubectl patch "$secret" -n "$namespace" --type=strategic -p \
+      "{\"metadata\":{\"ownerReferences\":[{\"apiVersion\":\"pgd.k8s.enterprisedb.io/v1beta1\",\"kind\":\"PGDGroup\",\"name\":\"$group\",\"uid\":\"$uid\",\"controller\":false}]}}"
+  done
+done
+```
+
+On OpenShift, `oc` takes the same arguments as `kubectl`.
+
+The commands are safe to run more than once: a Secret that already has
+`controller: false` is left unchanged. With the flag on, cert-manager's next
+write to the Secret then succeeds, and the certificates are renewed when due.
+A renewal that was stuck completes right after the patch.
+
+!!! Warning
+
+    Use `--type=strategic`, as shown. A JSON merge patch (`--type=merge`)
+    replaces the whole list of owner references, and removes the owner
+    reference added by cert-manager.
 
 ### Data migration
 
 This version of EDB CloudNativePG Global Cluster doesn't support declarative import of data from other Postgres databases.
-To migrate schemas and data, you can use traditional Postgres migration tools such as [EDB\*Loader](/pgd/5.9/data_migration/edbloader/) or [Migration Toolkit](/migration_toolkit/latest/)/[Replication Server](/eprs/latest/).
+To migrate schemas and data, you can use traditional Postgres migration tools such as [EDB\*Loader](/epas/latest/database_administration/02_edb_loader/) or [Migration Toolkit](/migration_toolkit/latest/)/[Replication Server](/eprs/latest/).
 You can also use `pg_dump ...` on the source database and pipe the command's output to your target database with `psql -c`.
 
 ### Backup operations
@@ -429,9 +729,9 @@ spec:
         schedule: "0 */5 * * * *"
 ```
 
-## Known issues and limitations in EDB Postgres Distributed
+## Known issues and limitations in PG AI Distributed
 
-All issues and limitations known for the EDB Postgres Distributed version that you include in your deployment also affect
+All issues and limitations known for the PGD version that you include in your deployment also affect
 your EDB CloudNativePG Global Cluster instance.
 
 For example, your EDB CloudNativePG Global Cluster instance will be affected by these [known issues and limitations](/pgd/latest/overview/known_issues/).

@@ -39,7 +39,7 @@ None.
 | `format`                             | `pgaa.table_format`       | The storage format (`delta`, `iceberg`, or `parquet`).                                                      |
 | `object_storage_snapshot_size_bytes` | `BIGINT`                  | The size in bytes of the latest table snapshot in object storage.                                           |
 | `object_storage_total_size_bytes`    | `BIGINT`                  | The total size in bytes of all versions/files for this table in object storage.                             |
-| `replication_status`                 | `pgaa.replication_status` | The current state of data movement (`enabled`, `disabled`, or `initial_offload`). Requires PGD integration. |
+| `replication_status`                 | `pgaa.replication_status` | The current state of data movement (`enabled`, `disabled`, or `initial_offload`). Requires [{{name(pgd).ln}}](/pgd/latest/) ({{name(pgd).abbr}}) integration. |
 | `storage_location_name`              | `TEXT`                    | The name of the PGFS storage location associated with the table.                                            |
 | `storage_location_path`              | `TEXT`                    | The path within the storage location where the data resides.                                                |
 | `catalog_name`                       | `TEXT`                    | Name of the external catalog, if applicable.                                                                |
@@ -49,6 +49,10 @@ None.
 A table can either have a storage location or a catalog. It cannot have both. 
 
 The catalog details refer to either the replication target, if performing a catalog-managed offload or replication to object storage, or to the source catalog location, if [reading data from tables managed by an external catalog](../catalog).
+
+!!! Note
+In a PGD environment, this function relies on the `bdr` extension and isn't available when restoring a single node in isolation. See [Restoring a single PGD node in isolation](../backup_restore#restoring-a-single-pgd-node-in-isolation) for alternatives.
+!!!
 
 ### pgaa.lakehouse_table_stats()
 
@@ -175,6 +179,39 @@ Depending on which storage you use, your JSON file for the `catalog_options` mus
     -   `warehouse`: The unique identifier for the specific warehouse within the catalog service.
 
     -   `danger_accept_invalid_certs`: If set to `true`, Postgres skips SSL certificate validation. Use this only for internal testing or with self-signed certificates; never use it for sensitive public connections.
+
+        Most REST catalogs vend short-term, table-scoped object store credentials to the client, so no further configuration is needed. If your REST catalog doesn't vend credentials, add a `store_config` object with the object store connection details:
+
+        ```json
+        {
+        "url": "https://your-catalog-endpoint.com",
+        "store_config": {
+            "type": "s3",
+            "bucket": "your-bucket-name",
+            "access_key_id": "your-access-key",
+            "secret_access_key": "your-secret-key",
+            "region": "us-east-1",
+            "endpoint": "https://your-object-store-endpoint.com",
+            "allow_http": "true"
+        }
+        }
+        ```
+
+        Where:
+
+    -   `store_config.type`: The object store type, for example `s3` for an S3-compatible store.
+
+    -   `store_config.bucket`: The name of the bucket holding the catalog's Iceberg tables.
+
+    -   `store_config.access_key_id` and `store_config.secret_access_key`: The credentials used to access the bucket.
+
+    -   `store_config.region`: (Optional) The object store region.
+
+    -   `store_config.endpoint`: (Optional) The object store endpoint, required for S3-compatible stores such as MinIO.
+
+    -   `store_config.allow_http`: (Optional) Set to `"true"` to allow non-TLS connections to the endpoint.
+
+        `store_config` supports the same object store providers as PGFS. For the connection options for Azure or Google Cloud Storage, see the [PGFS storage provider documentation](/pg_extensions/pgfs/using/#storage-provider-types).
 
         Some Iceberg REST Catalog providers, like Snowflake Open Catalog, might expect different parameters. Specify the following OAuth options:
 
@@ -391,11 +428,32 @@ SELECT pgaa.test_catalog('catalog_name', test_writes:=true);
 | Parameter     | Type      | Description                                                                                                                                             |
 | ------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`        | `TEXT`    | The name of the registered catalog to test.                                                                                                             |
-| `text_writes` | `BOOLEAN` | If `true`, the function attempts a write operation to the catalog metadata service to verify permissions. If `false`, only read permissions are tested. |
+| `test_writes` | `BOOLEAN` | If `true`, the function attempts a write operation to the catalog metadata service to verify permissions. If `false`, only read permissions are tested. |
 
 **Returns**
 
 Returns `NULL` if the test is successful. Returns a descriptive error message if the test fails.
+
+### pgaa.validate_catalog_connection()
+
+Tests the connection to an Iceberg catalog using a catalog type and configuration you provide, without registering the catalog. Use this function to check a configuration before calling [`pgaa.add_catalog()`](#pgaaadd_catalog). To test a catalog that's already registered, use [`pgaa.test_catalog()`](#pgaatest_catalog).
+
+**Synopsis**
+
+```sql
+SELECT pgaa.validate_catalog_connection('catalog_type', 'catalog_options'::json);
+```
+
+**Parameters**
+
+| Parameter         | Type      | Description                                                                                                                                                 |
+| ----------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `catalog_type`    | `VARCHAR` | The catalog type. Supported values are `iceberg-rest` (Iceberg REST catalog), and `iceberg-s3tables` (AWS S3 Tables).                                        |
+| `catalog_options` | `JSON`    | The connection configuration for the catalog. See [`pgaa.add_catalog()`](#pgaaadd_catalog) for the JSON structure for each catalog type.                    |
+
+**Returns**
+
+Returns `NULL` if the connection succeeds. Returns a descriptive error message if the connection fails.
 
 ### pgaa.list_catalog_tables()
 
@@ -539,7 +597,7 @@ Schedules a background maintenance task for an analytical Delta or Iceberg table
 
 !!! Note
 
-    While Delta Lake supports all available task types, Iceberg tables currently only support the `compaction` operation. Furthermore, Iceberg compaction does not support the granular configuration keys available for Delta Lake, except for `dry_run`.
+    While Delta Lake supports all available task types, Iceberg tables support only the `compaction` and `purge` task types. The `zorder` and `vacuum` task types are Delta only. Furthermore, Iceberg compaction does not support the granular configuration keys available for Delta Lake, except for `dry_run`.
 
 !!! Note
 On WarehousePG, background maintenance workers run on the coordinator only and do not run on segment hosts. Additionally, this function requires the `pgcrypto` extension on the coordinator, as it uses `gen_random_uuid()` internally. Before calling this function, run `CREATE EXTENSION IF NOT EXISTS pgcrypto;` on the coordinator.
@@ -648,6 +706,10 @@ A unique task ID for the task.
 
 You can check the task status by querying the `pgaa.background_task` table and the provided task ID.
 
+The maintenance worker processes the task. If the worker isn't running, the task stays in `pending` status. See [`pgaa.enable_maintenance_worker`](configuration_parameters#pgaaenable_maintenance_worker).
+
+A table can have only one pending task of each type. If you launch a second task of the same type for the same table before the first one starts, the call fails with a unique constraint error on `one_pending_task_per_type_per_table`.
+
 **Examples**
 
 -   Delete old data files prior to the last 7 days:
@@ -686,7 +748,7 @@ You can check the task status by querying the `pgaa.background_task` table and t
     );
     ```
 
-## Postgres Distributed (PGD) integration functions
+## PGD integration functions
 
 ### pgaa.convert_to_analytics()
 
@@ -829,43 +891,12 @@ CALL pgaa.enable_analytics_replication(
 None.
 
 !!! Note
+To enable replication for a heap table, you can also run an `ALTER TABLE` command and `SET pgd.replicate_to_analytics = TRUE`. See [Table options](table_options) for details.
+!!!
 
-    To enable replication for a heap table, you can also run an `ALTER TABLE` command and `SET pgd.replicate_to_analytics = TRUE`. See [Table options](table_options) for details.
-
-### pgaa.htap_table_stats_uncached()
-
-Returns statistics for HTAP tables in PGD environments.
-
-**Synopsis**
-
-```sql
-SELECT * FROM pgaa.htap_table_stats_uncached(
-    htap_catalog text,
-    htap_catalog_namespace text,
-    htap_catalog_table text,
-    htap_storage_location text,
-    htap_storage_path text,
-    htap_format text
-);
-```
-
-**Parameters**
-
-| Parameter                | Type   | Description                                                       |
-| ------------------------ | ------ | ----------------------------------------------------------------- |
-| `htap_catalog`           | `TEXT` | The name of the HTAP catalog.                                     |
-| `htap_catalog_namespace` | `TEXT` | The namespace/schema within the HTAP catalog.                     |
-| `htap_catalog_table`     | `TEXT` | The specific table name in the HTAP catalog.                      |
-| `htap_storage_location`  | `TEXT` | The URI or identifier for the object storage location.            |
-| `htap_storage_path`      | `TEXT` | The specific path within the storage location where data resides. |
-| `htap_format`            | `TEXT` | The data format used in storage.                                  |
-
-**Returns**
-
-| Column                 | Type     | Description                                                               |
-| ---------------------- | -------- | ------------------------------------------------------------------------- |
-| `latest_snapshot_size` | `BIGINT` | The size of the most recent data snapshot in bytes.                       |
-| `total_size`           | `BIGINT` | The total cumulative size of all data associated with the table in bytes. |
+!!! Note
+When using Barman to back up a PGD cluster with HTAP tables, a point-in-time recovery (PITR) with a target time that falls during this operation can leave the deployment in a partially recovered state. See [Known limitation: PITR restore after enabling analytics replication](../backup_restore#known-limitation-pitr-restore-after-enabling-analytics-replication) for details.
+!!!
 
 ### pgaa.list_tiered_tables()
 

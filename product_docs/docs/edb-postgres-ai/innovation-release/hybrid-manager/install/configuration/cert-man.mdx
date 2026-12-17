@@ -7,6 +7,20 @@ redirects:
 - /edb-postgres-ai/latest/hybrid-manager/install/customization/cert-man/
 ---
 
+## Certificate architecture overview
+
+Hybrid Manager (HM) uses TLS certificates to secure the portal, internal service communication, and database connections. By default, the system generates self-signed certificates at install time. You can replace these with your own certificates, use a cert-manager issuer, or bring your own private Certificate Authority (CA).
+
+cert-manager is a core dependency of HM. It manages the lifecycle of TLS certificates across the platform.
+
+| Layer | Component | Purpose |
+| --- | --- | --- |
+| Portal ingress | Istio Gateway + cert-manager | TLS termination for the portal domain |
+| Internal CA | cert-manager (self-signed CA) | Signs certificates for internal services |
+| Trust distribution | trust-manager | Distributes CA bundles to all namespaces |
+| Service mesh mTLS | cert-manager + Istio | Mutual TLS between all services in the mesh |
+| Database TLS | CloudNativePG + cert-manager | TLS for Postgres client connections |
+
 ## Set up a custom x.509 certificate for the Hybrid Manager Portal
 
 You can change the self-signed x.509 certificate used by the Hybrid Manager (HM) Portal with your own.
@@ -34,7 +48,7 @@ data:
 kind: Secret
 metadata:
   name: my-portal-certificate
-  namespace: default
+  namespace: edb-system
   annotations:
     replicator.v1.mittwald.de/replicate-to: 'istio-system'
 type: kubernetes.io/tls
@@ -43,15 +57,10 @@ type: kubernetes.io/tls
 ### Apply the secret in your Kubernetes cluster
 
 ```bash
-kubectl apply -n default -f ./my-secret.yaml
+kubectl apply -n edb-system -f ./my-secret.yaml
 ```
 
 ### Configure HM to use the new certificate
-
-Set the `portal_certificate_secret` parameter to the name of the secret you created, then apply the change using the method that matches your installation.
-
-<TabContainer>
-<Tab title="Operator">
 
 Edit your `HybridControlPlane` CR to add the `portal_certificate_secret` parameter under `spec.globalParameters`:
 
@@ -74,34 +83,6 @@ kubectl apply -f hybridmanager.yaml
 
 The operator reconciles the change and updates the portal certificate configuration.
 
-</Tab>
-<Tab title="Bootstrap (Deprecated)">
-
-Edit your Helm `values.yaml` file by adding the input variable `portal_certificate_secret` under `parameters.global`:
-
-```yaml
-parameters:
-  global:
-    portal_certificate_secret: "my-portal-certificate"
-```
-
-Run the Helm `upgrade` command to apply the changes on HM:
-
-```bash
-helm upgrade \
-    -n edbpgai-bootstrap \
-    --install \
-    -f my-values.yaml
-```
-
-!!! Warning
-Make sure you always provide the set of input variables you have used to install the Helm Chart.
-If in a subsequent execution of the Helm upgrade command you don't specify one of the custom inputs, its value is going to be set to its default.
-!!!
-
-</Tab>
-</TabContainer>
-
 For more information on how the secret can be formatted, consult [Istio documentation](https://istio.io/latest/docs/reference/config/networking/gateway/#ServerTLSSettings-credential_name).
 
 ## Set up a custom cert-manager issuer for the HM Portal
@@ -114,13 +95,10 @@ You can follow the documentation of the issuer of your choice directly from the 
 We suggest to set up a ClusterIssuer rather than an Issuer. If you prefer to set up an Issuer, you need to create it in the istio-system namespace.
 !!!
 
-Once the ClusterIssuer is configured, pass its name to HM using the method that matches your installation.
-
-<TabContainer>
-<Tab title="Operator">
+Once the ClusterIssuer is configured, pass its name to HM.
 
 !!! Note
-Using a cert-manager issuer and providing your own certificate secret are mutually exclusive. If you configure an issuer, don't also set `spec.globalParameters.portal_certificate_secret` in your CR.
+Using a cert-manager issuer and providing your own certificate secret are mutually exclusive. If you configure an issuer, don't also set `spec.globalParameters.portal_certificate_secret` in your CR. If both are set, the issuer takes precedence.
 !!!
 
 Edit your `HybridControlPlane` CR to add the issuer parameters under `spec.globalParameters`:
@@ -145,37 +123,13 @@ kubectl apply -f hybridmanager.yaml
 
 The operator reconciles the change and configures the portal to use the specified issuer.
 
-</Tab>
-<Tab title="Bootstrap (Deprecated)">
+### Gateway certificate source priority
 
-!!! Note
-Using a cert-manager issuer and providing your own certificate secret are mutually exclusive. If you configure an issuer, don't also set `parameters.global.portal_certificate_secret` in your `values.yaml`.
-!!!
+If more than one certificate source is configured, HM selects the gateway certificate in this order:
 
-Edit your Helm `values.yaml` to add the issuer parameters under `parameters.global`:
-
-```yaml
-parameters:
-  global:
-    portal_certificate_issuer_kind: "ClusterIssuer"  # Valid values are Issuer and ClusterIssuer
-    portal_certificate_issuer_name: "my-issuer"       # Your Issuer name
-```
-
-Run the Helm upgrade command to apply the changes on HM:
-
-```bash
-helm upgrade \
-    -n edbpgai-bootstrap \
-    --install \
-    -f my-values.yaml
-```
-
-!!! Warning
-Make sure you always provide the set of input variables you have used to install the Helm Chart. If in a subsequent execution of the Helm upgrade command you don't specify one of the custom inputs, its value is going to be set to its default.
-!!!
-
-</Tab>
-</TabContainer>
+1. cert-manager issuer (if `portal_certificate_issuer_name` is set) — cert-manager creates and rotates the certificate automatically.
+1. Static TLS secret (if `portal_certificate_secret` is set) — You manage certificate renewal manually.
+1. Self-signed certificate (default) — Generated at install time.
 
 ## Bring your own private certificate authority
 
@@ -199,7 +153,7 @@ data:
 kind: Secret
 metadata:
   name: my-custom-ca
-  namespace: default
+  namespace: edb-system
   annotations:
     replicator.v1.mittwald.de/replicate-to: 'cert-manager'
 type: kubernetes.io/tls
@@ -209,11 +163,6 @@ type: kubernetes.io/tls
 You can change my-custom-ca to a name of your choosing, except `global-ca-secret`. 
 Remember to be consistent with the name you have chosen when running the following commands.
 !!!
-
-Configure HM to use the new CA using the method that matches your installation.
-
-<TabContainer>
-<Tab title="Operator">
 
 Edit your `HybridControlPlane` CR to add the `ca_secret_name` parameter under `spec.globalParameters`:
 
@@ -236,30 +185,54 @@ kubectl apply -f hybridmanager.yaml
 
 The operator reconciles the change and configures HM to use your private CA.
 
-</Tab>
-<Tab title="Bootstrap (Deprecated)">
+## Certificate rotation
 
-Set the new CA by passing it via your `values.yaml`:
+### cert-manager issuer
 
-```yaml
-parameters:
-  global:
-    ca_secret_name: my-custom-ca
-```
+When using a cert-manager issuer, certificates are rotated automatically before expiry. By default, cert-manager renews certificates when they reach two-thirds of their lifetime.
 
-Or using the `--set` CLI argument:
+To check the certificate status:
 
 ```bash
-helm upgrade \
-    -n edbpgai-bootstrap \
-    --install \
-    -f my-values.yaml \
-    --set parameters.global.ca_secret_name="my-custom-ca"
+kubectl get certificate -n istio-system
 ```
 
-!!! Warning
-Make sure you always provide the set of input variables you have used to install the Helm Chart. If in a subsequent execution of the Helm upgrade command you don't specify one of the custom inputs, its value is going to be set to its default.
-!!!
+To force an immediate renewal, delete the certificate secret. cert-manager detects the missing secret and issues a new certificate:
 
-</Tab>
-</TabContainer>
+```bash
+kubectl delete secret -n istio-system <certificate-secret-name>
+```
+
+### Static certificate
+
+When using a static TLS secret, you must manually rotate the certificate before it expires.
+
+#### Generate new certificate data
+
+Obtain a renewed certificate from your CA.
+
+#### Update the Kubernetes secret
+
+```bash
+kubectl create secret tls my-portal-certificate \
+  --cert=new-certificate.crt \
+  --key=new-certificate.key \
+  --namespace=edb-system \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+#### Verify the update propagated
+
+The secret replicator copies the updated secret to `istio-system`. Verify:
+
+```bash
+kubectl get secret -n istio-system my-portal-certificate -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -dates -noout
+```
+
+#### Restart the Istio gateway (if needed)
+
+In most cases, Istio detects the secret change automatically. If not:
+
+```bash
+kubectl rollout restart deployment/istio-ingressgateway -n istio-system
+```

@@ -1,14 +1,20 @@
 ---
 title: Migrating schema from Oracle to an HM-managed database
 navTitle: Migrating schema
-description: Convert your Oracle DDL using Migration Portal and import the schema to your destination database before data migration begins.
+description: Resolve Oracle schema incompatibilities in Migration Portal, then choose how to import the schema to your destination database.
 deepToC: true
 redirects:
   - /edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/migration/migration_guides/oracle_to_hm_managed/handling_schema/
   - /edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/migration/migration_guides/oracle_to_hm_managed/migrating_schema/
 ---
 
-EDB DMS migrates data only — not schema. You must import your schema to the destination database before the data migration begins so that the migration has tables to populate.
+Before migrating data, your schema must be present on the destination database. There are two ways to handle this, and both start with opening your Migration Portal project and resolving any compatibility issues:
+
+- **Simplified (recommended)**: Use Migration Portal to resolve incompatibilities only, then let Hybrid Manager (HM) import the schema as part of the migration. HM manages constraint ordering automatically — no manual constraint handling required. Select **Schema and data** as the migration scope when creating the migration.
+
+- **Manual**: Use Migration Portal to resolve incompatibilities and import the schema directly to the destination. You must manage constraint ordering yourself and reapply deferred constraints after data migration completes. Select **Data only** as the migration scope when creating the migration.
+
+A third scope option, **Schema only**, is also available when creating a migration in HM. Use this if you want to migrate the database structure without migrating any table data — for example, to validate the schema on the destination before committing to a full migration.
 
 ## Opening your Migration Portal project
 
@@ -16,7 +22,7 @@ The EDB Postgres AI agent automatically extracts the DDL from your Oracle source
 
 ### Prerequisites
 
-- You [registered your Oracle database with HM](configuring_beacon_agent) via the EDB Postgres AI agent.
+- You [registered your Oracle database with HM](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/migration/migration_guides/oracle_to_hm_managed/configuring_beacon_agent/) via the EDB Postgres AI agent.
 
 - Optional: Your HM administrator [enabled and configured the AI Copilot](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/enabling_migration_copilot/) to help resolve schema incompatibilities in Migration Portal.
 
@@ -50,25 +56,7 @@ Automatic project creation won't trigger if:
 
 - Your Hybrid Manager administrators [disabled automatic project creation](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/migration/schema_migration/migration_portal/controlling_project_creation/#disabling-the-automatic-creation-of-migration-portal-projects).
 
-In these cases, create a project manually:
-
-1. In the **Estate** page, select the **Migrations** tab, then select your database.
-
-1. In the detailed view, select the **Schemas** tab, then select **New MP Project** or the plus sign next to a schema.
-
-    !!!tip
-    The **Dependencies** column shows which schemas the current one relies on. Group a schema with all its dependencies in a single project to ensure referenced objects exist in the destination.
-    !!!
-
-1. Enter the project details and select **Continue**.
-
-1. Select the schemas to include and select **Create New Project**.
-
-    !!!note
-    You can't add schemas to the project after creation. Use a separate project to migrate additional schemas to the same destination.
-    !!!
-
-HM loads the schemas into Migration Portal in the background. Once ready, a project link appears — select it to open Migration Portal and begin resolving incompatibilities using the AI Copilot or QuickHelp.
+See [Managing Migration Portal projects](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/migration/schema_migration/migration_portal/hm_schema_migration/) for the steps to create — or delete — a project. Once the project is ready, a project link appears — select it to open Migration Portal and begin resolving incompatibilities using the AI Copilot or QuickHelp.
 
 </details> 
 
@@ -78,28 +66,68 @@ HM loads the schemas into Migration Portal in the background. Once ready, a proj
 
 Use Migration Portal to convert your Oracle DDL to be compatible with EDB Postgres Advanced Server. Use the AI Copilot and QuickHelp to resolve any compatibility issues that arise during conversion. Additional resources:
 
+- [Migration Portal in HM](/edb-postgres-ai/latest/hybrid-manager/using_hybrid_manager/migration/schema_migration/migration_portal/) (general Migration Portal flow in HM)
 - [Using Migration Portal](/migration_portal/latest/03_mp_using_portal/)
 - [Enabling and configuring the AI Copilot in HM](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/enabling_migration_copilot/) (administrator task)
 - [Migration Portal's AI Copilot](/migration_portal/latest/03_mp_using_portal/mp_ai_copilot/)
 - [Performing a schema assessment](/migration_portal/latest/04_mp_migrating_database/mp_schema_assessment/)
+- [Using Migration Portal in HM](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/migration/schema_migration/migration_portal/) — features unique to Migration Portal in HM, including [AI DDL repair](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/migration/schema_migration/migration_portal/#ai-ddl-repair) for automatically fixing failed objects, project collaboration, and role-based access.
+
+!!!note
+Migrated PL/SQL bodies (triggers, procedures, functions, and packages) retain unqualified object references from the Oracle source. Review these references in your converted DDL before importing to avoid runtime failures on the destination. See [Unqualified object references in migrated PL/SQL bodies](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/migration/limitations#unqualified-object-references-in-migrated-plsql-bodies) for details and workarounds.
+!!!
 
 ## Importing schema
+
+<TabContainer syncKey="migration_scope">
+<Tab title="Simplified (recommended)">
+
+After resolving all incompatibilities in Migration Portal, proceed to [Configure the EDB Data Migration Service (DMS) agent](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/migration/migration_guides/oracle_to_hm_managed/configuring_dms_agent/). When you create the migration, select **Schema and data** as the scope — HM imports the converted schema with constraints applied in the correct order, and automatically reapplies deferred constraints after data migration completes.
+
+</Tab>
+<Tab title="Manual">
 
 After resolving all compatibility issues in Migration Portal, import the schema into the destination database.
 
 ### Handling constraints
 
-Import constraints in two stages to avoid performance degradation during migration:
+Import constraints in stages to avoid performance degradation during migration:
 
-- **Include now** (before data migration): primary key, unique, and NOT NULL constraints. EDB DMS requires primary key and unique constraints to guarantee exactly-once delivery. NOT NULL constraints have negligible performance impact.
+- **Include now** (before data migration): `NOT NULL` constraints. These constraints have negligible performance impact and no conflict risk during the snapshot phase.
 
-- **Exclude now, reapply later** (after data migration): foreign key, check, and exclusion constraints. These cause unnecessary CPU and memory overhead while data is actively being migrated.
+- **Exclude now — DMS applies automatically**: primary key (PK) constraints. The DMS writer applies the primary key after each table's snapshot completes (delayed-PK behavior), using it to deduplicate snapshot data. Don't import PKs manually.
 
-When following the steps below, disable **Constraints** in Migration Portal and keep a record of what you excluded so you can reapply them after the migration completes.
+- **Exclude now, apply after streaming starts**: unique key (UK) constraints on tables that have a primary key. PK-based deduplication during the snapshot ensures no duplicate rows exist when you apply these constraints.
+
+- **Exclude now — apply post-snapshot with deduplication**: unique key (UK) constraints on tables that have no primary key. See [UK-identity tables](#uk-identity-tables-supplemental-logging-and-post-snapshot-constraints) below for source preparation and the post-snapshot procedure. Don't create these constraints on the destination before the snapshot completes.
+
+- **Exclude now, reapply after migration**: foreign key, check, and exclusion constraints. These constraints cause unnecessary CPU and memory overhead while data is actively being migrated.
+
+When following the steps below, disable **Constraints** in Migration Portal to disable foreign key, check, and exclusion constraints. Primary key and unique constraints must also be excluded — confirm these constraints aren't applied during the import.
 
 !!!note
-For tables without primary key or unique constraints, EDB DMS provides at-least-once delivery only. You can perform deduplication during migration verification.
+PK and UK presence on the destination affects delivery semantics — without them, DMS falls back to at-least-once delivery. `NOT NULL` has no effect on delivery semantics.
 !!!
+
+!!!note
+For tables without any key constraints, DMS provides at-least-once delivery. Deduplicate rows as part of your post-migration verification.
+!!!
+
+#### UK-identity tables: supplemental logging and post-snapshot constraints
+
+A UK-identity table is a source table that has no primary key and uses a unique key as its only row identifier.
+
+Before starting the migration, enable supplemental logging on the UK columns on the source Oracle database for each UK-identity table. DMS needs this logging to emit change events keyed by those columns so streaming works correctly after you add the constraint on the destination.
+
+```sql
+-- Run on the source Oracle database for each UK-identity table.
+ALTER TABLE <schema_name>.<table_name>
+  ADD SUPPLEMENTAL LOG GROUP <log_group_name> (<col_1>, <col_2>) ALWAYS;
+```
+
+Don't create the unique constraint on the destination before the snapshot completes. With delayed-PK enabled, the DMS writer treats tables as keyless if they have no PK on the destination — even if a UK exists. Snapshot writes use plain `INSERT` operations with no conflict handling, and any retry before snapshot finishes will hit the UK constraint and cause an infinite retry loop.
+
+After the snapshot for a UK-identity table completes, follow the deduplication and constraint procedure in [Applying unique constraints on UK-identity tables](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/migration/migration_guides/oracle_to_hm_managed/migrating_data/#applying-unique-constraints-on-uk-identity-tables).
 
 <TabContainer>
 <Tab title="Online migration (recommended)">
@@ -113,6 +141,10 @@ Use this option when you don't need to rename any schemas, tables, or columns.
 1. Enter the details of your destination cluster.
 
    Find your cluster's information under **Clusters > Postgres Clusters > [cluster name] > Connect**.
+
+   !!!note Distributed high-availability destinations
+   If the destination is a distributed high-availability cluster running EDB Postgres Advanced Server, set both the **Target Database** and **Maintenance Database** fields to the default `bdrdb` database.
+   !!!
 
 1.  Select **Test connection** to verify connectivity to the destination, then select **Save and continue**.
 
@@ -138,6 +170,8 @@ Use this option when you need to map schemas, tables, or columns to different na
 </Tab>
 </TabContainer>
 
+</Tab>
+</TabContainer>
 
 ## Related topics
 
@@ -145,4 +179,4 @@ Use this option when you need to map schemas, tables, or columns to different na
 
 ## Next step
 
-[Configure the EDB DMS agent](configuring_dms_agent)
+[Configure the EDB DMS agent](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/migration/migration_guides/oracle_to_hm_managed/configuring_dms_agent/)

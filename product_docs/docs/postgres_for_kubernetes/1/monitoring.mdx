@@ -3,9 +3,8 @@ title: 'Monitoring'
 originalFilePath: 'src/monitoring.md'
 ---
 
-
-
 !!!info Important
+
 Installing Prometheus and Grafana is beyond the scope of this project.
 We assume they are correctly installed in your system. However, for
 experimentation we provide instructions in
@@ -22,11 +21,13 @@ more `ConfigMap` or `Secret` resources (see the
 ["User defined metrics" section](#user-defined-metrics) below for details).
 
 !!!info Important
+
 {{name.ln}}, by default, installs a set of [predefined metrics](#default-set-of-metrics)
 in a `ConfigMap` named `postgresql-operator-default-monitoring`.
 !!!
 
 !!!info
+
 You can inspect the exported metrics by following the instructions in
 the ["How to inspect the exported metrics"](#how-to-inspect-the-exported-metrics)
 section below.
@@ -65,6 +66,7 @@ The default database can always be overridden for a given user-defined metric,
 by specifying a list of one or more databases in the `target_databases` option.
 
 !!!note Prometheus/Grafana
+
 If you are interested in evaluating the integration of {{name.ln}}
 with Prometheus and Grafana, you can find a quick setup guide
 in [Part 4 of the quickstart](quickstart.md#part-4-monitor-clusters-with-prometheus-and-grafana)
@@ -114,6 +116,7 @@ spec:
 ```
 
 !!!info Important Configuration Details
+
 -   `metadata.name`: Give your `PodMonitor` a unique name.
 -   `spec.namespaceSelector`: Use this to specify the namespace where
     your PostgreSQL cluster is running.
@@ -124,6 +127,7 @@ spec:
 #### Deprecation of Automatic `PodMonitor` Creation
 
 !!!warning Feature Deprecation Notice
+
 The `.spec.monitoring.enablePodMonitor` field in the `Cluster` resource is
 now deprecated and will be removed in a future version of the operator.
 !!!
@@ -141,6 +145,7 @@ setting to `true`. This setup ensures that the metrics exporter uses the same
 server certificate used by PostgreSQL to secure communication on port 5432.
 
 !!!info Important
+
 Changing the `.spec.monitoring.tls.enabled` setting will trigger a rolling restart of the Cluster.
 !!!
 
@@ -171,11 +176,13 @@ spec:
 ```
 
 !!!info Important
+
 Ensure you modify the example above with a unique name, as well as the
 correct Cluster's namespace and labels (e.g., `cluster-example`).
 !!!
 
 !!!info Important
+
 The `serverName` field in the metrics endpoint must match one of the names
 defined in the server certificate. If the default certificate is in use,
 the `serverName` value should be in the format `<cluster-name>-rw`.
@@ -250,7 +257,11 @@ cnp_collector_pg_wal_archive_status{value="ready"} 0
 # TYPE cnp_collector_replica_mode gauge
 cnp_collector_replica_mode 0
 
-# HELP cnp_collector_sync_replicas Number of requested synchronous replicas (synchronous_standby_names)
+# HELP cnp_collector_replicas_diverged Number of replicas that replayed WAL past the point where the current primary's timeline forked away from theirs. Such a replica cannot follow the primary and is fenced until it is rebuilt.
+# TYPE cnp_collector_replicas_diverged gauge
+cnp_collector_replicas_diverged 0
+
+# HELP cnp_collector_sync_replicas Number of synchronous replicas: expected is the configured number, observed is the number of standbys currently attached as synchronous (min and max are deprecated and will be removed in 1.33.0)
 # TYPE cnp_collector_sync_replicas gauge
 cnp_collector_sync_replicas{value="expected"} 0
 cnp_collector_sync_replicas{value="max"} 0
@@ -263,7 +274,7 @@ cnp_collector_up{cluster="cluster-example"} 1
 
 # HELP cnp_collector_postgres_version Postgres version
 # TYPE cnp_collector_postgres_version gauge
-cnp_collector_postgres_version{cluster="cluster-example",full="18.3"} 18.3
+cnp_collector_postgres_version{cluster="cluster-example",full="18.7"} 18.7
 
 # HELP cnp_collector_last_failed_backup_timestamp The last failed backup as a unix timestamp (Deprecated)
 # TYPE cnp_collector_last_failed_backup_timestamp gauge
@@ -438,6 +449,7 @@ go_threads 18
 ```
 
 !!!note
+
 `cnp_collector_postgres_version` is a GaugeVec metric containing the
 `Major.Minor` version of Postgres (either PostgreSQL or EPAS). The full
 semantic version `Major.Minor.Patch` can be found inside one of its label
@@ -445,6 +457,7 @@ field named `full`.
 !!!
 
 !!!warning
+
 The metrics `cnp_collector_last_failed_backup_timestamp`,
 `cnp_collector_last_available_backup_timestamp`, and
 `cnp_collector_first_recoverability_point` have been deprecated starting
@@ -455,6 +468,60 @@ that for these cases, `cnp_collector_first_recoverability_point` and
 first backup is completed to the object store. This is separate from WAL
 archiving.
 !!!
+
+### Synchronous replication metrics
+
+The `cnp_collector_sync_replicas` metric reports the state of synchronous
+replication through the `value` label:
+
+-   `expected`: the number of synchronous replicas the cluster is configured to
+    have, as set in `.spec.postgresql.synchronous.number` (or computed from
+    `minSyncReplicas`, `maxSyncReplicas` and the number of ready replicas when
+    using the legacy method). It is `0` when synchronous replication is not
+    configured, which, on a cluster with more than one instance, is a
+    configuration problem worth alerting on.
+-   `observed`: the number of standbys currently attached to the primary as
+    synchronous, as reported by `sync_state` in the `pg_stat_replication` system
+    view (`sync` for priority-based replication, `quorum` for quorum-based
+    replication). Unlike `expected`, it reflects what is happening right now.
+    With quorum-based replication, every attached standby that is a candidate is
+    reported as `quorum`, so `observed` can be higher than `expected`.
+    It is `-1` if the value cannot be collected. Only the primary exposes it.
+-   `min` and `max` (**deprecated**): the lower and upper bound of synchronous
+    replicas. With the legacy method they are `minSyncReplicas` and
+    `maxSyncReplicas`. With `.spec.postgresql.synchronous` they are derived from
+    `number`, and `min` is `0` when `dataDurability` is `preferred`. These two
+    values are removed in {{name.ln}} 1.33.0: use `expected` and `observed`
+    instead.
+
+!!!warning
+
+Before {{name.ln}} 1.31, `observed` reported the number found in the
+`synchronous_standby_names` setting, which says what is requested, not
+whether synchronous replication is actually working.
+!!!
+
+To be alerted when a cluster is not protected by the synchronous standbys it
+is configured for, compare `observed` with `expected`:
+
+```yaml
+- alert: SynchronousReplicationDegraded
+  expr: |-
+    cnp_collector_sync_replicas{value="observed"}
+      < ignoring(value)
+    (cnp_collector_sync_replicas{value="expected"} > 0)
+  for: 1m
+  labels:
+    severity: warning
+```
+
+When `dataDurability` is `required`, writes are blocked while this alert is
+firing, as PostgreSQL waits for the missing standbys. When it is `preferred`,
+the operator relaxes the requirement instead, and the cluster continues
+accepting writes with reduced durability.
+
+With the legacy method, `expected` never exceeds the number of ready replicas,
+so this alert does not fire when replicas are down.
 
 ### User defined metrics
 
@@ -488,12 +555,14 @@ The `customQueriesConfigMap`/`customQueriesSecret` sections contain a list of
 Take care that the referred resources have to be created **in the same namespace as the Cluster** resource.
 
 !!!note
+
 If you want ConfigMaps and Secrets to be **automatically** reloaded by instances, you can
 add a label with key `k8s.enterprisedb.io/reload` to it, otherwise you will have to reload
 the instances using the `kubectl cnp reload` subcommand.
 !!!
 
 !!!info Important
+
 When a user defined metric overwrites an already existing metric the instance manager prints a json warning log,
 containing the message:`Query with the same name already found. Overwriting the existing one.`
 and a key `queryName` containing the overwritten query name.
@@ -516,8 +585,10 @@ GRANT SELECT ON TABLE myschema.mytable TO cnp_metrics_exporter;
 ```
 
 Every database in `target_databases` must allow
-`cnp_metrics_exporter` to `CONNECT`. On clusters that have
-revoked `CONNECT` from `PUBLIC` for a database, grant it
+`cnp_metrics_exporter` to `CONNECT`. {{name.ln}} grants it on the new
+databases on which it revokes `CONNECT` from `PUBLIC`, as described in
+[Managing Database Permissions](declarative_database_management.md#managing-database-permissions).
+For any other database that has revoked `CONNECT` from `PUBLIC`, grant it
 explicitly to that role:
 
 ```sql
@@ -534,6 +605,14 @@ collect per-database metrics across the whole cluster.
 Schema-qualify catalog references (`pg_catalog.now()`,
 `pg_catalog.current_database()`) to prevent `search_path` shadowing
 by user-owned objects.
+
+Custom monitoring queries run inside a transaction whose
+`search_path` is pinned to `pg_catalog, public, pg_temp`,
+regardless of any `search_path` configured on the database or the
+role. Unqualified references to objects in other user-defined
+schemas will therefore fail to resolve: schema-qualify them (e.g.
+`myschema.mytable`) so the query does not depend on the
+`search_path`.
 !!!
 
 #### Example of a user defined metric
@@ -621,6 +700,7 @@ scraped, grant `CONNECT` explicitly (see "Custom query privileges and safety"
 above).
 
 !!!note
+
 The `*` character has a [special meaning](https://yaml.org/spec/1.2/spec.html#id2786448) in yaml,
 so you need to quote (`"*"`) the `target_databases` value when it includes such a pattern.
 !!!
@@ -749,6 +829,7 @@ cnp_<MetricName>_<ColumnName>{<LabelColumnName>=<LabelColumnValue> ... } <Column
 ```
 
 !!!note
+
 `LabelColumnName` are metrics with `usage` set to `LABEL` and their `Value`
 !!!
 
@@ -793,6 +874,7 @@ If you want to disable the default set of metrics, you can:
 -   disable it for a specific Cluster: set `.spec.monitoring.disableDefaultQueries` to `true` in the Cluster.
 
 !!!info Important
+
 The ConfigMap or Secret specified via `MONITORING_QUERIES_CONFIGMAP`/`MONITORING_QUERIES_SECRET`
 will always be copied to the Cluster's namespace with a fixed name: `postgresql-operator-default-monitoring`.
 So that, if you intend to have default metrics, you should not create a ConfigMap with this name in the cluster's namespace.
@@ -837,6 +919,7 @@ The operator internally exposes [Prometheus](https://prometheus.io/) metrics
 via HTTP on port 8080, named `metrics`.
 
 !!!info
+
 You can inspect the exported metrics by following the instructions in
 the ["How to inspect the exported metrics"](#how-to-inspect-the-exported-metrics)
 section below.
@@ -919,6 +1002,7 @@ spec:
 ```
 
 !!!note
+
 When `METRICS_CERT_DIR` is set, the operator automatically enables TLS for
 the metrics server. You must also update your PodMonitor configuration to
 use the `https` scheme.
@@ -950,6 +1034,7 @@ the metrics exported by a specific PostgreSQL instance manager (primary
 or replica) or the operator.
 
 !!!note
+
 In the examples below we assume we are working in the default namespace, and
 with the operator installed in the `postgresql-operator-system` namespace.
 Please adapt to your use case.
@@ -995,7 +1080,7 @@ metadata:
 spec:
   containers:
   - name: curl
-    image: curlimages/curl:8.17.0
+    image: curlimages/curl:8.24.0
     command: ['sleep', '3600']
 EOF
 ```
@@ -1042,6 +1127,7 @@ kubectl delete -f curl.yaml
 ## Auxiliary resources
 
 !!!info Important
+
 These resources are provided for illustration and experimentation, and do
 not represent any kind of recommendation for your production system
 !!!
@@ -1101,6 +1187,7 @@ data:
 If the `ConfigMap` already exists, just add the variable `enableUserWorkload: true`.
 
 !!!info Important
+
 This will enable the monitoring for the whole cluster, if it is needed only
 for one namespace/project please refer to the official Red Hat documentation or
 talk with your cluster administrator.
@@ -1123,6 +1210,7 @@ spec:
 ```
 
 !!!note
+
 We currently don’t use `ServiceMonitor` because our service doesn’t define
 a port pointing to the metrics. If we added a metric port this could expose
 sensitive data.

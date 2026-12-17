@@ -100,7 +100,10 @@ let argv = yargs(hideBin(process.argv))
   .parse();
 
 function converter(markdown) {
-  return micromark(markdown).replace(/[{]/g, "&#123;");
+  // normalize newlines to avoid issues around HTML tags in the markdown. Also escape { to avoid issues with MDX.
+  return micromark(markdown)
+    .replace(/[{]/g, "&#123;")
+    .replace(/[\r\n]+</g, " <");
 }
 
 function error_and_exit(message) {
@@ -533,17 +536,22 @@ function prepareRelnote(meta, file, note) {
   for (let type of types) {
     appendFileSync(rlout, `## ${titles(type)}`);
     appendFileSync(rlout, "\n\n");
+    // Show the Addresses column only if some note in this section actually
+    // has a value there, rather than carrying an empty column when nothing
+    // in this release addresses an issue, PR, or ticket.
+    const showAddresses = rnotes[type].some((note) => note.addresses);
+    let headings = "";
     if (meta.components !== undefined) {
-      appendFileSync(
-        rlout,
-        `<table class="table w-100"><thead><tr><th>Component</th><th>Version</th><th>Description</th><th width="10%">Addresses</th></tr></thead><tbody>\n`,
-      );
-    } else {
-      appendFileSync(
-        rlout,
-        `<table class="table w-100"><thead><tr><th>Description</th><th width="10%">Addresses</th></tr></thead><tbody>\n`,
-      );
+      headings += `<th>Component</th><th>Version</th>`;
     }
+    headings += `<th>Description</th>`;
+    if (showAddresses) {
+      headings += `<th width="10%">Addresses</th>`;
+    }
+    appendFileSync(
+      rlout,
+      `<table class="table w-100"><thead><tr>${headings}</tr></thead><tbody>\n`,
+    );
     // TODO: Depending on type, we should sort the notes
     let sortednotes = rnotes[type].sort(impactSort);
 
@@ -553,7 +561,10 @@ function prepareRelnote(meta, file, note) {
       let composednote = "";
 
       if (linenote.details === undefined) {
-        composednote = linenote.relnote;
+        composednote = converter(linenote.relnote).replace(
+          /^\s*<p>|<\/p>\s*$/g,
+          "",
+        );
       } else {
         const predetails = linenote.details; // Preprocess here
 
@@ -562,24 +573,22 @@ function prepareRelnote(meta, file, note) {
         const headinghtml = converter(preheading)
           .replace(/<p>/g, "")
           .replace(/<\/p>/g, "");
-        composednote = `<details><summary>${headinghtml}</summary><hr/>${compactdetailshtml}</details>`;
+        composednote = `<details><summary>${headinghtml}</summary>${compactdetailshtml}</details>`;
       }
 
       if (linenote.addresses === undefined || linenote.addresses === null) {
         linenote.addresses = "";
       }
 
+      let cells = "";
       if (meta.components !== undefined) {
-        appendFileSync(
-          rlout,
-          `<tr><td>${linenote.component}</td><td>${note.components[linenote.component]}</td><td>${composednote}</td><td>${linenote.addresses}</td></tr>\n`,
-        );
-      } else {
-        appendFileSync(
-          rlout,
-          `<tr><td>${composednote}</td><td>${linenote.addresses}</td></tr>\n`,
-        );
+        cells += `<td>${linenote.component}</td><td>${note.components[linenote.component]}</td>`;
       }
+      cells += `<td>${composednote}</td>`;
+      if (showAddresses) {
+        cells += `<td>${linenote.addresses}</td>`;
+      }
+      appendFileSync(rlout, `<tr>${cells}</tr>\n`);
     }
     appendFileSync(rlout, "</tbody></table>\n");
     appendFileSync(rlout, "\n\n");

@@ -23,7 +23,13 @@ function do_import {
   local source=$1
   local dest=$2
   local version=$3
+  local script_source=$4
   local cwd=`pwd`
+
+  cd $script_source/scripts/fileProcessor
+  npm ci
+  cd $script_source/scripts/source/
+  npm ci
 
   cd $dest/product_docs/docs/postgres_for_kubernetes/1/
   node "$DESTINATION_CHECKOUT/scripts/source/files-to-ignore.mjs" \
@@ -35,16 +41,16 @@ function do_import {
   # grab key bit of source for use in docs
   cp $source/config/manager/default-monitoring.yaml $source/docs/src/
 
-  node "$DESTINATION_CHECKOUT/scripts/fileProcessor/main.mjs" \
+  node "$script_source/scripts/fileProcessor/main.mjs" \
     -f "src/**/*.md" \
     -p "cnp/convert-rel-notes" \
+    -p "cnp/cleanup-html" \
     -p "cnp/add-frontmatters" \
     -p "cnp/flatten-appendices" \
     -p "cnp/replace-github-urls" \
     -p "cnp/update-links" \
     -p "cnp/update-yaml-links" \
     -p "cnp/rewrite-mdextra-anchors" \
-    -p "cnp/cleanup-html" \
     -p "cnp/rename-to-mdx" \
     > /dev/null
 
@@ -54,7 +60,7 @@ function do_import {
     "$source/docs/src/index.mdx" \
     >> $source/files-to-ignore.txt
 
-  rsync -av --delete --exclude-from=$source/files-to-ignore.txt src/ $dest/product_docs/docs/postgres_for_kubernetes/1/ > /dev/null
+  rsync -av --delete --exclude-from=$source/files-to-ignore.txt --filter="protect rel_notes/src/*" src/ $dest/product_docs/docs/postgres_for_kubernetes/1/ > /dev/null
 
   # Archive API docs
   local api_ref_dir="$dest/product_docs/docs/postgres_for_kubernetes/1/pg4k.v1"
@@ -62,7 +68,7 @@ function do_import {
   mkdir -p "$api_ref_dir"
   mv "$dest/product_docs/docs/postgres_for_kubernetes/1/pg4k.v1.mdx" "$current_api_ref"
   # TODO: just install yq
-  node "$DESTINATION_CHECKOUT/scripts/source/update-yaml.mjs" "$current_api_ref" \
+  node "$script_source/scripts/source/update-yaml.mjs" "$current_api_ref" \
     title="API Reference - $version" \
     navTitle="$version" \
     pdfExclude=true
@@ -73,7 +79,7 @@ function do_import {
     node "$DESTINATION_CHECKOUT/scripts/source/update-yaml.mjs" "$api_ref_index" \
       navTitle="API Reference" \
       pdfExclude=null \
-      navigation=[`ls "$api_ref_dir" | grep ^v | sed -e 's/\.mdx$//' | sort -V -r |  paste -sd "," - `]
+      navigation=[`ls "$api_ref_dir" | grep ^v | sed -e 's/\.mdx$//' | sed '/-/!{s/$/_/}' | sort -V -r | sed 's/_$//' |  paste -sd "," - `]
   fi 
   node "$DESTINATION_CHECKOUT/scripts/source/update-yaml.mjs" "$current_api_ref" \
     originalFilePath=null
@@ -81,30 +87,31 @@ function do_import {
   cd $cwd
 }
 
-cd $DESTINATION_CHECKOUT/scripts/fileProcessor
-npm ci
-
 # grab some information about what we're importing
 cd $SOURCE_CHECKOUT
 
 git fetch --tags
 
+# trick to make semantic version sorting work with "-rcX" versions, which are not strictly semver-compliant.
+# We append an underscore to all tags that do not contain a hyphen, sort them, and then remove the underscore again.
+# h/t: https://stackoverflow.com/questions/40390957/how-to-sort-semantic-versions-in-bash/40391207#40391207
+
 if [ -z $3 ]
 then 
-  LATEST_TAG=`git tag | sort -V -r | head -n 1`
+  LATEST_TAG=`git tag | sed '/-/!{s/$/_/}' | sort -V -r | sed 's/_$//' | head -n 1`
 else
   LATEST_TAG="$3"
 fi
 CURRENT_TAG=`git describe --exact-match --tags || echo "$LATEST_TAG-next"`
-CURRENT_TAG_INDEX=`git tag | sort -V -r | grep -nx $CURRENT_TAG | cut -d : -f 1 || echo 0`
-PREVIOUS_TAGS=`git tag | sort -V -r | head -n $(($CURRENT_TAG_INDEX+30)) | tail -n 30`
+CURRENT_TAG_INDEX=`git tag | sed '/-/!{s/$/_/}' | sort -V -r | sed 's/_$//' | grep -nx $CURRENT_TAG | cut -d : -f 1 || echo 0`
+PREVIOUS_TAGS=`git tag | sed '/-/!{s/$/_/}' | sort -V -r | sed 's/_$//' | head -n $(($CURRENT_TAG_INDEX+30)) | tail -n 30`
 
 cd $DESTINATION_CHECKOUT
 
 git fetch --tags
 
-PREVIOUS_DOCS_TAGS=`git for-each-ref --format='%(refname:short)' refs/tags/product/pg4k | sort -V -r | cut -d / -f 3`
-PREVIOUS_TAG=`comm -12 <(echo "$PREVIOUS_DOCS_TAGS" | sort) <(echo "$PREVIOUS_TAGS" | sort) | sort -V -r | head -n 1`
+PREVIOUS_DOCS_TAGS=`git for-each-ref --format='%(refname:short)' refs/tags/product/pg4k | sed '/-/!{s/$/_/}' | sort -V -r | sed 's/_$//' | cut -d / -f 3`
+PREVIOUS_TAG=`comm -12 <(echo "$PREVIOUS_DOCS_TAGS" | sort) <(echo "$PREVIOUS_TAGS" | sort) | sed '/-/!{s/$/_/}' | sort -V -r | sed 's/_$//' | head -n 1`
 PREVIOUS_COMMIT=`git rev-list -n 1 product/pg4k/$PREVIOUS_TAG || git rev-list -n 1 HEAD`
 PREVIOUS_COMMIT_DESC=`git rev-list --format=oneline -n 1 $PREVIOUS_COMMIT`
 
@@ -136,7 +143,7 @@ git checkout $PREVIOUS_COMMIT
 cd $SOURCE_CHECKOUT/docs-import
 git checkout $PREVIOUS_TAG
 
-do_import $SOURCE_CHECKOUT/docs-import $DESTINATION_CHECKOUT/docs-import $PREVIOUS_TAG
+do_import $SOURCE_CHECKOUT/docs-import $DESTINATION_CHECKOUT/docs-import $PREVIOUS_TAG $DESTINATION_CHECKOUT/docs-import
 
 cd $DESTINATION_CHECKOUT/docs-import
 git checkout -b temp/docs-import-$PREVIOUS_TAG
@@ -147,7 +154,7 @@ cd $SOURCE_CHECKOUT
 git worktree remove --force ./docs-import
 git worktree add --detach ./docs-import
 
-do_import $SOURCE_CHECKOUT/docs-import $DESTINATION_CHECKOUT/docs-import $CURRENT_TAG
+do_import $SOURCE_CHECKOUT/docs-import $DESTINATION_CHECKOUT/docs-import $CURRENT_TAG $DESTINATION_CHECKOUT
 
 cd $DESTINATION_CHECKOUT/docs-import
 

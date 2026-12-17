@@ -7,6 +7,7 @@ const gracefulFs = require("graceful-fs");
 const algoliaTransformer = require("./src/constants/algolia-indexing.js");
 
 const { replacePathVersion } = require("./src/constants/gatsby-utils.js");
+const { readSearchProducts } = require("./src/constants/search-products.js");
 
 const reporter = require("gatsby-cli/lib/reporter");
 
@@ -38,9 +39,30 @@ const ANSI_STOP = "\x1b[0m";
 const isBuild = process.env.NODE_ENV === "production";
 const isProduction = process.env.APP_ENV === "production";
 const algoliaIndex = process.env.ALGOLIA_INDEX_NAME || "edb-docs-staging";
+const algoliaAppId = process.env.ALGOLIA_APP_ID || "HXNAF5X3I8";
+// The search key published in pages is a *secured* key derived at build time
+// from ALGOLIA_SEARCH_ONLY_KEY and restricted to this build's index; the
+// parent key itself never leaves the build environment.
+const algoliaSearchKey = (() => {
+  const parentKey = process.env.ALGOLIA_SEARCH_ONLY_KEY;
+  if (!parentKey) {
+    console.warn(
+      "ALGOLIA_SEARCH_ONLY_KEY is not set; search will be disabled in this build.",
+    );
+    return "";
+  }
+  const algoliasearch = require("algoliasearch");
+  return algoliasearch(algoliaAppId, parentKey).generateSecuredApiKey(
+    parentKey,
+    { restrictIndices: algoliaIndex },
+  );
+})();
 
 /******** Sourcing *********/
 const sourceFilename = isBuild ? "build-sources.json" : "dev-sources.json";
+// .registry.yaml files define products for the Docusaurus build. Sourced, each
+// would become a File node, and onCreateNode publishes every .yaml file.
+const sourceIgnore = ["**/.registry.yaml"];
 const sourceToPluginConfig = {
   bart: { name: "bart", path: "product_docs/docs/bart" },
   postgres_for_kubernetes: {
@@ -58,6 +80,18 @@ const sourceToPluginConfig = {
   },
   pgaa: { name: "pgaa", path: "product_docs/docs/pgaa" },
   aidb: { name: "aidb", path: "product_docs/docs/aidb" },
+  "agent-governance": {
+    name: "agent-governance",
+    path: "product_docs/docs/agent-governance",
+  },
+  "vector-plus": {
+    name: "vector-plus",
+    path: "product_docs/docs/vector-plus",
+  },
+  edb_plugin_for_cnpg: {
+    name: "edb_plugin_for_cnpg",
+    path: "product_docs/docs/edb_plugin_for_cnpg",
+  },
   efm: { name: "efm", path: "product_docs/docs/efm" },
   epas: { name: "epas", path: "product_docs/docs/epas" },
   pgd: { name: "pgd", path: "product_docs/docs/pgd" },
@@ -125,8 +159,11 @@ const sourceToPluginConfig = {
   postgis: { name: "postgis", path: "product_docs/docs/postgis" },
   pwr: { name: "pwr", path: "product_docs/docs/pwr" },
   edbctl: { name: "edbctl", path: "product_docs/docs/edbctl" },
+  "hm-operator": {
+    name: "hm-operator",
+    path: "product_docs/docs/hm-operator",
+  },
   slony: { name: "slony", path: "product_docs/docs/slony" },
-  tde: { name: "tde", path: "product_docs/docs/tde" },
   tpa: { name: "tpa", path: "product_docs/docs/tpa" },
   tds_data_adapter: {
     name: "tds_data_adapter",
@@ -139,6 +176,10 @@ const sourceToPluginConfig = {
   warehousepg: {
     name: "warehousepg",
     path: "product_docs/docs/warehousepg",
+  },
+  pxf: {
+    name: "pxf",
+    path: "product_docs/docs/pxf",
   },
 };
 
@@ -169,6 +210,7 @@ const externalSourcePlugins = () => {
         options: {
           name: config.name,
           path: config.path,
+          ignore: sourceIgnore,
         },
       });
     }
@@ -217,6 +259,11 @@ module.exports = {
     imageUrl: "https://www.enterprisedb.com/docs/images/social.jpg",
     siteUrl: "https://www.enterprisedb.com/docs",
     algoliaIndex: algoliaIndex,
+    algoliaAppId: algoliaAppId,
+    algoliaSearchKey: algoliaSearchKey,
+    // The index names products by registry key; the search UI maps them
+    // (src/constants/search-products.js, src/hooks/use-search-products.js).
+    searchProducts: readSearchProducts(__dirname),
     isDevelopment: !isBuild,
     cacheBuster: 2, // for busting gh actions cache if needed
   },
@@ -376,6 +423,7 @@ module.exports = {
       options: {
         name: "advocacy_docs",
         path: "advocacy_docs",
+        ignore: sourceIgnore,
       },
     },
     {
@@ -484,6 +532,7 @@ module.exports = {
         // #1, we actually want data on specific version requests (e.g. /epas/13/installing vs /epas/latest/installing),
         // #2, it doesn't work properly: when navigating internally, it reports the canonical URL of the page we're coming *from*, not *to*!
         canonical: false,
+        spa: "history",
         includedDomains: "www.enterprisedb.com", // don't report staging / draft / local builds
       },
     },

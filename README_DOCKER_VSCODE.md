@@ -19,4 +19,6 @@ If you intend to edit using VSCode, I also recommend installing the [MDX extensi
 4. Wait for VSCode to build the container, then open a terminal
 5. Run the site locally with `npm run develop`. VSCode will remap port 8000 used within the container to a free port on your machine, which you can view from the Remote Explorer panel in the left sidebar - or ctrl+click the URL that Gatsby prints in the terminal to open directly.
 
+This runs the Gatsby build of the site. To preview the new (Docusaurus) build, run `npm run start` on your own machine, outside the container: see [Preview the docs locally](README.md#preview-the-docs-locally).
+
 You can create as many distinct containers and volumes as you wish, which can be handy for comparing PRs side-by-side without disturbing your primary work. To browse them (or clean them up) open the "Remote Explorer" tool in VSCode.

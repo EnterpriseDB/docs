@@ -1,12 +1,12 @@
 ---
-title: 'PGD Node management'
+title: 'Node management'
 originalFilePath: 'src/node_configuration.md'
 ---
 
 The EDB Postgres® AI for CloudNativePG™ Global Cluster (PGD4K) operator relies on the PG4K operator
 to manage individual nodes.
 
-For each PGDGroup, a PGD node is represented as a single-instance PG4K cluster. The PGD4K operator reflects modifications
+For each PGDGroup, an [EDB Postgres® AI Distributed](/pgd/latest/) (PGD) node is represented as a single-instance PG4K cluster. The PGD4K operator reflects modifications
 made to the PGDGroup onto the CNP cluster and leverages the PG4K operator to handle these changes. These modifications are
 specific to the fields `spec.cnp` and `spec.witness` within the PGDGroup.
 
@@ -103,6 +103,7 @@ For more information about attributes in managed roles, see [Database role manag
 in the PG4K documentation.
 
 !!! Note
+
     The PGD4K operator also leverages the PG4K operator to handle managed configurations.
     User and role definitions in the managed configuration are created or modified within
     the `postgres` database.
@@ -175,6 +176,7 @@ status:
 ```
 
 !!! Note
+
     For some corner cases, if the Connection Manager cannot become ready on a certain node, you can try to
     reload or restart the Connection Manager by executing the following SQL by connecting to the PGD database:
 
@@ -278,8 +280,9 @@ status:
 ```
 
 !!! Note
+
     For more information about groups and subgroups, please refer to the documentation on
-    [groups and subgroups](/pgd/latest/node_management/groups_and_subgroups/).
+    [groups and subgroups](/pgd/latest/deploying/deploy-manual/configuring-cluster/).
 
 ## Group Configuration
 
@@ -297,11 +300,13 @@ Besides the global routing, you can also configure the following parameters at t
      You can define the accessible `host` here for each available service. The PGD4K operator will combine the `host` with
      the other values to generate the connection string.
 
-     If the `groupJoinMethod` is `logical`, the `discovery` should be configured for all PGDGroups including the initial group,
-     and the `discovery` section should include the `group` service for all PGDGroups. The initial group will use the `discovery` section to wait for the nodes in all PGDGroups to be ready and then create the initial group.
+     The initial group (`parentGroup.create: true`) ignores the `discovery` section: it creates the parent
+     group without waiting for the other PGDGroups. Configure `discovery` on all the other PGDGroups.
+     You can keep the same `discovery` section on every PGDGroup, including the initial one.
+     If the `groupJoinMethod` is `logical`, the `discovery` section should include the `group` service for all PGDGroups.
 
      Here is a sample `discovery` configuration for a PGDGroup which uses the `logical` join method to join the existing groups.
-     The `discovery` section includes the `group` service for all available PGDGroups. The PGD4K operator will use these services to verify that PGD is installed and configured on the discovery nodes. For the initial group, the discovery job only waits for the discovery nodes to be ready. For non-initial groups, the discovery job additionally finds a fully joined node with the parent group available, creates the subgroup if needed, and performs the logical join  via `bdr.join_node_group.  `
+     The `discovery` section includes the `group` service for all available PGDGroups. The PGD4K operator will use these services to verify that PGD is installed and configured on the discovery nodes. The discovery job then finds a fully joined node with the parent group available, creates the subgroup if needed, and performs the logical join via `bdr.join_node_group`.
 
     ```yaml
     apiVersion: pgd.k8s.enterprisedb.io/v1beta1
@@ -326,8 +331,10 @@ Besides the global routing, you can also configure the following parameters at t
 
      Here is a sample `discovery` configuration for a PGDGroup `region-b` which uses the `physical` join method to join the nodes
      in the `region-a` group. The `discovery` section includes all the `node` services in the `region-a` group,
-     and the PGD4K operator will verify each node in the `discovery` section, filtering out witness nodes and nodes that are not fully joined,
-     and select the first eligible data node with active Raft consensus to perform the physical join.
+     and the PGD4K operator will verify each node in the `discovery` section and select the first fully joined data node
+     with a Raft that can commit (its leader heard from a majority of its voters) to perform the physical join. A witness
+     entry isn't used as the target: the job checks the fully joined data nodes of the witness's group instead, and
+     drops the entry for the rest of that discovery job only when that group has no data node.
 
     ```yaml
     apiVersion: pgd.k8s.enterprisedb.io/v1beta1
@@ -347,7 +354,8 @@ Besides the global routing, you can also configure the following parameters at t
     ```
 
     By default, during the physical join, the discovery job will try to validate the connection to the
-    node 30 times with a delay of 10 seconds between each try, and the timeout for each try is 300 seconds. You can
+    node 30 times with a delay of 10 seconds between each try, and the timeout for each try is 300 seconds, shared by
+    the data nodes checked when the DSN reaches a witness. You can
     configure the `discoveryJob` section to change these default values.
 
 -   Configure the PGD group level settings
@@ -365,7 +373,38 @@ Besides the global routing, you can also configure the following parameters at t
     the application database name and owner, and the password will be auto-generated and stored in the secret `<pgdgroup name>-app`.
 
     !!! Note
+
         Since PGD version 6, the application user credentials are updated against the PGD application database directly
         and PGD will sync the credentials to all the regions. If you are creating PGD clusters with multiple PGDGroups, it is
         recommended to set the application database credentials in all the PGDGroups, and make sure to update the credentials
         in all PGDGroups when you need to update the credentials.
+
+## Draining nodes
+
+You can drain Kubernetes nodes that run PGD pods with `kubectl drain`. Before a PGD
+node pod is evicted, the operator hands its write and Raft leaderships to other
+nodes, if possible, and then admits the eviction. While it does, it rejects the
+eviction with `429 Too Many Requests`, which the drain retries. The operator evicts
+one pod of a PGD group at a time, and rejects the eviction while another pod of the
+group is unavailable. A pod in phase `Pending`, `Succeeded` or `Failed` has no
+leadership to hand off: the operator admits its eviction at once.
+
+The hand-off is bounded by the Raft election timeouts of the node, 160 seconds with
+the defaults. With the retries of an unreachable node, the operator holds the
+eviction of one pod under 4 and a half minutes with the defaults, longer with larger
+election timeouts. A hand-off that can't finish is admitted with a warning. In a
+group with one data node and no witness, no other node can take the Raft
+leadership of the group: it stays on its only node, and the eviction is admitted at
+once with a "partly transferred" warning saying this is expected. With a witness,
+the witness takes it.
+
+The operator doesn't coordinate the groups of a PGD cluster with each other, so
+place the groups of one PGD cluster on distinct Kubernetes nodes or Kubernetes
+clusters, so that a drain never takes down pods of two groups. Where groups share
+Kubernetes nodes, a drain in one group while another group of the same PGD cluster
+rolls out or has a terminating pod can take two members of the global Raft down at
+once, for as long as `CLUSTERS_ROLLOUT_DELAY` when it's set.
+
+A few retries per PGD node are normal. For the drain output, the reasons of each
+rejection and a drain that keeps retrying, see
+[Eviction held, drain retrying](trouble_shooting.md#eviction-held-drain-retrying).

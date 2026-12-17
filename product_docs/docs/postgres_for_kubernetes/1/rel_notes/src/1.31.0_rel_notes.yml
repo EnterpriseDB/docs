@@ -1,0 +1,615 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/EnterpriseDB/docs/refs/heads/develop/tools/automation/generators/relgen/relnote-schema.json
+product: EDB CloudNativePG Cluster
+version: 1.31.0
+date: 10 December 2026
+intro: |
+  This release of EDB Postgres® AI for CloudNativePG™ Cluster includes the following:
+components:
+  "Operator": 1.31.0
+  "CNP plugin": 1.31.0
+  upstream-merge: Upstream [1.31.0](https://cloudnative-pg.io/docs/1.31/release_notes/v1.31/)
+highlights: |
+  Upgrading to 1.31.0 triggers a one-time rolling update of every cluster,
+  because two changes below modify the Pod definition: the liveness probe grace
+  period and the `ServiceAccount` token. Each change below has a section in
+  "Upgrading to 1.31.0" in the documentation.
+
+  **`CONNECT` is revoked from `PUBLIC` on the databases created by the
+  operator**: new clusters and new databases no longer accept connections from
+  every role. The operator revokes `CONNECT` from `PUBLIC` on `postgres`,
+  `template1`, and the application database of a cluster bootstrapped with
+  `initdb`, and on every database created from a `Database` resource. The
+  `cnp_metrics_exporter` role keeps `CONNECT` on all of them, so monitoring
+  continues to work. The `streaming_replica` role is granted `CONNECT` on
+  `postgres`. Any other role, such as a managed role, must own the database or
+  be granted `CONNECT`, for example with the `.spec.permissions` of a
+  `Database`. Existing databases are never changed, so an operator upgrade does
+  not change any privilege. A cluster bootstrapped with `recovery` or
+  `pg_basebackup` is changed only when the operator creates the application
+  database because the source does not have it. A `Pooler` with a custom
+  authentication method needs `CONNECT` on `postgres` for the role that runs its
+  `auth_query`. Grant it with SQL after the role exists, or set
+  `.spec.bootstrap.initdb.allowPublicConnectToPostgres` to `true` to keep
+  `CONNECT` for `PUBLIC` on `postgres`.
+  ([#11976](https://github.com/cloudnative-pg/cloudnative-pg/pull/11976))
+
+  **`automountServiceAccountToken` is disabled on instance Pods**: the operator
+  now always sets `automountServiceAccountToken: false` on instance Pods, the
+  major upgrade `Job`, and the `ServiceAccount` it generates. Clusters now
+  comply by default with admission policies that forbid the automatic mounting
+  of the token. The containers that need access to the Kubernetes API still get
+  a token, through an explicit projected volume. Review any sidecar or tooling
+  in the instance Pods that depends on the automatic mount. A `ServiceAccount`
+  supplied through `serviceAccountName` is not changed. Clusters upgraded from a
+  previous release go through a one-time rolling update.
+  ([#11115](https://github.com/cloudnative-pg/cloudnative-pg/pull/11115))
+
+  **Default `smartShutdownTimeout` is now 0 seconds**: the default of
+  `.spec.smartShutdownTimeout` changed from 180 to 0. New clusters skip the
+  smart shutdown phase and request a fast shutdown (still preceded by a
+  `CHECKPOINT`) as soon as a PostgreSQL Pod is terminated. The smart phase waits
+  for clients to disconnect. With long-lived application and pooler connections
+  it rarely completes, and it delays node drains and rolling updates. Existing
+  clusters keep the value already stored in their spec. To keep the previous
+  behavior, set `.spec.smartShutdownTimeout` to `180`.
+  ([#11944](https://github.com/cloudnative-pg/cloudnative-pg/pull/11944),
+  [#12064](https://github.com/cloudnative-pg/cloudnative-pg/pull/12064))
+
+  **The legacy synchronous replication configuration is deprecated**: the method
+  based on `.spec.minSyncReplicas`, `.spec.maxSyncReplicas`, and
+  `.spec.postgresql.syncReplicaElectionConstraint` is deprecated starting from
+  1.31.0 and will be removed in 1.33.0. The admission webhook now warns when a
+  cluster uses these fields. Migrate to `.spec.postgresql.synchronous`. For the
+  same reason, the `min` and `max` values of the `cnp_collector_sync_replicas`
+  metric are deprecated and will be removed in 1.33.0.
+  ([#11978](https://github.com/cloudnative-pg/cloudnative-pg/pull/11978),
+  [#11990](https://github.com/cloudnative-pg/cloudnative-pg/pull/11990))
+
+  **Instances are bootstrapped by an init container, not a Job**: new primary
+  and replica instances (`initdb`, recovery, `pg_basebackup`, join, and snapshot
+  restore) are now bootstrapped by an init container of the instance Pod. The
+  operator no longer creates a separate `Job`, with its own Pod, for every new
+  instance, and no longer waits for it to complete. A stuck bootstrap is now
+  reported in the `Cluster` status with the phase `Cluster is unrecoverable and
+  needs manual intervention`. A replica that resumes a stalled bootstrap reports
+  the phase `Creating a new replica`, with an event. A Pod restored by a backup
+  tool together with its PVCs does not run the bootstrap again on its data.
+  Tooling that watches the bootstrap `Job`s must be updated.
+  ([#11319](https://github.com/cloudnative-pg/cloudnative-pg/pull/11319),
+  [#11549](https://github.com/cloudnative-pg/cloudnative-pg/pull/11549),
+  [#11608](https://github.com/cloudnative-pg/cloudnative-pg/pull/11608),
+  [#11801](https://github.com/cloudnative-pg/cloudnative-pg/pull/11801))
+
+  **Online volume snapshot backups no longer include the WAL volume**: an online
+  volume snapshot backup of a cluster with a dedicated WAL volume
+  (`.spec.walStorage`) now includes only `PGDATA` and the tablespaces, because
+  the recovery of an online backup needs the WAL archive in any case. The
+  restore of such a backup creates an empty WAL volume and fetches the WAL files
+  from the archive, so the recovery needs a `source` that points to a working
+  WAL archive. Cold backups still include the WAL volume. Existing backups are
+  not affected.
+  ([#11734](https://github.com/cloudnative-pg/cloudnative-pg/pull/11734))
+
+  **The status port always uses TLS**: all instances have used TLS to
+  communicate with the operator since 1.24, so the HTTP fallback has been
+  removed. This affects you only if some Pods were created by an operator older
+  than 1.24. In that unlikely case, run a manual rolling update of those Pods to
+  recreate them with a TLS-enabled status port. Contributed by @GellertBabel.
+  ([#11370](https://github.com/cloudnative-pg/cloudnative-pg/pull/11370),
+  [#11946](https://github.com/cloudnative-pg/cloudnative-pg/pull/11946))
+
+  **The `observed` value of `cnp_collector_sync_replicas` has a new meaning**:
+  it now counts the standbys attached to the primary in the `sync` or `quorum`
+  state, and no longer the number requested in `synchronous_standby_names`. With
+  quorum-based replication every attached candidate is counted, so `observed`
+  can be higher than `expected`. Alerts that compare the two with `!=` must use
+  `observed < expected`.
+  ([#11990](https://github.com/cloudnative-pg/cloudnative-pg/pull/11990))
+
+  **Default certificates use ECDSA P-384**: new clusters get the cluster CA, the
+  server, the streaming replication client, the operator-to-instance client and
+  the pooler certificates generated with ECDSA keys on the NIST P-384 curve,
+  signed with SHA-384, instead of P-256. Existing clusters are not rotated:
+  their keys are kept on renewal, and certificates issued from a P-256 CA
+  continue to be verified and renewed correctly. Certificates you provide, or
+  that cert-manager issues, are not affected. Moving an existing cluster to
+  P-384 replaces its CA and requires clients to trust the new one: follow the
+  upgrade notes.
+  ([#12112](https://github.com/cloudnative-pg/cloudnative-pg/pull/12112))
+
+  **Liveness probe has a short termination grace period by default**: the
+  `postgres` container now sets the `terminationGracePeriodSeconds` of its
+  liveness probe to a third of the primary lease duration, at least 1 second (5
+  seconds with the default timings), instead of the Pod grace period
+  (`.spec.stopDelay`, 1800 seconds by default). A stuck instance manager is now
+  killed quickly, so in a failover started by the operator it stops before a
+  replica is promoted. A value set in
+  `.spec.probes.liveness.terminationGracePeriodSeconds` takes precedence.
+  Clusters go through a one-time rolling update. Later, a change of
+  `.spec.primaryLease.leaseDurationSeconds` that changes this default also
+  triggers a rolling update.
+  ([#12117](https://github.com/cloudnative-pg/cloudnative-pg/pull/12117),
+  [#12146](https://github.com/cloudnative-pg/cloudnative-pg/pull/12146))
+
+  **`.spec.smartStopDelay` is removed**: the field only migrated clusters from
+  1.18, which has been EOL since June 2024. Manifests that still set it must
+  drop it. (CNP-9748)
+relnotes:
+- relnote: |
+    PostgreSQL 19 support
+  details: |
+    added support for PostgreSQL 19. The default operand image doesn't change, it
+    stays `18.7-standard-ubi9`.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/12166">#12166</a>
+  type: Feature
+  impact: High
+
+- relnote: |
+    Failover and switchover improvements based on the primary `Lease`
+  details: |
+    failover and switchover are more reliable and easier to follow. The changes
+    build on the primary `Lease` introduced in 1.30.0.
+
+    - *Failover:*
+
+        - Reduced the failover time when the primary is cut off from the network
+          but its replication connections stay open. The replicas now start timing
+          the primary `Lease` when the failover starts, not after the election.
+          ([#11798](https://github.com/cloudnative-pg/cloudnative-pg/pull/11798))
+        - Changed the primary isolation check to use the primary `Lease`. The time
+          an isolated primary takes to stop now depends on the
+          `.spec.primaryLease` timings, like the time a replica waits before it
+          promotes, and no longer on the liveness probe periods. A primary that
+          cannot renew its `Lease` first tries a fast shutdown, and uses an
+          immediate shutdown only if the fast one does not complete in time. The
+          remaining WAL can then reach the new primary when only the API server
+          was unreachable. A primary also stops when another instance reports that
+          the primary was replaced, even when the isolation check is disabled.
+          ([#11357](https://github.com/cloudnative-pg/cloudnative-pg/pull/11357),
+          [#11805](https://github.com/cloudnative-pg/cloudnative-pg/pull/11805),
+          [#11795](https://github.com/cloudnative-pg/cloudnative-pg/pull/11795))
+        - Added the detection of replicas that diverged from the timeline of the
+          primary. This can happen when the promoted replica is not the most
+          advanced one. A diverged replica is excluded from the read services, the
+          election, and the failover quorum. It is reported in the new
+          `divergedInstances` status field, the `ReplicasHealthy` condition, a
+          `ReplicaDiverged` event, and the `cnp_collector_replicas_diverged`
+          metric. The operator then fences the instance and drops its replication
+          slot on the primary. The instance stays fenced until its PVC is
+          replaced: rebuild the replica with `kubectl cnp destroy CLUSTER
+          INSTANCE`. Replica clusters do not report or fence diverged instances.
+          When the primary is lost and every active instance has diverged, no
+          primary can be elected: the new `NoPromotableInstance` condition says so
+          and names the primary and the diverged instances.
+          ([#11251](https://github.com/cloudnative-pg/cloudnative-pg/pull/11251),
+          [#12028](https://github.com/cloudnative-pg/cloudnative-pg/pull/12028))
+        - Fixed a failover started when all the Pods of a cluster are deleted at
+          once, which could elect a replica that was just recreated, possibly
+          without the last WAL of the primary. A pending failover is now canceled,
+          with a `FailoverCancelled` event, when no instance is ready and the Pod
+          of the current primary exists, so the primary starts again.
+          ([#11940](https://github.com/cloudnative-pg/cloudnative-pg/pull/11940))
+        - Fixed a failover that never completed when the operator picked another
+          replica to promote before the first one was promoted. The first replica
+          kept the primary `Lease`, so the second could not promote, and the
+          cluster had no primary until the first replica restarted.
+          ([#11677](https://github.com/cloudnative-pg/cloudnative-pg/pull/11677))
+        - Made the liveness probe fail, so that the kubelet restarts the
+          container, when the primary `Lease` loop stops working, for example
+          after a deadlock, or when PostgreSQL is still running
+          `.spec.immediateShutdownTimeout` seconds after an immediate shutdown
+          request. `.spec.immediateShutdownTimeout` is a new field, 30 seconds by
+          default.
+          ([#11358](https://github.com/cloudnative-pg/cloudnative-pg/pull/11358))
+    - *Switchover:*
+
+        - Made a switchover wait until the new primary has all the data that the
+          previous primary published on the `Lease`, in the
+          `k8s.enterprisedb.io/position` annotation (LSN, timeline, instance
+          state, and Pod). A candidate that is still receiving WAL, for example
+          from the archive, promotes as soon as it has all of it. The instance log
+          and a `PromotionHeldBack` event on the `Cluster` report the status and
+          the available options: wait, remove the `k8s.enterprisedb.io/position`
+          annotation from the `Lease` to promote without waiting (the replica then
+          promotes without the data that only the previous primary has), or cancel
+          the switchover (see the next item). Failovers, and cases where the
+          position is unknown, are not affected. The documentation lists when a
+          switchover promotes without this check.
+          ([#11885](https://github.com/cloudnative-pg/cloudnative-pg/pull/11885),
+          [#11932](https://github.com/cloudnative-pg/cloudnative-pg/pull/11932),
+          [#12087](https://github.com/cloudnative-pg/cloudnative-pg/pull/12087))
+        - `cnp` plugin: `kubectl cnp promote` now handles a switchover in
+          progress. It refuses to promote an instance other than the target, and
+          promoting the current primary requires `--force`, which cancels the
+          switchover and returns to the current primary.
+          ([#11956](https://github.com/cloudnative-pg/cloudnative-pg/pull/11956),
+          [#12040](https://github.com/cloudnative-pg/cloudnative-pg/pull/12040),
+          [#12067](https://github.com/cloudnative-pg/cloudnative-pg/pull/12067))
+  jira:
+  addresses:
+  type: Feature
+  impact: High
+
+- relnote: |
+    Export logs via OpenTelemetry
+  details: |
+    the operator, the instance manager, and the PgBouncer instance manager can now
+    send their logs via OTLP (gRPC or HTTP, with TLS and headers) directly to an
+    OpenTelemetry collector. The export is enabled with the standard `OTEL_*`
+    environment variables. They are read from the operator `Deployment`, from the
+    `env` and `envFrom` of a `Cluster` (so each cluster can use its own
+    collector), and from the Pod template of a `Pooler`. PostgreSQL and PGAudit
+    records are exported as structured attributes. The configured log level
+    applies, and the standard output is unchanged. The export never slows down
+    PostgreSQL: records that the collector cannot receive in time are dropped.
+    Pending records are flushed for up to 5 seconds when a process exits. A
+    rotated client certificate is used from the next connection.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11783">#11783</a>, <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/12042">#12042</a>
+  type: Feature
+  impact: High
+
+- relnote: |
+    In-place resource resizing of instance Pods
+  details: |
+    a new `.spec.resourcesUpdateStrategy` field accepts `recreate` (the default)
+    or `inPlace`. With `inPlace`, when only the container resources of a running
+    Pod change, the operator resizes the Pod and does not delete it. Nothing
+    restarts, and the primary needs no switchover. The Pod is recreated when the
+    change cannot be applied in place. `inPlace` requires Kubernetes 1.33 or
+    later, and the `patch` verb on `pods/resize` for the operator. Without it,
+    every change of the resources is applied with a rolling update. Check it if
+    the operator RBAC comes from a Helm chart or from manifests you manage.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11116">#11116</a>
+  type: Feature
+  impact: High
+
+- relnote: |
+    Failure domain-aware synchronous replication
+  details: |
+    added the mutually exclusive `podFailureDomainKeys` and
+    `nodeFailureDomainKeys` options to `.spec.postgresql.synchronous`. They
+    restrict the selection of synchronous standbys to instances in a failure
+    domain (such as an availability zone) different from the one of the primary.
+    An outage of a single zone can then no longer stop the primary and all its
+    synchronous replicas at once. The constraint applies only when it can be fully
+    satisfied. Otherwise the operator uses the regular selection. The new
+    `SyncReplicationTopologySatisfied` condition reports whether the constraint is
+    met, and `kubectl cnp status` groups the instances by failure domain.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11144">#11144</a>
+  type: Feature
+  impact: High
+
+- relnote: |
+    Generated passwords for declarative roles
+  details: |
+    a `DatabaseRole` can now include a `password` stanza, so that the operator
+    generates the password and no existing `Secret` is required. The password is
+    stored in a `kubernetes.io/basic-auth` `Secret` (named
+    `<databaserole-name>-password` by default), with configurable generation
+    criteria, and with `duration` and `renewBefore` for automatic rotation. On a
+    `DatabaseRole`, the `passwordSecret` and `disablePassword` fields still work
+    but are deprecated in favor of the `password` stanza. A role cannot use both.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11337">#11337</a>
+  type: Feature
+  impact: High
+
+- relnote: |
+    Database privileges in the `Database` resource
+  details: |
+    a new `.spec.permissions` stanza declaratively grants and revokes the
+    `CONNECT`, `CREATE`, and `TEMPORARY` privileges on a database. You no longer
+    need to run SQL scripts after the database is created. You can also revoke
+    `CONNECT` from `public` on an existing database and grant it to specific
+    roles. The operator reads the current privileges, runs a `GRANT` or `REVOKE`
+    only when needed, and reports the outcome in the status.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11906">#11906</a>
+  type: Feature
+  impact: High
+
+- relnote: |
+    Schema privileges in the `Database` resource
+  details: |
+    schema entries in the `Database` CRD accept a new `permissions` field to
+    declaratively grant or revoke the `USAGE` and `CREATE` privileges on a schema,
+    in addition to the existing `owner` and `ensure` management. Contributed by
+    @BRGOVIND.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/10910">#10910</a>
+  type: Feature
+  impact: High
+
+- relnote: |
+    Added an admission webhook warning when a multi-instance cluster has no
+    synchronous replication configured.
+  details: |
+    It explains the durability trade-off of asynchronous replication.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11148">#11148</a>
+  type: Enhancement
+  impact: High
+
+- relnote: |
+    Added `.spec.bootstrap.pg_basebackup.additionalArgs` to append custom
+    arguments (for example `--max-rate` or `--checkpoint`) to the `pg_basebackup`
+    command built by the operator.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11595">#11595</a>
+  type: Enhancement
+  impact: High
+
+- relnote: |
+    Added `.spec.bootstrap.pg_basebackup.tablespaceMapping` to clone a source
+    instance whose tablespaces are not in the EDB Postgres for Kubernetes
+    location.
+  details: |
+    It maps each tablespace declared in `.spec.tablespaces` to its source path.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11649">#11649</a>
+  type: Enhancement
+  impact: High
+
+- relnote: |
+    Added optional `duration` and `renewBefore` fields to the `clientCertificate`
+    stanza of a `DatabaseRole`.
+  details: |
+    Each role can now have its own certificate lifetime and renewal window,
+    different from the operator-wide `CERTIFICATE_DURATION` and
+    `EXPIRING_CHECK_THRESHOLD` values.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11342">#11342</a>
+  type: Enhancement
+  impact: High
+
+- relnote: |
+    Added a set of editor roles for automation: `postgresql-operator-editor-role`,
+    an aggregate role for the namespaced resources, plus the `ImageCatalog`,
+    `ClusterImageCatalog`, and `DatabaseRole` editor roles.
+  details: |
+    The documentation explains the opt-in aggregation into the built-in `edit` and
+    `admin` roles. Write access to a `Cluster`, a `Pooler` or a `DatabaseRole` is
+    equivalent to PostgreSQL superuser access, so bind these roles only to trusted
+    automation.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11784">#11784</a>
+  type: Enhancement
+  impact: High
+
+- relnote: |
+    Added the `postgresql-operator-viewer-role` `ClusterRole`, with read-only
+    access to the EDB Postgres for Kubernetes, Barman Cloud, and Klio API groups,
+    and documented read-only DBA personas with sample `RoleBinding`s.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11684">#11684</a>
+  type: Enhancement
+  impact: High
+
+- relnote: |
+    Added an admission webhook warning for values of the
+    `k8s.enterprisedb.io/skipEmptyWalArchiveCheck` annotation other than `enabled`
+    or `disabled`, which were silently ignored.
+  details: |
+    Contributed by @ManasBhole.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11968">#11968</a>
+  type: Enhancement
+  impact: High
+
+- relnote: |
+    `kubectl cnp status` now shows readable labels for the `Instance Sidecar
+    Injection`, `Instance Job Sidecar Injection` and `Metrics` plugin
+    capabilities, instead of the raw enumeration names.
+  jira:
+  component: CNP plugin
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/12140">#12140</a>
+  type: Enhancement
+  impact: High
+
+- relnote: |
+    `kubectl cnp promote` now refuses an instance whose Pod is not ready, with or
+    without `--force`, when no switchover or failover is in progress.
+  details: |
+    Before, a switchover to such an instance left the cluster without a primary,
+    for example with the previous primary of a switchover that has just completed.
+  jira:
+  component: CNP plugin
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/12066">#12066</a>
+  type: Enhancement
+  impact: High
+
+- relnote: |
+    `GHSA-725c-v6f3-3fwv`: password verifiers kept out of the logs
+  details: |
+    fixed `bootstrap.initdb.import` of type `monolith` with a non-empty `roles`
+    list, which wrote the PostgreSQL password verifiers (SCRAM-SHA-256 or md5) of
+    all the user-created roles of the source, selected or not, to the logs of the
+    import. The import no longer logs them and runs the statements that carry a
+    password with PostgreSQL logging suppressed. That suppression, also used for
+    managed roles, `DatabaseRole` resources and the passwords sourced from
+    Secrets, now covers duration, sampled and parse tree logging too. If such an
+    import ran on an affected version and its logs were retained, change the
+    passwords of all the source roles that have one, and of the imported roles on
+    the destination, and purge the logs.
+  jira:
+  addresses: <a href="https://github.com/EnterpriseDB/cloud-native-postgres/security/advisories/GHSA-725c-v6f3-3fwv">GHSA-725c-v6f3-3fwv</a>
+  type: Security
+  impact: High
+
+- relnote: |
+    Documented that a user who can write `DatabaseRole` objects can make the
+    instance `ServiceAccount` read any `Secret` of the namespace whose name they
+    know, through `password.secret`.
+  details: |
+    Give write access to `DatabaseRole` only to users who are allowed to read
+    those `Secret`s.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/12010">#12010</a>
+  type: Security
+  impact: High
+
+- relnote: |
+    Hardened the `Pooler` configuration: newlines and `NUL` bytes in
+    `.spec.pgbouncer.authQuery`, in the `auth_user` name and in the names of
+    `.spec.pgbouncer.parameters` can no longer inject settings into
+    `pgbouncer.ini`.
+  details: |
+    A parameter name that cannot be a valid setting now makes the PgBouncer
+    configuration fail to build, instead of being written to the file. The webhook
+    already rejects names that are not allowed.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/12011">#12011</a>
+  type: Security
+  impact: High
+
+- relnote: |
+    Fixed an endless rollout loop, and backups that never started, when an
+    admission webhook rewrites the container images of instance Pods, for example
+    to use a registry mirror.
+  details: |
+    An image changed directly on a running Pod no longer triggers a rollout.
+    Contributed by @Vince-Chenal.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/12012">#12012</a>
+  type: Bug Fix
+  impact: High
+
+- relnote: |
+    Fixed instances stuck forever with a provisioned PVC and no Pod.
+  details: |
+    This could happen to any instance, not only to the first primary, when the
+    operator was interrupted during the bootstrap.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11142">#11142</a>
+  type: Bug Fix
+  impact: High
+
+- relnote: |
+    Fixed an instance shutdown that could hang for up to `.spec.stopDelay`.
+  details: |
+    A `postmaster.pid` left by a previous container can contain the PID of a live
+    process that is not PostgreSQL, and the shutdown signaled that process and
+    waited for it.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11992">#11992</a>
+  type: Bug Fix
+  impact: High
+
+- relnote: |
+    Fixed the `min` and `max` values of the `cnp_collector_sync_replicas` metric,
+    which were reported as 0 for clusters configured through
+    `.spec.postgresql.synchronous`.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11979">#11979</a>
+  type: Bug Fix
+  impact: High
+
+- relnote: |
+    Fixed major upgrades failing with `undefined symbol` when an extension
+    library, for example GEOS with PostGIS, exists in both the source and the
+    target version.
+  details: |
+    The target-version libraries now take precedence. Contributed by @mbiagetti.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11286">#11286</a>
+  type: Bug Fix
+  impact: High
+
+- relnote: |
+    Fixed failover logical replication slots left on a former primary after a
+    switchover or failover, which stopped the slot sync worker and retained WAL.
+  details: |
+    The operator now drops them on replicas, so PostgreSQL recreates them
+    (PostgreSQL 17 or later, with `synchronizeLogicalDecoding`). Contributed by
+    @jmealo.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/9998">#9998</a>
+  type: Bug Fix
+  impact: High
+
+- relnote: |
+    Fixed `kubectl wait --for=condition=Ready` succeeding right after a spec
+    change, before the operator had processed it.
+  details: |
+    The `Ready` condition of a `Cluster` now sets `observedGeneration`.
+    Contributed by @GellertBabel.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/11560">#11560</a>
+  type: Bug Fix
+  impact: High
+
+- relnote: |
+    Fixed the failover quorum allowing a failover that could lose acknowledged
+    transactions.
+  details: |
+    The `FailoverQuorum` status was published before the synchronous standbys had
+    caught up with the primary, for example after a promotion. It now stays empty,
+    so no failover is allowed, until enough standbys have flushed the current WAL
+    position.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/12023">#12023</a>
+  type: Bug Fix
+  impact: High
+
+- relnote: |
+    Fixed a failover being denied after a standby restarts, when failover quorum
+    is enabled.
+  details: |
+    The restart emptied the `FailoverQuorum` status, although the synchronous
+    standbys were the same, and the operator allows no failover while it is empty.
+    A primary that failed in that window was not replaced.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/12123">#12123</a>, <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/12154">#12154</a>
+  type: Bug Fix
+  impact: High
+
+- relnote: |
+    Fixed reconciliation stopping with `unrecognized configuration parameter` when
+    `failoverQuorum` is enabled, `dataDurability` is `preferred` and no replica is
+    healthy, which prevented the creation of the replica slot and the replica from
+    starting.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/12039">#12039</a>
+  type: Bug Fix
+  impact: High
+
+- relnote: |
+    Fixed the validation of `standbyNamesPre` and `standbyNamesPost`: the webhook
+    now rejects the `*` entry when failover quorum is enabled, as the operator
+    cannot evaluate the quorum rule and a failover could lose acknowledged
+    transactions.
+  details: |
+    Existing clusters get a warning.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/12063">#12063</a>
+  type: Bug Fix
+  impact: High
+
+- relnote: |
+    Fixed the server, replication and pooler certificates staying signed by the
+    previous CA after the CA of the cluster is replaced, for example when its
+    secret is deleted.
+  details: |
+    The cluster looked healthy until the operator restarted, and then the operator
+    could no longer read the status of the instances. The certificates are now
+    renewed when the CA changes. The certificate of the operator webhook is
+    renewed in the same way when the operator CA is replaced.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/12118">#12118</a>
+  type: Bug Fix
+  impact: High
+
+- relnote: |
+    Fixed the `kubectl cnp` help examples of `fio`, `pgadmin4` and `pgbench`,
+    which used the binary name `kubectl-cnp` and the old `pgadmin` command name.
+  details: |
+    Contributed by @Utkarsh-sharma47.
+  jira:
+  addresses: <a href="https://github.com/cloudnative-pg/cloudnative-pg/pull/10944">#10944</a>
+  type: Bug Fix
+  impact: High
+
