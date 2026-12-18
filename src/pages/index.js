@@ -234,7 +234,7 @@ const Page = () => {
               <BannerCardLink to="/edb-postgres-ai/latest/hybrid-manager/analytics/">
                 Analytics
               </BannerCardLink>
-              <BannerCardLink to="/edb-postgres-ai/latest/hybrid-manager/using_hybrid_manager/migration">
+              <BannerCardLink to="/edb-postgres-ai/1.4/hybrid-manager/using_hybrid_manager/migration">
                 Migrations
               </BannerCardLink>
             </BannerSubCard>
@@ -446,7 +446,7 @@ const Page = () => {
               Replication Server
             </BannerWideLink>
 
-            <BannerWideLink to="/edb-postgres-ai/latest/hybrid-manager/using_hybrid_manager/migration/">
+            <BannerWideLink to="/edb-postgres-ai/1.4/hybrid-manager/using_hybrid_manager/migration/">
               Data Migration Service
             </BannerWideLink>
 
