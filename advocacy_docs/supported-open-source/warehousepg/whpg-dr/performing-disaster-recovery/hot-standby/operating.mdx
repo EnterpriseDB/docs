@@ -7,7 +7,7 @@ deepToC: true
 
 Keep your hot standby healthy and ready to serve queries or be promoted. Monitor the replica, tune recovery conflicts, handle changes on the primary, upgrade WarehousePG, and retire the replica when you no longer need it.
 
-Run every replica command on the DR coordinator. Only `whpg-dr estimate-defer` runs on the primary cluster. Commands that change state take the cluster lock, so only one runs at a time. All replica commands accept `--dry-run`, which prints the plan and changes nothing, and `--yes`, which skips confirmations.
+Run every replica command on the DR coordinator. Only `whpg-dr estimate-defer` runs on the primary cluster. Commands that change state take the cluster lock, so only one runs at a time. All replica commands except `replica status` accept `--dry-run`, which prints the plan and changes nothing, and `--yes`, which skips confirmations.
 
 ## Monitoring with replica status
 
@@ -156,14 +156,14 @@ Those releases didn't record the primary's capacity settings or WarehousePG vers
 
 `--yes` answers the question. `replica step --cron` doesn't ask.
 
-To record the values, upgrade `whpg-dr` on the primary cluster, and then run `whpg-dr create-restore-point <cluster_name>`. The new restore point carries its own record. Enable the replica at the new restore point, or step to it. You don't need a new base backup: a restore point on an old base backup is checked in full, as long as the WAL between them is in the repository. A backup also records the values, and it refreshes the record that the repository keeps for the whole cluster. The repository-wide record covers earlier restore points that don't have their own, with the values as they were at the time of the backup.
+To record the values, upgrade `whpg-dr` on the primary cluster, and then run `whpg-dr create-restore-point <cluster_name>`. The new restore point carries its own record. Enable the replica at the new restore point, or step to it. You don't need a new base backup: a restore point on an old base backup is checked in full, as long as the WAL between them is in the repository. A backup also records the values, and it refreshes the record that the repository keeps for the whole cluster. For the capacity check, that repository-wide record also covers earlier restore points that don't have their own, with the values as they were at the time of the backup. The version check uses only the restore point's own record.
 
 ## Using WarehousePG commands on the replica
 
 Run WarehousePG commands on the replica without interfering with `whpg-dr`. On WarehousePG 7.7.0 and later, [`gpconfig`](/warehousepg/latest/ref_guide/utility_guide/reference/gpconfig/), `gpstop`, and `gpstart` recognize a read replica and act only on the replica's hosts. Follow these guidelines:
 
 - Run `gpconfig`, `gpstop`, and `gpstart` on the DR coordinator. Set `COORDINATOR_DATA_DIRECTORY` to the DR coordinator's data directory, and `PGUSER` to the `pg_user` value in your [restore configuration](../../reference/configuration#restore-configuration-yaml), which defaults to `ssh_user`.
-- To stop and start the replica, use [`replica stop` and `replica start`](#stopping-and-starting-the-replica) and not `gpstop` and `gpstart`, so that `whpg-dr` knows whether the replica is stopped. Use `gpstop -u` to reload configuration after a change.
+- To stop and start the replica, use [`replica stop` and `replica start`](#stopping-and-starting-the-replica) and not `gpstop` and `gpstart`. `gpstop` and `gpstart` work on a replica, but `gpstart` only starts the coordinator and segment instances. `replica start` also checks each host's replica configuration, waits until every host is paused at the anchor, and runs a test query before it reports the replica as serving. Use `gpstop -u` to reload configuration after a change.
 - Wait for any running `whpg-dr` command to finish before you run `gpconfig`, `gpstop`, or `gpstart`. Unlike `whpg-dr` commands, they don't take the cluster lock that prevents two operations from changing the replica at the same time.
 
 Commands that read `gp_segment_configuration`, such as `gpstate` and `gpdeletesystem`, don't run on a replica. They fail with a message that starts `This is a whpg-dr read replica`. After you promote the cluster, all WarehousePG commands work normally.
@@ -229,6 +229,9 @@ Run `replica disable` before you reuse the host and port of a replica host for a
 
 - A step is pending. Finish the step, or use `--force` to abandon it. After you abandon a step, only a full restore followed by `replica enable` brings the replica back.
 - `disable` can't read the state of every host. With `--force`, it skips a host that can't be reached over SSH, such as a host that's lost for good, and retires the remaining hosts. To replace the lost host, [rebuild the replica](#rebuilding-the-replica) on other hosts, and run `whpg-dr configure restore` with the replacement hosts before the full restore.
+- A host has no complete database cluster in its data directory. With `--force`, `disable` skips such a host only when you abandon a pending step, because the full restore that follows rebuilds it. Without a pending step, the command fails.
+
+`replica disable` also works after a [timeline fork](#handling-a-timeline-fork). After you disable the replica, don't promote the cluster or run `restore --delta` on it, because it would follow the new timeline.
 
 If the skipped host is the coordinator and it comes back, delete `whpg_replica.conf` and `whpg_dr_topology` from its data directory before anything starts it again. If `disable` is interrupted, run it again to finish, with `--force` if you were abandoning a step.
 
