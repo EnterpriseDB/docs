@@ -112,7 +112,9 @@ WarehousePG 7.7.0 includes the fix for [CVE-2026-6460](https://nvd.nist.gov/vuln
 -   `DROP OWNED BY` no longer removes a role from a row security policy on a table the current user doesn't own, for [CVE-2026-116311](https://nvd.nist.gov/vuln/detail/CVE-2026-116311).
 -   `pg_dump --format=tar` now protects `restore.sql` with a generated `\restrict` key and accepts `--restrict-key`, for [CVE-2026-116330](https://nvd.nist.gov/vuln/detail/CVE-2026-116330).
 -   `pg_restore` now validates the archives it reads, for [CVE-2026-116314](https://nvd.nist.gov/vuln/detail/CVE-2026-116314).
--   Tightened the privilege checks on external table locations. They now cover every URI of the list, all URIs must use the same protocol, and the checks also run in utility mode. An empty `location_uris` option is rejected.
+-   Fixed a way for a role that isn't a superuser to read files on the segment hosts through an external table. The privilege check on `location_uris` looked only at the first URI of the list. It now checks every URI, and all URIs of a list must use the same protocol, for [CVE-2026-154404](https://nvd.nist.gov/vuln/detail/CVE-2026-154404).
+-   Fixed a way for a role that isn't a superuser to skip the external table privilege checks in a utility-mode session and read files on the segment hosts. The checks now run in utility mode too, for [CVE-2026-155722](https://nvd.nist.gov/vuln/detail/CVE-2026-155722).
+-   Fixed a coordinator crash, which restarts every session in the cluster, that a role that isn't a superuser could cause with a `gp_exttable_fdw` foreign server, user mapping, or external table that has no location list. An empty `location_uris` option is now rejected, for [CVE-2026-154405](https://nvd.nist.gov/vuln/detail/CVE-2026-154405).
 -   `allow_segment_DML` can now be set only by superusers, and functions that run on a segment can no longer run utility statements other than `SET`, `SHOW`, `DO`, and `CALL`.
 -   Hardened `gp_hyperloglog_in()`, `pglz` decompression, and `aocsvpinfo_decode()` against corrupt input that crashed the backend.
 -   `optimizer_search_strategy_path` can now be set only by superusers. The parameter names a file on the server from which ORCA loads its search stages, and ordinary roles can no longer set it with `SET`, `set_config()`, `ALTER ROLE ... SET`, or the `SET` clause of a function.
@@ -128,6 +130,7 @@ The other behavior changes in this release are described in the [Bug fixes](#bug
 -   **Bitmap indexes.** A bitmap index on a segment that went through crash recovery, or was promoted from a mirror, under an earlier WarehousePG 7 release can have lost rows. To find one, compare the row counts of a bitmap scan and a sequential scan. Run `REINDEX` on an affected index.
 -   **`gp_interconnect_proxy_addresses` validation.** [`gp_interconnect_proxy_addresses`](../ref_guide/config_params/guc-list.mdx#gp_interconnect_proxy_addresses) is now validated when it is set and at server start. A value that the proxy only partly read before, such as one with a blank before a comma, now stops the server from starting. Check the value before you upgrade. See [Setting the interconnect proxy addresses](../admin_guide/managing/proxy-ic.mdx#set_proxy_address) for the format.
 -   **Stricter checks on segments and external tables.** Only superusers can set `allow_segment_DML`, and functions on a segment can't run utility statements other than `SET`, `SHOW`, `DO`, and `CALL`. A correlated subquery on a coordinator-only relation that runs on a segment now fails instead of returning no rows. External tables need a non-empty `location_uris` list, one protocol for all URIs, and the privilege for every URI.
+-   **Audit existing external tables after the upgrade.** The fixes for [CVE-2026-154404](https://nvd.nist.gov/vuln/detail/CVE-2026-154404) and [CVE-2026-155722](https://nvd.nist.gov/vuln/detail/CVE-2026-155722) check `location_uris` when an external table is created or altered, not when it's read. An external table created before the upgrade keeps working, even if these checks would now reject its location list. Right after the upgrade, run the [audit query](#auditing-external-tables-after-the-upgrade) in every database. Drop any table that it reports as likely exploited, and any table that it reports for review if you didn't transfer its ownership on purpose. Treat the files that such a table points to as read by its owner. If they include secrets, such as the TLS private key (`server.key`), replace them. Then review that role.
 -   **`optimizer_search_strategy_path` values stored before the upgrade.** Only superusers can now set `optimizer_search_strategy_path`, but a value that was stored for a role or a database with `ALTER ROLE ... SET` or `ALTER DATABASE ... SET` before the upgrade is still applied when a session starts. After the upgrade, list the stored values as a superuser, in any database:
 
     ```sql
@@ -151,3 +154,83 @@ The other behavior changes in this release are described in the [Bug fixes](#bug
 -   **xerces-c 3.2.5 or later.** The `warehouse-pg-7` package now requires xerces-c 3.2.5 or later, the XML library that ORCA uses. Earlier versions of the library have CVE-2018-1311 and CVE-2024-23807. Install a current xerces-c before you upgrade the package.
 -   **Locks.** Statements that create or rewrite relations hold one to three more locks per partition. On a cluster with very many partitions, raise `max_locks_per_transaction` if you see `out of shared memory`.
 -   **Background workers.** A background worker that connects to a database on a segment needs the [`BGWORKER_WHPG_UTILITY_MODE`](../ref_guide/extensions/bgworker.mdx) flag. Without it, the connection was refused before as well; the worker now fails with an error that names it.
+
+## Auditing external tables after the upgrade
+
+WarehousePG 7.7.0 checks the `location_uris` option of an external table when you create or alter the table, but not when you read it. An external table that a role created before the upgrade keeps working, even if the checks of [CVE-2026-154404](https://nvd.nist.gov/vuln/detail/CVE-2026-154404) and [CVE-2026-155722](https://nvd.nist.gov/vuln/detail/CVE-2026-155722) would now reject its location list. A directory in a `file://` location also picks up files that are created later, so run the audit right after the upgrade.
+
+As a superuser, run the following query in every database to find external tables whose location list a role that isn't a superuser couldn't create now:
+
+```sql
+-- Find external tables whose location list a non-superuser could not have
+-- created with the fixed validator. Run in every database.
+WITH ext AS (
+    SELECT c.oid AS relid,
+           c.relowner,
+           substring(opt FROM '^location_uris=(.*)$') AS uris
+      FROM pg_foreign_table ft
+      JOIN pg_foreign_server s ON s.oid = ft.ftserver
+      JOIN pg_class c ON c.oid = ft.ftrelid
+     CROSS JOIN LATERAL unnest(ft.ftoptions) AS opt
+     WHERE s.srvname = 'gp_exttable_server'
+       AND opt LIKE 'location_uris=%'
+),
+uri AS (
+    SELECT e.relid, e.relowner,
+           lower(substring(u FROM '^([^:/|]+)://')) AS scheme
+      FROM ext e
+     CROSS JOIN LATERAL regexp_split_to_table(e.uris, '(?<!\\)\|') AS u
+),
+per_table AS (
+    SELECT u.relid, u.relowner,
+           array_agg(DISTINCT u.scheme ORDER BY u.scheme) AS schemes,
+           count(DISTINCT CASE WHEN u.scheme IN ('file', 'http', 'gpfdist', 'gpfdists')
+                               THEN u.scheme ELSE 'custom' END) AS n_kinds,
+           bool_or(u.scheme = 'file') AS has_file,
+           bool_or(p.oid IS NOT NULL
+                   AND p.ptcowner <> u.relowner
+                   AND NOT EXISTS (SELECT 1 FROM aclexplode(p.ptcacl) a
+                                    WHERE (a.grantee = 0 OR pg_has_role(u.relowner, a.grantee, 'MEMBER'))
+                                      AND a.privilege_type IN ('SELECT', 'INSERT'))) AS custom_without_privilege
+      FROM uri u
+      LEFT JOIN pg_extprotocol p ON p.ptcname = u.scheme
+     GROUP BY u.relid, u.relowner
+)
+SELECT t.relid::regclass AS external_table,
+       pg_get_userbyid(t.relowner) AS owner,
+       r.rolsuper AS owner_is_superuser,
+       t.schemes,
+       CASE
+         WHEN NOT r.rolsuper AND t.has_file AND t.n_kinds > 1
+           THEN '1 likely exploited: file URI mixed into a list owned by a non-superuser'
+         WHEN NOT r.rolsuper AND t.custom_without_privilege
+           THEN '1 likely exploited: custom protocol the owner has no privilege on'
+         WHEN NOT r.rolsuper AND t.has_file
+           THEN '2 review: file URIs owned by a non-superuser (ownership transferred?)'
+         WHEN t.n_kinds > 1
+           THEN '3 mixed protocols, no longer accepted by ALTER'
+       END AS finding
+  FROM per_table t
+  JOIN pg_roles r ON r.oid = t.relowner
+ WHERE (NOT r.rolsuper AND (t.has_file OR t.custom_without_privilege))
+    OR t.n_kinds > 1
+ ORDER BY finding, external_table;
+```
+
+To run the query in every database, save it as `audit_external_table_uris.sql` and run the following commands:
+
+```bash
+psql -X -At -d postgres -c "select datname from pg_database where datallowconn" |
+while IFS= read -r d; do
+  echo "== $d"
+  psql -X -d "dbname='$(printf %s "$d" | sed "s/[\\\\']/\\\\&/g")'" -f audit_external_table_uris.sql
+done
+```
+
+The `finding` column classifies each table as follows:
+
+| Finding            | Meaning                                                                                                                                                                                                                                                                                                                                           | Action                                                                                                                                                                 |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1 likely exploited | A role that isn't a superuser owns a list that mixes a `file` URI with another protocol, or that uses a custom protocol the owner has no privilege on. Role membership counts.                                                                                                                                                                    | Drop the table. Treat the files it points to as read by that role. If they include secrets, such as the TLS private key (`server.key`), replace them. Review the role. |
+| 2 review           | A role that isn't a superuser owns a list that has only `file` URIs. That's expected if a superuser created the table and then transferred it to that role. A table whose owner changed its location in a utility-mode session before the upgrade ([CVE-2026-155722](https://nvd.nist.gov/vuln/detail/CVE-2026-155722)) is reported the same way. | Confirm that the ownership transfer was intended. If it wasn't, handle the table as finding 1.                                                                         |
+| 3 mixed protocols  | A list mixes protocols, whichever role owns it, a superuser included.                                                                                                                                                                                                                                                                             | WarehousePG no longer supports such a list, and `ALTER FOREIGN TABLE ... OPTIONS` fails on it. Replace it with one table for each protocol.                            |
