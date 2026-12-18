@@ -48,6 +48,8 @@ SELECT aidb.create_semantic_kb(
 
 Lists every semantic KB with its model, schemas, and processing mode. The `plugin_name` column holds the name of the KB's managed [agent plugin](../agents/plugins#managing-a-semantic-kb-plugin), `semkb_<kb_name>`. It's `NULL` until AIDB has published the plugin and all three of its tools.
 
+The `rerank_model` and `rerank_candidates` columns show the [reranking](#aidbupdate_semantic_kb_reranker) settings. `rerank_model` is `NULL` when reranking is off.
+
 #### Example
 
 ```sql
@@ -70,6 +72,66 @@ Re-crawls a KB's schemas from scratch to pick up structural changes, and republi
 
 ```sql
 SELECT aidb.refresh_semantic_kb('analytics_kb');
+```
+
+---
+
+### `aidb.update_semantic_kb_reranker`
+
+Turns on reranking for a semantic KB, or changes its settings. With reranking on, `aidb.semantic_kb_search()` scores its fused results with a reranking model and orders them by that score. Reranking is off by default.
+
+Before it stores the model, the function scores one short pair with it. The call fails, and the settings stay the same, if the model doesn't exist, isn't a reranking model, or you don't have `USAGE` on its credential. Each search calls the reranker as the searching role, so every role that searches the KB needs `USAGE` on the model's credential.
+
+You must be a member of the KB's owner role. The function isn't an agent tool.
+
+#### Parameters
+
+| Parameter    | Type | Default | Description                                                                                                       |
+| ------------ | ---- | ------- | ----------------------------------------------------------------------------------------------------------------- |
+| `model`      | TEXT | `NULL`  | A registered reranking model, such as one that uses the `nim_reranking`, `hf_tei_reranking`, or `llamacpp_reranking` provider. `NULL` keeps the current model. |
+| `candidates` | INT  | `NULL`  | How many fused rows the model scores, from 1 to 1000. `NULL` keeps the current value. A new KB has `60`.          |
+| `kb_name`    | TEXT | `NULL`  | The KB to change. Omit when only one KB exists.                                                                    |
+
+Pass at least one of `model` and `candidates`.
+
+#### Returns
+
+A `JSONB` object with `previous` and `current`, each with `model` and `candidates`. Each call writes one record to the [audit log](../semantic-knowledge-bases/auditing).
+
+#### Example
+
+```sql
+SELECT aidb.update_semantic_kb_reranker('kb_reranker', 60, 'analytics_kb');
+```
+
+To change the number of candidates and keep the model:
+
+```sql
+SELECT aidb.update_semantic_kb_reranker(candidates => 40, kb_name => 'analytics_kb');
+```
+
+---
+
+### `aidb.remove_semantic_kb_reranker`
+
+Turns off reranking for a semantic KB. Searches return the fused order and score again. The function keeps the `candidates` value, so the next `aidb.update_semantic_kb_reranker()` call with a model uses it again. Removing a reranker that isn't set doesn't raise an error.
+
+You must be a member of the KB's owner role. The function isn't an agent tool.
+
+#### Parameters
+
+| Parameter | Type | Default | Description                                      |
+| --------- | ---- | ------- | ------------------------------------------------ |
+| `kb_name` | TEXT | `NULL`  | The KB to change. Omit when only one KB exists.  |
+
+#### Returns
+
+A `JSONB` object with `previous` and `current`. Each call writes one record to the [audit log](../semantic-knowledge-bases/auditing).
+
+#### Example
+
+```sql
+SELECT aidb.remove_semantic_kb_reranker('analytics_kb');
 ```
 
 ---
@@ -198,7 +260,7 @@ The composite entry point: runs the per-source ranked searches (schema metadata,
 | ------------------- | ------------------ | ------- | ------------------------------------------------------------------------------------------------------- |
 | `query_text`        | TEXT               | —       | The natural-language query.                                                                            |
 | `kb_name`           | TEXT               | `NULL`  | The KB to search. Omit to target the single KB when only one exists.                                    |
-| `top_k`             | INT                | `10`    | Number of ranked rows to return.                                                                        |
+| `top_k`             | INT                | `10`    | Number of ranked rows to return. With reranking on, a search returns at most the KB's `rerank_candidates` rows and raises a notice when `top_k` is larger. |
 | `sources`           | TEXT[]             | `NULL`  | Sources to search: `schema`, `alias`, `relationship`, `history`, `concept`. Omit for all.                          |
 | `entity_types`      | TEXT[]             | `NULL`  | Entity types to include: `Table`, `View`, `Column`, `Alias`, `Relationship`, `Query`. Omit for all.      |
 | `rrf_k`             | INT                | `60`    | Rank-fusion damping constant.                                                                            |
@@ -217,9 +279,9 @@ The composite entry point: runs the per-source ranked searches (schema metadata,
 | `object_ref`    | A qualified reference to the matched object. Populated for `relationship` rows, and for `history` rows, where it lists the tables the stored statement reads. Schema rows identify themselves through `schema_name`, `relation_name`, and `column_name`. |
 | `definition`    | The structural definition that was embedded.               |
 | `comment`       | The `COMMENT ON` text for the entity, if any.               |
-| `score`         | The fused RRF score: `1 / (rrf_k + rank_within_source)`. Rows from different sources can tie — see [Tuning results](../semantic-knowledge-bases/searching#tuning-results). |
+| `score`         | The fused RRF score: `1 / (rrf_k + rank_within_source)`. Rows from different sources can tie — see [Tuning results](../semantic-knowledge-bases/searching#tuning-results). With reranking on, the reranker's score, on the model's own scale. |
 | `rank`          | The 1-based rank within the fused result set.               |
-| `components`    | JSONB detail of the per-source scores that fed the fusion.  |
+| `components`    | JSONB detail of the per-source scores that fed the fusion. With reranking on, it also has `rerank`, the reranker's score rounded to six decimals. |
 
 #### Example
 

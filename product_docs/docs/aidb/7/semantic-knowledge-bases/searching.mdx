@@ -102,6 +102,42 @@ This is the most direct way to leverage documentation you've already written int
 - `top_k` / `offset` page through results.
 - `entity_types` narrows to the kinds you care about, such as `ARRAY['Column']`, when you're hunting for a specific field.
 
+## Reranking results
+
+A semantic KB can use a reranking model to reorder the results of `semantic_kb_search()`. The model scores each fused result against the query, using the result's `definition` and `comment`, and the search orders the results by that score. Reranking is off by default. It can rank the relevant tables and columns higher, but the model scores every candidate on each search, so searches are slower.
+
+The following example registers Qwen3-Reranker-0.6B as a local model and turns on reranking for `analytics_kb`. The `instruction` tells the model that the candidates are database objects:
+
+```sql
+SELECT aidb.create_model(
+    name     => 'kb_reranker',
+    provider => 'llamacpp_reranking',
+    config   => jsonb_build_object(
+        'hf_model',    'ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF',
+        'model_file',  'qwen3-reranker-0.6b-q8_0.gguf',
+        'n_ctx',       2048,
+        'instruction', 'Given a question about a database, retrieve the tables, columns and joins needed to answer it'));
+
+SELECT aidb.update_semantic_kb_reranker('kb_reranker', 60, 'analytics_kb');
+```
+
+The second argument sets how many fused results the model scores. With reranking on:
+
+- A search returns at most that many rows. When `top_k` is larger, the search returns fewer rows and raises a notice.
+- `score` is the reranker's score, on the model's own scale, and `rank` follows it. `components` keeps the fused scores and adds `rerank`.
+- Results from relationships, aliases, and query history compete with tables and columns on the same score.
+- If the reranker fails, the search fails. It doesn't fall back to the fused order.
+
+Only members of the KB's owner role can change the reranker. The reranker also applies to the `semantic_kb_search` agent tool and the KB's `semkb_<kb_name>_search` tool. A comment on an object is part of the text the reranker scores, so turn on [curation](curation) for a KB whose comments agents can write.
+
+To turn reranking off:
+
+```sql
+SELECT aidb.remove_semantic_kb_reranker('analytics_kb');
+```
+
+See [`aidb.update_semantic_kb_reranker`](../reference/semantic-knowledge-bases#aidbupdate_semantic_kb_reranker) for the full parameter list.
+
 ## Finding the joins around a search
 
 Every function above this one returns matched objects — tables, columns, or aliases. `semantic_kb_subgraph()` doesn't: it's the search-driven counterpart to [`find_join_path()` and `suggest_joins()`](relationships#finding-a-join-route), returning the join neighborhood around a match instead of the match itself. Where those two functions start from table names you already know, this one starts from a natural-language query, seeds from the same kind of hits `semantic_kb_search()` returns, and adds the [relationships](relationships) around them — so you get the joins connected to a question, not just the entities.

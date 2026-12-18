@@ -98,7 +98,7 @@ GRANT CREATE ON SCHEMA public TO alice;
 
 When you create the AIDB extension, Postgres also creates a role named `aidb_governance`, separate from `aidb_users`. The role exists to give an auditor or monitoring tool read access to the trace, log, and metric data AIDB records for [observability](../reference/observability), without also granting that auditor or tool the ability to use AIDB's functions.
 
-- Purpose: `aidb_governance` can read the `aidb_otel.metrics`, `aidb_otel.logs`, and `aidb_otel.traces` tables, run the manual retention cleanup function, and, starting in AIDB 7.10.0, read the [purpose change history](../reference/purposes#aidbpurpose_history). It can also read the `id`, `name`, `purpose`, and `created_at` columns of `aidb.agents` (and, since 7.10.0, the `input_token_budget` and `output_token_budget` columns), and it's the only role that can create, change, and delete agent purposes. See [Permissions](../agents/creating-agents#permissions).
+- Purpose: `aidb_governance` can read the `aidb_otel.metrics`, `aidb_otel.logs`, and `aidb_otel.traces` tables, run the manual retention cleanup function, starting in AIDB 7.10.0, read the [purpose change history](../reference/purposes#aidbpurpose_history), and, starting in AIDB 7.11.0, list an agent's [unused permissions](../governance/decision-records#finding-unused-permissions). It can also read the `id`, `name`, `purpose`, and `created_at` columns of `aidb.agents` (and, since 7.10.0, the `input_token_budget` and `output_token_budget` columns), and it's the only role that can create, change, and delete agent purposes. See [Permissions](../agents/creating-agents#permissions).
 
 - Security: By default, `aidb_governance` is the only non-superuser role granted `SELECT` on the `aidb_otel.*` tables. Administrators can grant a separate role read access to selected tables. For EDB Agent Governance, use a [dedicated viewer role](/agent-governance/latest/connecting_aidb/#creating-the-viewer-role) to avoid granting retention cleanup and purpose-management privileges.
 
@@ -171,7 +171,7 @@ AIDB has limited air-gapped support. The built-in CPU model runtimes (Candle and
 
 ## Configuring AIDB parameters (GUCs)
 
-AIDB exposes a set of Postgres configuration parameters, known as GUCs (Grand Unified Configuration, Postgres's term for its runtime settings), in the `aidb.*` namespace. Set them in `postgresql.conf`, per-session with `SET`, or per-connection with `-c`. Parameters that enable background workers are an exception. See [Workers enabled by settings](default-footprint#workers-enabled-by-settings). Only `aidb.encode_memo`, `aidb.download_log_level`, and `aidb.download_max_attempts` are `USERSET`, so any role can change them for its own session. All other parameters are `SUSET`, so only superusers, or roles granted `SET` on the parameter, can change them. The sections below cover threading limits, the model cache, the encode memo, model downloads, llama.cpp native logs, remote model requests, network egress, credential environment variables, and OpenTelemetry tracing.
+AIDB exposes a set of Postgres configuration parameters, known as GUCs (Grand Unified Configuration, Postgres's term for its runtime settings), in the `aidb.*` namespace. Set them in `postgresql.conf`, per-session with `SET`, or per-connection with `-c`. Parameters that enable background workers are an exception. See [Workers enabled by settings](default-footprint#workers-enabled-by-settings). Only `aidb.encode_memo`, `aidb.download_log_level`, and `aidb.download_max_attempts` are `USERSET`, so any role can change them for its own session. All other parameters are `SUSET`, so only superusers, or roles granted `SET` on the parameter, can change them. The sections below cover threading limits, the model cache, the encode memo, model downloads, llama.cpp native logs, remote model requests, network egress, credential environment variables, tool results, and OpenTelemetry tracing.
 
 ### Threading limits
 
@@ -410,6 +410,23 @@ See [Credentials from environment variables](../reference/models#credentials-fro
 To limit the hosts a secret is sent to, add a file named `<file>_HOST` next to a secret file, or a file named `host` in a secret directory. It holds an [endpoint pattern](../integrating-models/credentials#endpoint-patterns). AIDB never reads a file ending in `_HOST` as a secret. Changes to the files take effect on the next call.
 
 See [Credentials from a Kubernetes Secret](../reference/models#credentials-from-a-kubernetes-secret).
+
+### Tool results
+
+| Parameter                    | Type    | Default  | Range               | Description |
+|------------------------------|---------|----------|---------------------|-------------|
+| `aidb.tool_result_max_bytes` | integer | `8MB`    | 1kB–1073741823 bytes | Largest result, in bytes, that the `run_sql_query` tool returns. The value accepts unit suffixes, such as `'16MB'`. `SUSET`. |
+
+#### `aidb.tool_result_max_bytes`
+
+`run_sql_query` measures its result as one JSON array of rows, in text form. When the result is larger than the limit, the call fails with SQLSTATE `54000` and returns no rows. `aidb.run_tool()` reports the failure as a tool error. A result exactly at the limit is returned. To stay under the limit, add a `LIMIT` to the query or select fewer columns.
+
+AIDB checks the size after each row, so a single very wide row is read in full before the call fails.
+
+```sql
+ALTER SYSTEM SET aidb.tool_result_max_bytes = '16MB';
+SELECT pg_reload_conf();
+```
 
 ### Semantic knowledge base audit log
 
