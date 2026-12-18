@@ -101,7 +101,7 @@ CLICKHOUSE_URL=clickhouse://username:password@<clickhouse-host>:9000
     Don't set `CLICKHOUSE_URL` to `localhost`, even when ClickHouse runs on the same host as WEM. By default, WEM runs the gateway collector on the standby coordinator, with the coordinator as failover, and those hosts write to this address directly. `localhost` resolves on those hosts rather than on the ClickHouse host. Use the ClickHouse host's actual hostname or IP address, reachable from the standby coordinator and the coordinator.
 
 
-Set `OTEL_GATEWAY_ENDPOINT` only if your deployment needs a dedicated gateway collector, that is, when multiple systems or clusters send observability data to the same ClickHouse instance. Point it at that gateway host's own hostname or IP address, as it's reachable from every WHPG cluster node, and install the [gateway collector](collector) on it. For example, if this host is reachable as `wem-host`:
+Set `OTEL_GATEWAY_ENDPOINT` only if your deployment needs a dedicated gateway collector, that is, when systems outside your WHPG cluster, such as applications, send telemetry to the same ClickHouse instance. Point it at that gateway host's own hostname or IP address, as it's reachable from every WHPG cluster node, and install the [gateway collector](collector) on it. For example, if this host is reachable as `wem-host`:
 
 ```ini
 OTEL_GATEWAY_ENDPOINT=<wem-host>:4317
@@ -109,6 +109,9 @@ OTEL_GATEWAY_ENDPOINT=<wem-host>:4317
 
 !!! Warning
     Don't set `OTEL_GATEWAY_ENDPOINT` to `localhost`, even when the gateway collector runs on the same host as WEM. Every WHPG cluster node connects to this address directly, so `localhost` resolves on each node itself rather than the gateway host, and metrics and logs never leave the node. Use the gateway host's actual hostname or IP address, reachable from the WHPG cluster.
+
+!!! Note
+    [Historical query plans](../queries/live-query-plan#review-historical-query-plans) work only with the gateway collector that WEM manages. If you set `OTEL_GATEWAY_ENDPOINT`, WEM doesn't collect them.
 
 For a single WHPG cluster sending data directly to ClickHouse, leave `OTEL_GATEWAY_ENDPOINT` unset, regardless of whether ClickHouse runs on the standby coordinator or on a dedicated host outside the cluster. See the [Configuration reference](../reference/configuration) for the complete list of [ClickHouse](../reference/configuration#clickhouse) and [OTel Collector](../reference/configuration#otel-collector) parameters.
 
@@ -146,12 +149,91 @@ PORT=8082
 To start, WEM requires `WEM_COOKIE_SECRET` to be set. It returns an error with setup instructions if it's missing.
 
 - Generate a unique 32-byte key using `openssl rand -base64 32` and set it as the `WEM_COOKIE_SECRET`.
-- If you aren't using HTTPS, you must also set `WEM_INSECURE_COOKIES` to `1`.
+- If you aren't using HTTPS, you must also set `WEM_INSECURE_COOKIES` to `1`. To use HTTPS instead, see [Serving WEM over HTTPS](#serving-wem-over-https).
 
 ```ini
 WEM_COOKIE_SECRET=your-generated-secret-key
 WEM_INSECURE_COOKIES=1
 ```
+
+### Serving WEM over HTTPS
+
+To serve the WEM web portal over HTTPS, place a reverse proxy such as nginx in front of WEM. The proxy handles TLS with your certificate and forwards requests to the WEM port, where the portal listens for HTTP.
+
+1.  Install nginx on the host where the proxy runs. For example, on RHEL-compatible systems:
+
+    ```bash
+    sudo dnf install -y nginx
+    ```
+
+1.  Leave `WEM_INSECURE_COOKIES` unset in `/etc/edb/wem/wem.conf`, and remove the `WEM_INSECURE_COOKIES=1` setting if you added it. Session cookies are then marked secure, and browsers send them only over HTTPS.
+
+1.  Get a TLS certificate and its private key for the WEM host from your organization's certificate authority. Copy them to the host where the proxy runs, for example to `/etc/nginx/certs`, and restrict access to the private key with `chmod 600`.
+
+    If you don't have a certificate from a certificate authority, create a self-signed certificate. Browsers show a warning for a certificate that users haven't chosen to trust:
+
+    ```bash
+    sudo mkdir -p /etc/nginx/certs
+    sudo openssl req -x509 -nodes -days 30 -newkey rsa:2048 \
+      -keyout /etc/nginx/certs/<wem-host>.key -out /etc/nginx/certs/<wem-host>.crt \
+      -subj "/CN=<wem-host>" -addext "subjectAltName=DNS:<wem-host>"
+    ```
+
+    The `-addext` option needs OpenSSL 1.1.1 or later.
+
+1.  Configure the proxy to listen on port 443 with your certificate and forward requests to the port where WEM listens. For example, save the following nginx configuration as `/etc/nginx/conf.d/wem.conf`:
+
+    ```nginx
+    server {
+        listen 443 ssl;
+        server_name <wem-host>;
+
+        ssl_certificate     <path-to-certificate>;
+        ssl_certificate_key <path-to-private-key>;
+
+        location / {
+            proxy_pass http://127.0.0.1:<wem-port>;
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+    }
+    ```
+
+    Where:
+
+    - `<wem-host>` is the host name of the WEM host.
+    - `<path-to-certificate>` is the path to the certificate file for the WEM host.
+    - `<path-to-private-key>` is the path to the certificate's private key.
+    - `<wem-port>` is the `PORT` value of WEM, which is `8080` by default.
+
+    The `X-Forwarded-Proto` header is required. WEM uses it to detect that the request arrived over HTTPS.
+
+    The `Host` header must keep the port that browsers use, which the built-in nginx variable `$http_host` does. If the proxy drops a non-default port, WEM answers requests that carry an `Origin` header, such as sign-in, with a `403` error and no message.
+
+1.  On RHEL-compatible systems where SELinux is enforcing, allow nginx to connect to WEM. Otherwise, the proxy returns a `502` error:
+
+    ```bash
+    sudo setsebool -P httpd_can_network_connect 1
+    ```
+
+1.  Check the nginx configuration and start nginx:
+
+    ```bash
+    sudo nginx -t
+    sudo systemctl enable --now nginx
+    ```
+
+1.  Allow inbound connections to port 443 on the proxy host in your firewall or cloud security group.
+
+1.  Browse to `https://<wem-host>`.
+
+!!! Note
+    The proxy only handles browser traffic to the web portal. Host agents connect directly to WEM on the agent port, `PORT` plus 1 (`8081` by default), using mutual TLS. Don't route that connection through the proxy. See [Installing the host agent and OTel Collector](host-agent).
+
+    WEM keeps listening for HTTP on its port on all network interfaces. To allow only HTTPS, block that port from outside the WEM host with a firewall.
+
+    The connection between the proxy and WEM is plain HTTP. Run the proxy on the WEM host so this traffic stays on the host.
 
 ### Setting the administrator password
 
@@ -245,5 +327,5 @@ See [Getting started with WEM](../get-started) for a tour of the interface.
 
 ## Next steps
 
-Continue to [Installing the host agent](host-agent).
+Continue to [Installing the host agent and OTel Collector](host-agent).
 
