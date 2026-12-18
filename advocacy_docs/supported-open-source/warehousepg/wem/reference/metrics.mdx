@@ -71,11 +71,11 @@ These metrics reflect the physical resources of each cluster host, collected by 
 | `system.network.io` | Counter | Cumulative bytes received or transmitted over the network, broken out by the `direction` (`receive`, `transmit`) and `device` attributes. |
 | `system.filesystem.usage` | Gauge | Filesystem usage in bytes, broken out by the `state` (`used`, `free`, `reserved`), `mountpoint`, `type`, and `device` attributes. |
 
-## Querying the ClickHouse tables directly
+## ClickHouse tables
 
 WEM's interface queries the metrics and logs above from ClickHouse through its own API, so you don't need direct ClickHouse access for day-to-day use. If you want to query them directly instead, for example from a BI tool or a custom Grafana panel, this section documents the underlying tables.
 
-These tables are created and populated by the OTel Collector's own ClickHouse exporter, using that exporter's default schema, not a schema WEM defines itself — column names follow OTel Collector conventions rather than WEM's own naming. They live in the database set by [`CLICKHOUSE_DB`](configuration#clickhouse) (default `acp_observability`).
+The metrics and logs tables are created and populated by the OTel Collector's own ClickHouse exporter, using that exporter's default schema, not a schema WEM defines itself — column names follow OTel Collector conventions rather than WEM's own naming. They live in the database set by [`CLICKHOUSE_DB`](configuration#clickhouse) (default `acp_observability`).
 
 ### Metrics tables
 
@@ -121,6 +121,70 @@ WEM's own queries read these columns:
     ```
 
     Substitute `<table_name>` and `<retention_days>` with your values, and `<timestamp_column>` with that table's own timestamp column, `Timestamp` for `otel_logs`, `TimeUnix` for `otel_metrics_*` tables.
+
+### Storage location of the tables
+
+By default, the tables in `CLICKHOUSE_DB` use ClickHouse's `default` storage policy, which stores the data under `/var/lib/clickhouse`. To change the location of a new installation before you start ClickHouse, see [Installing ClickHouse](../installing/observability-stack#installing-clickhouse). To see where each table stores its data, run:
+
+```sql
+SELECT database, name, storage_policy, data_paths
+FROM system.tables
+WHERE database = 'acp_observability';
+```
+
+To list the storage policies and disks available, and how much free space each disk has, run:
+
+```sql
+SELECT
+    p.policy_name,
+    p.volume_name,
+    d.name AS disk_name,
+    d.path AS disk_path,
+    formatReadableSize(d.free_space) AS free_space,
+    formatReadableSize(d.total_space) AS total_space
+FROM system.storage_policies AS p
+ARRAY JOIN p.disks AS disk_name
+LEFT JOIN system.disks AS d ON d.name = disk_name
+ORDER BY p.policy_name, p.volume_priority;
+```
+
+To store a table on a different disk, first define the disk and a storage policy in your ClickHouse configuration. The policy must include the disks the table already uses, with the same volume names, because ClickHouse rejects the change otherwise. Then apply the policy to the table:
+
+```sql
+ALTER TABLE acp_observability.otel_logs
+MODIFY SETTING storage_policy = '<policy_name>';
+```
+
+Substitute `<policy_name>` with your storage policy. This doesn't move existing data, which stays on its current disk. ClickHouse writes new data to the first volume of the policy, so new data keeps going to the existing disk unless the new disk is in that volume. To move existing data, move each partition to the new volume:
+
+```sql
+ALTER TABLE acp_observability.otel_logs
+MOVE PARTITION '<partition>' TO VOLUME '<volume_name>';
+```
+
+To list the partitions of a table and the disk each one is on, run:
+
+```sql
+SELECT partition, disk_name, path
+FROM system.parts
+WHERE database = 'acp_observability' AND table = 'otel_logs' AND active;
+```
+
+For how to define disks and storage policies, see [Using multiple block devices for data storage](https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree) in the ClickHouse documentation.
+
+### Plan history tables
+
+These tables hold the plans that WEM shows on the **Historical Query Plan** tab. To view them, see [Review historical query plans](../queries/live-query-plan#review-historical-query-plans). WEM creates them when you turn on [**Plan History**](configuration#runtime-settings).
+
+| Table | Description |
+|---|---|
+| `otel_logs_whpg_lqp` | Raw records exported by the [live query plan extension](live-query-plan-extension), one per statement. Created by the OTel Collector's ClickHouse exporter. ClickHouse keeps the records for 7 days. |
+| `otel_traces_whpg_lqp` | Raw spans exported with the records. Created by the OTel Collector's ClickHouse exporter. ClickHouse keeps the spans for 7 days. |
+| `query_plan_history` | One row per saved plan, parsed from the raw records by the `mv_query_plan_history` materialized view. WEM creates the table and the view, because the exporter can't. ClickHouse keeps the rows for 30 days. |
+
+Each row of `query_plan_history` is one saved plan. The `record` column holds the full JSON record from the extension, including the plan nodes and per-segment I/O.
+
+A collector retry can leave two rows for the same statement. When you query `query_plan_history` directly, add `LIMIT 1 BY query_id`.
 
 ## WEM internal metrics
 

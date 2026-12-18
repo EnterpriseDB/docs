@@ -1,0 +1,91 @@
+# Backs up a cluster with Klio to a Klio server, which keeps the base backups and streams the WAL.
+#
+# Before applying it:
+#  - install the Klio operator in the CloudNativePG operator namespace
+#  - deploy a Klio server in the Klio namespace
+#  - create the secrets of the client in the cluster namespace: cluster-backup-with-klio-klio-user, the certificate of
+#    the client with the common name klio@cluster-backup-with-klio, and klio-server-ca, the CA certificate of the
+#    Klio server
+#
+# The PluginConfiguration has to exist before the Cluster, and its clusterName is the host of the common name of the
+# client certificate. The server address is the service klio-server of the Klio namespace, here klio.
+apiVersion: klio.cnpg.io/v1alpha1
+kind: PluginConfiguration
+metadata:
+  name: klio-plugin-config
+spec:
+  serverAddress: klio-server.klio
+  # the name of the cluster on the Klio server, unique on the server
+  clusterName: cluster-backup-with-klio
+  # keep the 7 most recent base backups, a week of the daily backups below. Without retention, no backup is deleted
+  tier1:
+    retention:
+      latest: 7
+  tls:
+    clientIdentity:
+      volume:
+        secret:
+          secretName: cluster-backup-with-klio-klio-user
+      certPath: tls.crt
+      keyPath: tls.key
+    serverCa:
+      volume:
+        secret:
+          secretName: klio-server-ca
+          items:
+            - key: ca.crt
+              path: ca.crt
+      path: ca.crt
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: cluster-backup-with-klio
+spec:
+  instances: 1
+  imageCatalogRef:
+    apiGroup: postgresql.cnpg.io
+    kind: ClusterImageCatalog
+    name: pge-minimal-ubi9
+    major: 18
+
+  storage:
+    size: 1Gi
+
+  postgresql:
+    pg_hba:
+      - local replication all peer map=local
+
+  plugins:
+    - name: cnpg.enterprisedb.io
+    - name: klio.cnpg.io
+      parameters:
+        pluginConfigurationRef: klio-plugin-config
+---
+# An on-demand base backup to the Klio server, once the cluster is running. Check it with
+#   kubectl get backup cluster-backup-with-klio
+apiVersion: postgresql.cnpg.io/v1
+kind: Backup
+metadata:
+  name: cluster-backup-with-klio
+spec:
+  method: plugin
+  target: primary
+  cluster:
+    name: cluster-backup-with-klio
+  pluginConfiguration:
+    name: klio.cnpg.io
+---
+# A backup every day at 02:00, the schedule has six fields, the first one is the seconds
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: cluster-backup-with-klio-daily
+spec:
+  schedule: "0 0 2 * * *"
+  method: plugin
+  target: primary
+  cluster:
+    name: cluster-backup-with-klio
+  pluginConfiguration:
+    name: klio.cnpg.io

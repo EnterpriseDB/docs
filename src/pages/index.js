@@ -320,6 +320,10 @@ const Page = () => {
               </small>
             </BannerWideLink>
 
+            <BannerWideLink to="/edb_plugin_for_cnpg/latest/">
+              EDB Postgres® AI Plugin for CloudNativePG™
+            </BannerWideLink>
+
             <BannerWideLink to="/postgres_for_kubernetes/latest/">
               EDB Postgres® AI for CloudNativePG™ Cluster
               <br />
