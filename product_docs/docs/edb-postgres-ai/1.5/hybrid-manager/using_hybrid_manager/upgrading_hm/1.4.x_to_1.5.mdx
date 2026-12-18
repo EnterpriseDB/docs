@@ -10,15 +10,16 @@ Upgrade from the latest 1.4.x patch version to 1.5.0.
 > **Role:** Infrastructure engineer
 
 !!!warning Postgres clusters are unavailable for several minutes during this upgrade
-The upgrade recreates the pods of every HM-managed Postgres cluster. Each cluster can be unavailable for several minutes, and in distributed high availability clusters ({{name(pgd).ln}}), all data nodes are unavailable at the same time. Plan the upgrade for a maintenance window.
+The upgrade restarts every HM-managed Postgres cluster. Each cluster can be unavailable for several minutes. In single-node clusters and distributed high availability clusters ({{name(pgd).ln}}), where all data nodes are unavailable at the same time, the whole cluster is down. Plan the upgrade for a maintenance window.
 !!!
 
-!!!warning Every Postgres cluster restarts twice during this upgrade
-This release bumps the Barman Cloud Plugin, which restarts every Postgres cluster in your estate as part of applying the HM upgrade — not on your own database maintenance schedule.
+!!!warning Postgres clusters restart automatically during this upgrade
+Every HM-managed Postgres cluster restarts when HM applies the upgrade, and some clusters restart twice. These restarts don't follow your maintenance windows, and you can't schedule them.
 
-This release also updates `shared_preload_libraries` GUC on every Postgres cluster while applying the HM upgrade, which restarts every Postgres cluster in your estate — not on your own database maintenance schedule.
+-   **All clusters restart once** because the upgrade updates the Barman Cloud Plugin. You can't avoid this restart.
+-   **Some clusters restart a second time** when HM switches query monitoring from `edb_stat_monitor` to `pg_stat_ch`. Whether a cluster restarts again depends on its Postgres image. See [Postgres cluster restarts and Query Diagnostics](#postgres-cluster-restarts-and-query-diagnostics).
 
-If you manage a large estate and rely on scheduling platform and Postgres upgrades independently, plan for this before you upgrade.
+If you manage a large estate and schedule platform and Postgres upgrades separately, plan for these restarts before you upgrade. To have your estate assessed before you upgrade, contact EDB Support or Professional Services.
 !!!
 
 !!!warning Database management is unavailable while the HM is being upgraded
@@ -27,12 +28,12 @@ The pre-upgrade job stops the Beacon server while it copies your resources to `e
 
 ## Prerequisites
 
+- You're running the **latest available 1.4.x patch version**.
 - Administrative access to the Kubernetes cluster (`kubectl`, `helm`).
 - Required tools:
     - `helm` (latest version recommended)
     - `kubectl`
     - [`edbctl`](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/edbctl/), the Hybrid Manager CLI, version 1.11 or later. See the [edbctl compatibility matrix](/edbctl/latest/compatibility_matrix/) for the supported version.
-- You're running the **latest available 1.4.x patch version**.
 
 ## What to expect during the upgrade
 
@@ -54,6 +55,19 @@ While HM is upgrading, you can not manage, create, update or delete your Postgre
 - **Don't use the HM API, the HM console or use edbctl to manage Postgres clusters until the `HybridControlPlane` is `deployed`.**
 - **Don't delete or restart the upgrade jobs while they run.**
 
+### Postgres cluster restarts and Query Diagnostics
+
+HM 1.5.0 collects query data with the `pg_stat_ch` extension instead of `edb_stat_monitor`. Images from operand-set `1.3.0` or later include `pg_stat_ch`. What happens to a cluster during the upgrade depends on its image:
+
+| Cluster | Restarts during the upgrade | After the upgrade |
+| --- | --- | --- |
+| Image includes `pg_stat_ch` | Twice, both during the upgrade. You can't avoid or move either restart. | HM switches the cluster to `pg_stat_ch` for you, and **Query Diagnostics** works. |
+| Older image, and the HM console lists `edb_stat_monitor` in `shared_preload_libraries` | Once, during the upgrade. Updating the image later restarts the cluster again, at a time you choose. | **Query Diagnostics** shows no data until you [update the cluster's image](#restore-query-diagnostics-on-clusters-with-older-images). |
+| Older image, and the HM console doesn't list `edb_stat_monitor` in `shared_preload_libraries` | Twice, both during the upgrade. You can't avoid or move either restart. | **Query Diagnostics** shows no data until you [update the cluster's image](#restore-query-diagnostics-on-clusters-with-older-images). |
+| Self-managed and external databases that HM monitors | HM doesn't restart them. Preloading `pg_stat_ch` requires a restart, which you schedule. | **Query Diagnostics** shows no data until you install `pg_stat_ch`, preload it, and restart the database yourself. |
+
+Clusters on older images keep running and stay healthy. Only **Query Diagnostics** is affected. Logs and other metrics keep working.
+
 ## Upgrade 1.4.x → 1.5.0
 
 Complete the steps in the order given:
@@ -61,9 +75,10 @@ Complete the steps in the order given:
 1. Review your installation scenarios.
 1. If you use Agent Studio, export the flows that you want to keep.
 1. Create the install secrets.
+1. If you have custom Thanos Ruler rules, save a copy of them. See [Custom alert rules](#custom-alert-rules).
 1. Upgrade the operator to `2.4`, if it isn't already.
 1. Update `spec.version` and apply the manifest.
-1. Migrate each Postgres cluster to the new operand-set.
+1. Restore Query Diagnostics on clusters with older images.
 
 ### Review your installation scenarios
 
@@ -111,7 +126,7 @@ HM 1.5.0 requires operator version `2.4`. If your operator is already on `2.4`, 
 On RHOS, upgrade the operator through OperatorHub (OLM). See [Upgrade the operator on Red Hat OpenShift](upgrade_operator_rhos).
 !!!
 
-The operator's namespace depends on how it was installed. Fresh operator installs use `edb-hcp-operator-system`. Installations converted from the bootstrap method usually remain in `edbpgai-bootstrap`. Set `OPERATOR_NS` to the namespace of your operator release:
+The operator's namespace depends on how it was installed. Fresh operator installs use `edb-hcp-operator-system`. Installations converted from the bootstrap method can use `edbpgai-bootstrap`. Set `OPERATOR_NS` to the namespace of your operator release:
 
 ```shell
 OPERATOR_NS=$(helm list -A --filter '^edb-hcp-operator$' --no-headers | awk '{print $2}')
@@ -195,9 +210,46 @@ kubectl get hybridcontrolplane edbpgai -o jsonpath='{.status.phase} {.status.obs
 
 If the upgrade doesn't progress, check whether preflight is holding it. See [Checking whether preflight is holding Hybrid Manager](/edb-postgres-ai/current/hybrid-manager/install/troubleshooting/preflight_checks/#checking-whether-preflight-is-holding-hybrid-manager).
 
-### Migrate each Postgres cluster to the new operand-set
+### Restore Query Diagnostics on clusters with older images
 
-After the upgrade, migrate each Postgres cluster to the new operand-set. See [Migrate each Postgres cluster to the new operand-set](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/upgrading_hm/contributing_ir_upgrades/2026.9_to_2026.10.1/#migrate-each-postgres-cluster-to-the-new-operand-set).
+After the upgrade, clusters on older images keep running, but **Query Diagnostics** shows no data for them. To restore it, move each of these clusters to an image that includes `pg_stat_ch`. **Query Diagnostics** shows only the data that HM collects after the cluster is migrated.
+
+1. Verify that HM allows both operand-sets. HM can't find the image of a cluster that doesn't match an allowed pattern, and the cluster upgrade action in the HM console then fails. The HM upgrade adds the `1.3.x` pattern and keeps the existing ones. Check the current patterns:
+
+    ```shell
+    kubectl get hybridcontrolplane edbpgai -o jsonpath='{.spec.beaconAgent.provisioning.operandSetVersions}{"\n"}'
+    ```
+
+    The output must include both patterns. Also add them to the `HybridControlPlane` manifest that you keep, so that applying it again doesn't drop the `1.3.x` pattern:
+
+    ```yaml
+    spec:
+      beaconAgent:
+        provisioning:
+          operandSetVersions:
+            - 1\.1\.[0-9]+
+            - 1\.3\.[0-9]+
+    ```
+
+    !!!warning
+    Don't remove the existing patterns until every Postgres cluster is on a `1.3.x` image. Removing a pattern makes the images that match it undiscoverable, and a `PGImageMissing` alert can fire.
+    !!!
+
+1. For each cluster, update the image during a maintenance window. The update restarts the cluster:
+    1. From the cluster's main page in the HM console, select **Quick Actions > Upgrade Cluster**, then select the upgrade type for the image you want: **Minor Upgrade** for a newer image of the same Postgres major version, or **Major Upgrade** for a newer major version.
+    1. Select a newer image from the `1.3.x` operand-set, which includes `pg_stat_ch`, and select **Continue**.
+    1. Review the package changes, and select **Upgrade Cluster**.
+    1. Use the **Monitoring** and **Logs** tabs to follow the upgrade.
+
+    For the full procedure and rollback considerations, see [Postgres minor version upgrades](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/upgrading/pg_minor/) and [Postgres major version upgrades](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/upgrading/pg_major/upgrade_major/).
+
+1. After the image update, HM switches the cluster to `pg_stat_ch`. Open the cluster's [**Query Diagnostics** tab](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/cluster_management/view_clusters/cluster-query-diagnostics-tab/) to confirm that data is arriving.
+
+When every cluster is on a `1.3.x` image, you can remove the earlier patterns from `operandSetVersions`.
+
+#### Self-managed and external databases
+
+HM doesn't change self-managed and external databases. **Query Diagnostics** shows no data for them until you install `pg_stat_ch`, preload it, and restart the database. See [Self-managed clusters (external CNPG and bare-metal)](/edb-postgres-ai/current/hybrid-manager/using_hybrid_manager/upgrading_hm/contributing_ir_upgrades/2026.9_to_2026.10.1/#self-managed-clusters-external-cnpg-and-bare-metal).
 
 ## Monitoring and logging changes in 1.5.0
 
@@ -221,7 +273,7 @@ kubectl patch hybridcontrolplane edbpgai --type merge -p '{"spec":{"componentsPa
 
 With the default settings, enable the migration as soon as the HM upgrade is complete, when the `HybridControlPlane` reaches `deployed`. HM measures the default window back from the time the migration runs, so the longer you wait, the more of the oldest days fall outside it. To run the migration later, set a migration window that covers the days you want. See [Migrating a subset of logs](#migrating-a-subset-of-logs).
 
-The migration copies about 100 million log entries an hour. How long it takes depends on how much log data you have.
+The migration copies approximately 100 million log entries an hour. How long it takes depends on how much log data you have.
 
 When you enable the migration, HM starts a Kubernetes job named `clickhouse-migrator` in the `edb-observability` namespace. The job records its progress as it goes. If the job stops or restarts, it resumes from where it stopped, and it doesn't copy the same logs twice.
 
