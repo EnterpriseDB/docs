@@ -1,0 +1,263 @@
+---
+title: Resource management
+product: EDB Postgres® AI for CloudNativePG™ Cluster
+version: 1.31.0
+url: https://www.enterprisedb.com/docs/postgres_for_kubernetes/latest/resource_management/
+lastModified: 2026-12-10T16:32:34Z
+---
+
+# Resource management
+
+In a typical Kubernetes cluster, pods run with unlimited resources. By default,
+they might be allowed to use as much CPU and RAM as needed.
+
+EDB Postgres® AI for CloudNativePG™ Cluster allows administrators to control and manage resource usage by the pods of the cluster,
+through the `resources` section of the manifest, with two knobs:
+
+- `requests`: initial requirement
+- `limits`: maximum usage, in case of dynamic increase of resource needs
+
+For example, you can request an initial amount of RAM of 32MiB (scalable to 128MiB) and 50m of CPU (scalable to 100m)
+as follows:
+
+```yaml
+  resources:
+    requests:
+      memory: "32Mi"
+      cpu: "50m"
+    limits:
+      memory: "128Mi"
+      cpu: "100m"
+```
+
+Memory requests and limits are associated with containers, but it is useful to think of a pod as having a memory request
+and limit. The pod's memory request is the sum of the memory requests for all the containers in the pod.
+
+Pod scheduling is based on requests and not on limits. A pod is scheduled to run on a Node only if the Node has enough
+available memory to satisfy the pod's memory request.
+
+For each resource, we divide containers into 3 Quality of Service (QoS) classes, in decreasing order of priority:
+
+- _Guaranteed_
+- _Burstable_
+- _Best-Effort_
+
+For more details, please refer to the ["Configure Quality of Service for Pods"](https://kubernetes.io/docs/tasks/configure-pod-container/quality-service-pod/#qos-classes)
+section in the Kubernetes documentation.
+
+For a PostgreSQL workload it is recommended to set a "Guaranteed" QoS.
+
+> **Note: Info**
+>
+> When the quality of service is set to "Guaranteed", EDB Postgres® AI for CloudNativePG™ Cluster sets the
+> `PG_OOM_ADJUST_VALUE` for the `postmaster` process to `0`, in line with the
+> [PostgreSQL documentation](https://www.postgresql.org/docs/current/kernel-resources.html#LINUX-MEMORY-OVERCOMMIT).
+> This allows the `postmaster` to retain its low Out-Of-Memory (OOM) score of
+> `-997`, while its child processes run with an OOM score adjustment of `0`. As a
+> result, if the OOM killer is triggered, it will terminate the child processes
+> before the `postmaster`. This behavior helps keep the PostgreSQL instance
+> alive for as long as possible and enables a clean shutdown procedure in the
+> event of an eviction.
+
+To avoid resources related issues in Kubernetes, we can refer to the best practices for "out of resource" handling
+while creating a cluster:
+
+- Specify your required values for memory and CPU in the resources section of the manifest file.
+  This way, you can avoid the `OOM Killed` and `CPU throttle` or any other
+  resource-related issues on running instances.
+- For your cluster's pods to get assigned to the "Guaranteed" QoS class, you
+  must set limits and requests
+  for both memory and CPU to the same value.
+- Specify your required PostgreSQL memory parameters consistently with the pod resources (as you would do
+  in a VM or physical machine scenario - see below).
+- Set up database server pods on a dedicated node using nodeSelector.
+  See the "nodeSelector" and "tolerations" fields of the
+  [“affinityconfiguration"](https://www.enterprisedb.com/docs/postgres_for_kubernetes/latest/pg4k.v1/#affinityconfiguration) resource on the API reference page.
+
+You can refer to the following example manifest:
+
+```yaml
+apiVersion: postgresql.k8s.enterprisedb.io/v1
+kind: Cluster
+metadata:
+  name: postgresql-resources
+spec:
+
+  instances: 3
+
+  postgresql:
+    parameters:
+      shared_buffers: "256MB"
+
+  resources:
+    requests:
+      memory: "1024Mi"
+      cpu: 1
+    limits:
+      memory: "1024Mi"
+      cpu: 1
+
+  storage:
+    size: 1Gi
+```
+
+In the above example, we have specified `shared_buffers` parameter with a value of `256MB` - i.e., how much memory is
+dedicated to the PostgreSQL server for caching data (the default value for this parameter is `128MB` in case
+it's not defined).
+
+A reasonable starting value for `shared_buffers` is 25% of the memory in your system.
+For example: if your `shared_buffers` is 256 MB, then the recommended value for your container memory size is 1 GB,
+which means that within a pod all the containers will have a total of 1 GB memory that Kubernetes will always preserve,
+enabling our containers to work as expected.
+For more details, please refer to the ["Resource Consumption"](https://www.postgresql.org/docs/current/runtime-config-resource.html)
+section in the PostgreSQL documentation.
+
+> **Note: Managing Compute Resources for Containers**
+>
+> For more details on resource management, please refer to the
+> ["Managing Compute Resources for Containers"](https://kubernetes.io/docs/concepts/configuration/manage-compute-resources-container/)
+> page from the Kubernetes documentation.
+
+## In-place resource updates
+
+By default, changing the `resources` section of a `Cluster` triggers a rolling
+update of the instances. Starting from Kubernetes 1.33, where the feature is
+beta and enabled by default (it is GA since 1.35), EDB Postgres® AI for CloudNativePG™ Cluster can instead
+resize the running pods through the
+[resize subresource](https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/)
+when you set `resourcesUpdateStrategy` to `inPlace`:
+
+```yaml
+spec:
+  resourcesUpdateStrategy: inPlace
+```
+
+The operator changes CPU and memory of the `postgres` container, and of any
+sidecar container injected by CNPG-I plugins, with no restart, no switchover,
+and no interruption of the client connections. The primary is resized
+together with the replicas, even when `primaryUpdateStrategy` is `supervised`.
+Nothing is resized when the `k8s.enterprisedb.io/reconcilePodSpec` annotation is `disabled`.
+
+> **Note**
+>
+> The operator needs the `patch` verb on `pods/resize`. Check it if its RBAC
+> comes from a Helm chart, an OLM bundle, or manifests you manage. Without it,
+> every change of the resources is applied with a rolling update.
+
+### When a rolling update is still used
+
+The operator falls back to the standard rolling update when:
+
+- The API server rejects the resize, for example because it, or the node
+  running the pod, does not support in-place resize, or because of a
+  `LimitRange`.
+- A **memory limit is decreased**. Kubernetes 1.33 rejects it. Later versions
+  accept it, but the kubelet does not apply it while the container uses more
+  than the new limit, and PostgreSQL does not release the memory it holds.
+- `requests` or `limits` entries are added or removed, or a resource other
+  than `cpu` and `memory` (for example, hugepages) changes.
+- The change moves a container to or from having requests equal to limits
+  for both `cpu` and `memory`: Kubernetes rejects a resize that changes the
+  QoS class of the pod.
+- The resize policy of a container (`resizePolicy`) is `RestartContainer` for
+  a resource the change touches: the kubelet would restart the container.
+- The `claims` of a container's resources change.
+- The resize is _infeasible_: the node can never satisfy it, and a new pod can
+  be scheduled on another node. The kubelet reports it or, in Kubernetes 1.36
+  and later, the API server rejects it. This applies to any infeasible
+  resize of the pod, whoever requested it.
+- The resources change together with any other part of the pod specification.
+
+When the API server rejects a resize, the operator emits an
+`InPlaceResizeFailed` warning event on the `Cluster`. The reason of the
+rolling update is in the phase reason of the `Cluster` status for a replica,
+and in the operator log for the primary.
+
+When the node has no room for an accepted resize right now, the resize is
+_deferred_: the operator does not recreate the pod, and the resize waits,
+with no timeout, until the node can satisfy it. The `Cluster` status does not
+show a deferred resize: look at the `PodResizePending` condition of the pod.
+A switchover can promote a replica whose resize is still deferred.
+
+Setting the strategy back to `recreate` does not move a pod whose resize is
+deferred or infeasible. Recreate the pods with `kubectl cnp restart`.
+
+Run-once init containers have already terminated, so they are not resized:
+they pick up the new values the next time the pod is recreated.
+
+A memory increase does not change `shared_buffers`: raising it requires a
+restart of PostgreSQL.
+
+## Integration with the Vertical Pod Autoscaler (VPA)
+
+The `Cluster` CRD exposes the `scale` subresource together with the label
+selector for its instance pods. This makes a `Cluster` a valid `targetRef` for the
+[Vertical Pod Autoscaler](https://github.com/kubernetes/autoscaler/tree/master/vertical-pod-autoscaler)
+(VPA), so VPA can observe the instance pods and emit CPU and memory
+recommendations for them.
+
+We recommend running VPA in **recommendation-only** mode
+(`updatePolicy.updateMode: Off`). In this mode VPA only reports its
+recommendations, which an operator can then apply to `spec.resources` of the
+`Cluster` through a normal manifest update; EDB Postgres® AI for CloudNativePG™ Cluster performs the rolling
+update of the instances using its usual switchover-aware procedure. VPA
+produces a recommendation per container: use the one for the `postgres`
+container, since that is what `spec.resources` configures.
+
+Example targeting a `Cluster`:
+
+```yaml
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: cluster-example-vpa
+spec:
+  targetRef:
+    apiVersion: postgresql.k8s.enterprisedb.io/v1
+    kind: Cluster
+    name: cluster-example
+  updatePolicy:
+    updateMode: "Off"
+```
+
+> **Warning**
+>
+> Do not use `updateMode: Auto`, `Recreate`, `InPlaceOrRecreate`, or `Initial`
+> against a EDB Postgres® AI for CloudNativePG™ Cluster-managed `Cluster`. The operator owns the pod
+> specification and treats `spec.resources` of the `Cluster` as the source of
+> truth: it does not adopt the resources VPA writes onto a running pod, so the
+> live pod and the declared `spec.resources` silently diverge. Any tuning you
+> sized against the declared resources (for example a `shared_buffers` value the
+> operator validated against the memory request) no longer matches the pod's
+> actual limits. VPA also evicts pods through the Kubernetes eviction API,
+> bypassing the operator's switchover-aware sequencing; the default primary
+> `PodDisruptionBudget` then blocks eviction of the primary, so VPA stalls instead
+> of completing. Apply the VPA recommendations to the `Cluster` manifest manually
+> instead.
+
+## Integration with the Horizontal Pod Autoscaler (HPA)
+
+The `scale` subresource also exposes `spec.instances`, so a
+[Horizontal Pod Autoscaler](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/)
+(HPA) can technically change the number of instances in a `Cluster`.
+In practice this is **not recommended** for a PostgreSQL cluster, for several
+reasons.
+
+Scaling a `Cluster` only adds or removes standby replicas; it never relieves
+write load on the primary. The selector exposed through the scale subresource
+matches the primary and all replicas, which have opposite workload profiles
+(write-heavy primary, read-only replicas), so the per-pod average that HPA
+computes from a CPU or memory metric is not a meaningful signal for any of
+them. Adding a replica only dilutes that average further without addressing a
+hot primary.
+
+HPA is also unaware of EDB Postgres® AI for CloudNativePG™ Cluster' own constraints on `spec.instances`. If
+you configure synchronous replicas, a scale-down below `maxSyncReplicas + 1`
+instances is rejected by the validating webhook, and HPA keeps retrying a
+value it cannot satisfy.
+If you nonetheless drive `spec.instances` from an HPA, base it on a custom
+metric that actually reflects read replica load, and set `minReplicas` above
+the synchronous-replica floor. Review the impact on replication and quorum
+carefully first.
+
+> For an AI-friendly overview of our documentation, see [llms.txt](https://www.enterprisedb.com/docs/llms.txt).
