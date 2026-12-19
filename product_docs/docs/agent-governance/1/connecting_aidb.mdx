@@ -33,6 +33,10 @@ Before you register a database:
 
 - Upgrade to `aidb` 7.10.0 or later to see token usage per agent on the Behavior tab. Earlier versions don't record token counts, so the Tokens in / out column stays empty.
 
+- Upgrade to `aidb` 7.11.0 or later for schema-qualified names in Objects in Denied Queries, and for agent statistics read from columns that `aidb` maintains. When the selected period includes rows written before the upgrade, the viewer falls back to the earlier method for that period.
+
+- Use `aidb` 7.11.0 or later, on PostgreSQL 18, EDB Postgres Advanced Server 18, or EDB Postgres Extended Server 18, to audit external agents. See [Auditing external agents](./agents#auditing-external-agents).
+
 - Allow network connectivity from the viewer's backend to the Postgres server. Source databases usually use private addresses, so the `bff.aidbBlockPrivate` chart value is `false` by default.
 
 - Enable TLS on the Postgres server with a certificate valid for the host name in the connection string. Use `sslmode=verify-ca` or `sslmode=verify-full` in the connection string; the viewer accepts no other values.
@@ -60,6 +64,8 @@ If MCP clients call your agents, `aidb` doesn't store telemetry for client roles
 `aidb` also ships two optional background workers, both off by default: an [exporter](/aidb/latest/install/configure/#exporter-background-worker) that forwards stored rows to an external OTLP collector, and a [cleaner](/aidb/latest/install/configure/#cleaner-background-worker) that deletes rows older than a retention window. Neither changes what the viewer reads. Turn on the cleaner if you don't want telemetry to grow without bound; the viewer handles rows disappearing between page loads.
 !!!
 
+If you audit external agents, also turn on the `aidb` telemetry collector. `aidb` rolls back a call it refuses, so the refusal's governance decision is stored only by the collector. Without it, the viewer shows an external agent's allowed calls and none of its denials. The collector needs `aidb` in `shared_preload_libraries`, `aidb.otel_collector_slots` above 0 (the default is 0; changing it requires a restart), and `aidb.otel_collector_enabled` set to `on` for the database. See [Auditing external agents](./agents#auditing-external-agents).
+
 ## Creating the viewer role
 
 Create a dedicated login role with read-only access to `aidb_otel.traces` and `aidb_otel.logs`. Add the catalog grants below if you use the Agents roster. Don't use a superuser, the `aidb` owner, or the role agents run as. The backend stores the connection string and any client certificate server-side. Grant only the access listed below.
@@ -84,7 +90,7 @@ GRANT SELECT (id, name, purpose, created_at) ON aidb.agents TO governance_viewer
 GRANT SELECT (name, role, deleted_at) ON aidb.purpose_registry TO governance_viewer;
 ```
 
-Without these grants, the Roster tab shows Agent registry unavailable and everything else works. Without the `aidb.purpose_registry` grant, the roster lists agents but not their roles or permissions.
+Without these grants, the roster can't list internal agents, and everything else works. If the role can't read the external registrations either, the Roster tab shows Agent registry unavailable. Without the `aidb.purpose_registry` grant, the roster lists agents but not their roles or permissions.
 
 On `aidb` 7.10.0 or later, also grant read access to the token budget columns, so Agent Details can show per-run token budgets:
 
@@ -93,6 +99,33 @@ GRANT SELECT (input_token_budget, output_token_budget) ON aidb.agents TO governa
 ```
 
 The columns don't exist on earlier versions, so the statement fails there. Without this grant, the roster works but Agent Details doesn't show the budgets.
+
+To show which granted tables an agent hasn't used, also grant, where the function exists:
+
+```sql
+GRANT EXECUTE ON FUNCTION aidb_otel.read_unused_permissions(uuid, timestamptz, timestamptz) TO governance_viewer;
+```
+
+Without it, Permissions lists the grants and reports usage as unavailable.
+
+On `aidb` 7.11.0 or later, also let the viewer role read the external registrations, so the Roster tab can list external agents:
+
+```sql
+GRANT USAGE ON SCHEMA aidb_endpoint TO governance_viewer;
+GRANT SELECT (id, name, purpose, created_at, deleted_at)
+  ON aidb_endpoint.external_agents TO governance_viewer;
+```
+
+Without these grants, the roster lists internal agents only and reports no error. To check, connect as `governance_viewer` and run:
+
+```sql
+SELECT has_schema_privilege('aidb_endpoint', 'USAGE')
+   AND has_column_privilege('aidb_endpoint.external_agents', 'deleted_at', 'SELECT');
+```
+
+The grants are kept by `pg_dump` and `pg_restore`, unless you restore with `--no-acl`. They're lost when the `aidb` extension is dropped and created again. Run them again in that case, and check the roster after each upgrade of `aidb` or Agent Governance.
+
+Membership in `aidb_governance` also gives this read access, but it isn't read-only: a member can run the telemetry retention cleanup, create, change, and delete purposes, and change or delete external agent registrations. Use it for the viewer role only if you accept that. The membership must be inherited. With `GRANT ... WITH INHERIT FALSE`, or a viewer role created with `NOINHERIT`, the roster lists internal agents only.
 
 To check the role, connect as `governance_viewer` and run:
 
@@ -108,11 +141,11 @@ A role that can read `traces` but not `logs` is accepted: sessions and steps app
 
 ## Registering the database as an instance
 
-Register the database on the Configure page, accessible from the home page's Configure Instances button or from Settings > Configure instance in the header.
+Register the database on the Configure Instances page.
 
-1. Open the Configure Instances page.
+1. Select the cluster name at the top of the sidebar, then Configure Instances.
 
-1. Select Add New.
+1. Select Add Instance. When no instance exists yet, the button reads Configure Instance.
 
 1. Complete the form:
    - Type — Postgres (aidb_otel).
@@ -123,9 +156,9 @@ Register the database on the Configure page, accessible from the home page's Con
 
 1. Select Add Instance.
 
-The backend opens a read-only connection and checks the `aidb_otel` layout, columns, and privileges. The result appears above the instance list: Connection verified when everything is in place, otherwise a warning or error with the reason appears. To run the check again later, use the Verify the stored connection action on the instance row. Each database appears as one cluster on the home page; selecting it opens the cluster's [Dashboard](./dashboard). Agent activity appears within seconds of the first agent call.
+The backend opens a read-only connection and checks the `aidb_otel` layout, columns, and privileges. The result appears below the instance list: Connection verified when everything is in place, otherwise a warning or error with the reason appears. To run the check again later, use the Verify the stored connection action on the instance row. Each database appears as one cluster in the cluster menu; selecting it opens the cluster's [Dashboard](./dashboard). Agent activity appears within seconds of the first agent call.
 
-Credentials are encrypted at rest and never returned to the browser. To rotate them, update the password or certificates on the source database, then use the Edit connection credentials action on the instance row and enter the new values. Certificate fields left empty keep the stored certificates. Verify the connection again afterward.
+Credentials are encrypted at rest and never returned to the browser. To rotate them, update the password or certificates on the source database, then use the Edit connection credentials action on the instance row and enter the new values. Certificate fields left empty keep the stored certificates. Edit Connection can also rename the instance. Leave the connection string empty to keep the stored one. Verify the connection again afterward.
 
 To be notified when an agent's denial pattern changes, configure a webhook for the instance. See [Receiving notifications](./notifications).
 
@@ -142,10 +175,12 @@ Use this table to resolve the messages the viewer shows when it can't read an `a
 | Instance connection configuration is invalid | The DSN has an unsupported query parameter, or only one of client certificate and key is set | Fix the DSN or provide both client certificate fields with Edit connection credentials.             |
 | Unsupported aidb_otel schema             | The `aidb_otel` tables don't match the 7.7.0 layout, for example on an older or pre-release `aidb` build. The message names the column that differs. | Upgrade the extension to 7.7.0 or later.                                                               |
 | Connected, no telemetry rows yet         | No agent calls recorded yet: `aidb.otel_client` is still `noop`, the agent backends predate the change, or old rows were deleted | Set `aidb.otel_client` to `database` with `ALTER SYSTEM` and reload, then reconnect the agent applications. |
+| Connected, no internal telemetry rows yet | The same, on `aidb` 7.9.0 or later, where the viewer reads only the records `aidb` marks as internal | The same as for Connected, no telemetry rows yet. |
+| Unsupported telemetry schema             | The viewer can't read this `aidb_otel` layout. Shown on the Activity and session pages. | Upgrade the extension to 7.7.0 or later. |
 | Connection verified, with "log records are not readable" | The role can read `aidb_otel.traces` but not `aidb_otel.logs` | `GRANT SELECT ON TABLE aidb_otel.logs TO governance_viewer;`                                            |
 
 The same titles appear on the Activity and session pages when a query fails there, together with a hint and a Retry button.
 
 ## Handling retention and missing data
 
-Account for retention when you read results: the viewer shows only what is still in `aidb_otel`. If retention deletes part of a call, the remaining steps still appear, but the viewer doesn't reconstruct the deleted part. A call deleted completely no longer opens. Each session reads at most 1,000 traces, 5,000 spans, and 5,000 log records.
+Account for retention when you read results: the viewer shows only what is still in `aidb_otel`. If retention deletes part of a call, the remaining steps still appear, but the viewer doesn't reconstruct the deleted part. A call deleted completely no longer opens. The session summary reads at most 1,000 traces, 5,000 spans, and 5,000 log records. The Actions list on the session page isn't limited this way: it loads in pages.
