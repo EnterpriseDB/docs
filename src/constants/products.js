@@ -16,6 +16,11 @@ const products = {
   },
   barman: { name: "Barman" },
   "EDB Advanced Storage Pack": { name: "EDB Advanced Storage Pack" },
+  edb_plugin_for_cnpg: {
+    name: "EDB Postgres® AI Plugin for CloudNativePG™",
+    shortName: "EDB Plugin for CNPG",
+    iconName: IconNames.KUBERNETES,
+  },
   edb_plus: { name: "EDB*Plus" },
   "edb-postgres-ai": {
     name: "EDB Postgres AI",
@@ -214,6 +219,11 @@ const products = {
   "clickhouse-mcp": {
     name: "EDB Postgres AI for ClickHouse® MCP Server",
     shortName: "MCP Server",
+    iconName: IconNames.IMPROVE,
+  },
+  chem: {
+    name: "EDB Postgres AI for ClickHouse® Enterprise Manager",
+    shortName: "Enterprise Manager",
     iconName: IconNames.IMPROVE,
   },
   pg_stat_ch: {
