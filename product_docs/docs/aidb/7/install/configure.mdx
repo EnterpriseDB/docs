@@ -171,7 +171,7 @@ AIDB has limited air-gapped support. The built-in CPU model runtimes (Candle and
 
 ## Configuring AIDB parameters (GUCs)
 
-AIDB exposes a set of Postgres configuration parameters, known as GUCs (Grand Unified Configuration, Postgres's term for its runtime settings), in the `aidb.*` namespace. Set them in `postgresql.conf`, per-session with `SET`, or per-connection with `-c`. Parameters that enable background workers are an exception. See [Workers enabled by settings](default-footprint#workers-enabled-by-settings). Only `aidb.encode_memo`, `aidb.download_log_level`, and `aidb.download_max_attempts` are `USERSET`, so any role can change them for its own session. All other parameters are `SUSET`, so only superusers, or roles granted `SET` on the parameter, can change them. The sections below cover threading limits, the model cache, the encode memo, model downloads, llama.cpp native logs, remote model requests, network egress, credential environment variables, tool results, and OpenTelemetry tracing.
+AIDB exposes a set of Postgres configuration parameters, known as GUCs (Grand Unified Configuration, Postgres's term for its runtime settings), in the `aidb.*` namespace. Set them in `postgresql.conf`, per-session with `SET`, or per-connection with `-c`. Parameters that enable background workers are an exception. See [Workers enabled by settings](default-footprint#workers-enabled-by-settings). Only `aidb.encode_memo`, `aidb.download_log_level`, and `aidb.download_max_attempts` are `USERSET`, so any role can change them for its own session. All other parameters are `SUSET`, so only superusers, or roles granted `SET` on the parameter, can change them. The sections below cover threading limits, the model cache, the encode memo, model downloads, llama.cpp native logs, remote model requests, network egress, credential environment variables, pipeline memory, tool results, and OpenTelemetry tracing.
 
 ### Threading limits
 
@@ -200,7 +200,7 @@ See [Threading limits](threading-limits) for what these two parameters control, 
 
 #### `aidb.max_model_cache_size`
 
-Set the maximum memory, in MB, that each process uses to cache loaded local models. The value accepts unit suffixes, such as `'2GB'`. `0` means no limit. The default is a quarter of the host's RAM, computed when the extension loads. In a container, AIDB reads the host's RAM, not the container's memory limit. Only a superuser can set this parameter.
+Set the maximum memory, in MB, that each process uses to cache loaded local models. The value accepts unit suffixes, such as `'2GB'`. `0` means no limit. The default is a quarter of the host's RAM, or of the container's memory limit when that is lower, computed when the extension loads. Only a superuser can set this parameter.
 
 The limit applies to each backend and background worker separately, so each process can fill its own cache up to the limit. Only local models (BERT, CLIP, T5, Llama, and llama.cpp) count toward the limit. Remote models hold no weights locally and count as about 0.
 
@@ -410,6 +410,73 @@ See [Credentials from environment variables](../reference/models#credentials-fro
 To limit the hosts a secret is sent to, add a file named `<file>_HOST` next to a secret file, or a file named `host` in a secret directory. It holds an [endpoint pattern](../integrating-models/credentials#endpoint-patterns). AIDB never reads a file ending in `_HOST` as a secret. Changes to the files take effect on the next call.
 
 See [Credentials from a Kubernetes Secret](../reference/models#credentials-from-a-kubernetes-secret).
+
+### Pipeline memory
+
+| Parameter                         | Type    | Default                      | Description |
+|-----------------------------------|---------|------------------------------|-------------|
+| `aidb.max_pipeline_record_memory` | integer | 1/8 of memory, at most `2GB` | Largest single pipeline input, such as a volume file or a source table value, that AIDB reads into memory. An input over the limit isn't read and is logged as a record error. `0` means no limit. `SUSET`. |
+| `aidb.max_pipeline_batch_memory`  | integer | 1/8 of memory, at most `2GB` | Largest total size of the source values that one pipeline batch reads, and the size at which a step passes its output to the next step. `0` means no limit. `SUSET`. |
+
+Both values are in MB and accept unit suffixes, such as `'512MB'`. The default is an eighth of the host's RAM, or of the container's memory limit when that is lower, at most 2 GB. AIDB computes it when the extension loads.
+
+#### `aidb.max_pipeline_record_memory`
+
+This parameter is the largest single input that AIDB reads into memory. AIDB checks an input's size before it reads, decodes, or renders the input, and refuses an input that's over the limit. It checks the following inputs:
+
+-   **Volume files** that a pipeline reads, that `aidb.read_volume_file()` reads, or that retrieval from a volume source reads.
+-   **Source table values** that a Background mode pipeline or a manual run with `aidb.run_pipeline()` reads: `text` and `bytea` values, and large objects. In Live mode, AIDB checks only large objects, because a `text` or `bytea` value is already in memory when the trigger passes it to AIDB.
+-   **Images** that a model decodes in the Postgres process: `llamacpp_ocr` models, used by `aidb.perform_ocr()` and the `PerformOcr` step, and `clip_local` models, used by `aidb.encode_image()`, `KnowledgeBase` steps, and retrieval over images. AIDB checks the decoded size, about width × height × 4 bytes, not the size of the file. Models that send the image to a service, such as NIM models, aren't checked.
+-   **PDF pages** that `aidb.pdf_to_image()` and the `PdfToImage` step render. AIDB checks each page's size at the configured `dpi`, about width × height × 4 bytes, before it renders the page.
+
+In a pipeline, an input over the limit is a `RecordPermanent` record error in the pipeline's [error log](../data-pipelines/orchestration/error-log). The pipeline processes the other records. In a direct function call, it's an `ERROR`. If one page of a PDF is over the limit, the whole PDF fails, and no page of it is output. The message names the input, its size, and the limit, and says how to bring the input under the limit:
+
+```
+ERROR:  volume object 'big.txt' is 2 MB (2097152 bytes), over the aidb.max_pipeline_record_memory limit of 1 MB (1048576 bytes). Raise aidb.max_pipeline_record_memory (a superuser setting; 0 removes the limit), or split or remove the file.
+```
+
+To process a refused input:
+
+1.  Bring the input under the limit, or have a superuser raise the limit. To bring it under the limit, split or remove the file, shrink or split the table value, downscale the image, or lower the `dpi` option or split the PDF.
+
+    A session-level `SET` doesn't reach the background worker. For a Background mode pipeline, raise the limit with `ALTER SYSTEM` and reload the configuration:
+
+    ```sql
+    ALTER SYSTEM SET aidb.max_pipeline_record_memory = '4GB';
+    SELECT pg_reload_conf();
+    ```
+
+1.  Retry the records with [`aidb.requeue_pipeline_errors()`](../data-pipelines/orchestration/error-log#requeuing-failed-records). If the pipeline isn't in Background mode, then run it with `aidb.run_pipeline()`. Raising the limit alone doesn't make a pipeline read the input again.
+
+A source column of another type, such as `jsonb`, `json`, or `character(n)`, is converted to text before AIDB can measure it, so Postgres builds the whole value in memory first. A value over the limit is still a record error, but a value whose text form is over about 1 GB fails the whole batch.
+
+Rendering a PDF page uses more memory than the checked size: about three times the page's size at its peak.
+
+#### `aidb.max_pipeline_batch_memory`
+
+This parameter limits how much source data one pipeline batch holds in memory, in addition to the number of records that the pipeline's `batch_size` allows. It applies to Background mode pipelines and to manual runs with `aidb.run_pipeline()`.
+
+When AIDB fills a batch, it adds records until the next record would take the total size of the batch over the limit. The records it leaves out keep their place in the backlog, and a later batch reads them. A batch always takes its first record, so a record larger than this limit, but within `aidb.max_pipeline_record_memory`, is read in a batch of its own. With large values, a pipeline runs more batches.
+
+AIDB knows the size of each value before it reads it:
+
+-   For table sources, it uses `octet_length()` of `text` and `bytea` values and the size of each large object. A `bytes` source column whose type isn't `bytea` isn't sized, and its values don't count toward the limit.
+-   For volume sources, it uses the file sizes in the volume listing.
+
+The limit also applies to what the steps produce. A step whose output can be much larger than its input, such as `PdfToImage`, `ParsePdf`, `ParseDocument`, `ParseHtml`, `PerformOcr`, or `ChunkText`, processes one record at a time. It passes its output to the next step whenever the output reaches this limit or `batch_size` items. AIDB checks the size after each record, so the output can go over the limit by the output of one record. For example, with a limit of 512 MB, a `PdfToImage` step that holds 500 MB of pages and then renders a PDF with 300 MB of pages holds 800 MB before it passes them on. In a pipeline with several of these steps, each step can hold up to the limit plus the output of one record at the same time. The `KnowledgeBase` and `SummarizeText` steps get their whole input at once, because they send it to the model in batches.
+
+Live mode pipelines read one record at a time, so the limit on source values doesn't apply to them. The limit on step output does.
+
+A single record whose output is very large, such as a PDF with thousands of pages, is still held in memory whole.
+
+A session-level `SET` applies to that session's manual runs and to the Live mode pipelines that its writes trigger. Background mode pipelines use the server value. To change it, use `ALTER SYSTEM` or `postgresql.conf` and reload the configuration. The background worker applies the new value from its next batch:
+
+```sql
+ALTER SYSTEM SET aidb.max_pipeline_batch_memory = '512MB';
+SELECT pg_reload_conf();
+```
+
+Lower the limit if pipelines that read large documents or files use too much memory. Raise it, or set it to `0`, if batches are too small to make good use of a model.
 
 ### Tool results
 
