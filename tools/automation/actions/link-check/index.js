@@ -659,13 +659,12 @@ function cleanup() {
         (args.forceRelativeLinks && !rawExts.includes(ext))
       )
         relative = path.posix.relative(currentDirname, relative);
-      // if versioned and pointing to same product+version, use /current/ path (don't do this for image URLs)
+      // if versioned and pointing to same product+version, use /current/ path
       else if (
         version &&
         product &&
         metadata.version === version &&
-        metadata.product === product &&
-        !isImageUrl
+        metadata.product === product
       )
         relative = replacePathVersion(relative, "current");
       // if versioned and pointing to latest, use "latest" path
@@ -705,9 +704,7 @@ function cleanup() {
       let test = normalizeUrl(url, metadata.canonical, metadata.index);
       if (!test.href.startsWith(docsUrl)) return url;
       if (test.href === docsUrl) return url;
-      const ext = path.posix.extname(test.pathname);
-      const isImageUrl = imageExts.includes(ext);
-      if (!isImageUrl && /\/current[\/#?]/.test(url)) {
+      if (/\/current[\/#?]/.test(url)) {
         test = normalizeUrl(
           url.replace(/\/current([\/#?])/, "/" + metadata.version + "$1"),
           metadata.canonical,
