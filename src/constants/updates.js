@@ -2,6 +2,64 @@ import IconNames from "../components/icon/iconNames";
 
 export const updates = [
   {
+    title: "Hybrid Manager 1.5",
+    icon: IconNames.MODULE,
+    description:
+      "Hybrid Manager 1.5.0 is the new Long Term Support release and consolidates Innovation Releases 2026.7 through 2026.11. It adds project resource quotas, operator-driven disaster recovery, and an embedded ClickHouse backend for Query Diagnostics, metrics and alerting, and it removes the migration scenario, Langflow and the Pipeline Designer. Every Postgres cluster that Hybrid Manager manages restarts during the upgrade.",
+    url: "/edb-postgres-ai/latest/hybrid-manager/",
+    moreUrl:
+      "/edb-postgres-ai/1.5/hybrid-manager/release_notes/hm_1.5.0_rel_notes/",
+  },
+  {
+    title: "WarehousePG 7.7",
+    icon: IconNames.WHPG,
+    description:
+      "WarehousePG 7.7.0 adds staged scan, runtime filters and window top-N query optimizations, which are on by default and change query plans, plus TLS encryption for interconnect proxy traffic. It also includes the fix for CVE-2026-6460 and other security fixes.",
+    url: "/warehousepg/latest/",
+    moreUrl: "/warehousepg/latest/release_notes/7.7.0_rel_notes/",
+  },
+  {
+    title: "Trusted Postgres Architect 23.46",
+    icon: IconNames.INSTANCES,
+    description:
+      "TPA 23.46.0 adds a direct upgrade path from PGD 4 to PGD 6, support for Postgres 19 in tpaexec configure, and a command journal that records tpaexec invocations. Deploying to existing PGD 6 clusters can raise Postgres settings to the PGD 6 minimums and restart Postgres, and Debian 11 is now a legacy distribution.",
+    url: "/tpa/latest/",
+    moreUrl: "/tpa/latest/rel_notes/tpa_23.46.0_rel_notes/",
+  },
+  {
+    title: "Lasso 5",
+    icon: IconNames.TOOLS,
+    description:
+      "Lasso 5.0.3 is a major release that rewrites Lasso in Go as a single binary and lets it run inside Kubernetes clusters, including CloudNativePG and Hybrid Manager. It adds scheduled collection, file output for hosts that can't reach Systems Insights, and parallel collection. You can't upgrade from Lasso 4, so a new install is needed.",
+    url: "/lasso/latest/",
+    moreUrl: "/lasso/latest/release-notes/",
+  },
+  {
+    title: "EDB Postgres® AI for CloudNativePG™ Global Cluster 2.2.1 and 1.2.3",
+    icon: IconNames.MODULE,
+    description:
+      "The 2.2.1 release improves Raft consensus health reporting and the reliability of rolling updates and physical node joins. It also updates the default PGD image to PostgreSQL 18.7 and PGD 6.5.1. Both 2.2.1 and 1.2.3 add support for Kubernetes 1.37 and include security fixes.",
+    url: "/postgres_distributed_for_kubernetes/latest/",
+    moreUrl:
+      "/postgres_distributed_for_kubernetes/latest/rel_notes/2_2_1_rel_notes/",
+  },
+  {
+    title: "EDB Postgres® AI for CloudNativePG™ Cluster 1.31.0, 1.30.3, and 1.28.7",
+    icon: IconNames.KUBERNETES_MONO,
+    description:
+      "EDB Postgres® AI for CloudNativePG™ Cluster 1.31.0 brings safer failover and switchover, native OpenTelemetry log export, improved declarative management of databases and roles, and in-place Pod resizing. 1.31.0, 1.30.3, and 1.28.7 include PostgreSQL 19 support.",
+    url: "/postgres_for_kubernetes/latest/",
+    moreUrl: "/postgres_for_kubernetes/latest/rel_notes/1_31_0_rel_notes/",
+  },
+  {
+    title: "EDB .NET Connector 11.0.0.1",
+    icon: IconNames.CONNECT,
+    description:
+      "EDB .NET Connector 11.0.0.1 merges with the community Npgsql 11.0 driver. It drops the net8.0 and net9.0 targets in favor of netstandard builds, removes the separate dependency injection package, and makes the Multiplexing keyword obsolete.",
+    url: "/net_connector/latest/",
+    moreUrl: "/net_connector/latest/release_notes/11.0.0.1_rel_notes/",
+  },
+  {
     title: "Analytics Accelerator 1.12",
     icon: IconNames.BIG_DATA,
     description:
