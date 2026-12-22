@@ -25,7 +25,7 @@ ALTER DATABASE your_database SET aidb.otel_collector_enabled = on;
 
 With `aidb.otel_client = 'database'` alone, AIDB stores each record in the transaction of the call that produced it. A denied call raises an error and rolls back, so its record rolls back too, and AIDB can't store records in a read-only transaction. The internal collector stores them in a transaction of its own. See [Storing telemetry through the collector](../reference/observability#storing-telemetry-through-the-collector) for the collector's slots, modes, and counters.
 
-AIDB reads both settings once, when a backend first records telemetry, so a change reaches new sessions only. Set `aidb.otel_collector_enabled` for the database or the instance, because a session-level setting doesn't start a collector.
+AIDB reads `aidb.otel_client` and `aidb.otel_collector_enabled` once, when a backend first records telemetry, so a change reaches new sessions only. Set `aidb.otel_collector_enabled` for the database or the instance, because a session-level setting doesn't start a collector.
 
 Only the `database` exporter writes records into `aidb_otel.traces`, where you can query them in SQL. The other exporter choices, `noop` (the default, which discards everything), `stdout`, and `log`, send the same spans elsewhere or nowhere.
 
@@ -51,10 +51,10 @@ Each record is a span named `purpose_decision`, carrying these attributes:
 |-----------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `aidb.agent.decision.decision_id`       | A UUID minted for this decision. Appears in a [denial's error message](#finding-the-record-from-a-denial).                                                                                      |
 | `aidb.agent.decision.action_status`     | `allowed` or `denied`.                                                                                                                                                                          |
-| `aidb.agent.decision.interaction_point` | Always `sql_exec` — the only interaction point AIDB records against today.                                                                                                                      |
+| `aidb.agent.decision.interaction_point` | Always `sql_exec`.                                                                                                                                                                              |
 | `aidb.agent.decision.principal` | The calling user's Postgres identity, captured before switching to the purpose's role. |
 | `aidb.agent.decision.agent_role`        | The role the purpose resolved to.                                                                                                                                                               |
-| `aidb.agent.decision.purpose_version`   | The version of the effective purpose that resolved to `agent_role`. Added in AIDB 7.10.0. See [Finding the role a purpose had at decision time](#finding-the-role-a-purpose-had-at-decision-time). |
+| `aidb.agent.decision.purpose_version`   | The version of the effective purpose that resolved to `agent_role`. See [Finding the role a purpose had at decision time](#finding-the-role-a-purpose-had-at-decision-time). |
 | `aidb.agent.kind`                       | `internal` for an agent that AIDB runs, or `external` for a registered external agent.                                                                                                          |
 | `gen_ai.agent.id`                       | The agent's ID. For an external agent, the `id` of its registration.                                                                                                            |
 | `gen_ai.agent.name`                     | The agent's name. For an external agent, the name of its registration.                                                                                                                          |
@@ -72,7 +72,7 @@ Each record is a span named `purpose_decision`, carrying these attributes:
 | `escalation_blocked`      | A privilege-escalation attempt was blocked — either by the engine after the role was assumed (`RESET ROLE`, `SET ROLE`, `SET SESSION AUTHORIZATION`, or any other privilege-gated GUC without a `pg_parameter_acl` grant), or pre-execution, before the statement ever reached Postgres (a bare `RESET ROLE`, `RESET ALL`, or `DISCARD ALL` tool body). |
 | `pre_execution_rejected`  | The SQL provided to the tool failed pre-execution validation.                                                                                                                                                                                                                                                                                           |
 
-A call by an external agent can also be denied for the reasons that [Registering external agents](../reference/external-agents#understanding-refusals) lists, such as `registration_revoked` or `purpose_role_not_allowed`. These calls record `aidb.agent.kind` as `external`, and the error returned to the caller names the `decision_id`.
+A call by an external agent can also be denied for the reasons that the [External agents reference](../reference/external-agents#understanding-refusals) lists, such as `registration_revoked` or `purpose_role_not_allowed`. These calls record `aidb.agent.kind` as `external`, and the error returned to the caller names the `decision_id`.
 
 The denial reason is set based on whichever error actually stopped the statement, not everything the statement attempted. Postgres executes a statement single-pass and halts at the first error it raises, so an escalation attempt nested inside a function call, subquery, or `DO` block is never reached if something else in the same statement fails first:
 
@@ -81,21 +81,21 @@ The denial reason is set based on whichever error actually stopped the statement
 
 In both cases, use the recorded SQL in `db.query.text` to inspect what the agent attempted.
 
-### Version-specific decision details
+### Effective purpose, relations, and purpose version
 
-AIDB 7.8.0 and later record the effective purpose used for the decision. This can differ from the agent's configured purpose when a delegated agent runs under its caller's purpose.
+A decision record names the effective purpose used for the decision. This can differ from the agent's configured purpose when a delegated agent runs under its caller's purpose.
 
-AIDB 7.9.0 adds the relations referenced by the SQL statement and more detail about PostgreSQL privilege errors. See [Relation and denial attributes](#relation-and-denial-attributes).
+A record also lists the relations referenced by the SQL statement and gives detail about PostgreSQL privilege errors. See [Relation and denial attributes](#relation-and-denial-attributes).
 
-AIDB 7.10.0 adds the version of the effective purpose. Each purpose change is stored in [`aidb.purpose_history`](../reference/purposes#aidbpurpose_history), and a decision's `purpose_version` identifies which version it ran under.
+A record names the version of the effective purpose. Each purpose change is stored in [`aidb.purpose_history`](../reference/purposes#aidbpurpose_history), and a decision's `purpose_version` identifies which version it ran under.
 
 AIDB resolves the role once per agent run, so every decision in a run names the same version, even if the purpose changes during the run. Separate calls in one conversation resolve the role again and can name different versions.
 
-Older records don't gain these fields after an upgrade. Records written before AIDB 7.10.0 have no `purpose_version`, so the history can't show which version of the purpose applied to them. For field names, limits, and availability, see [Decision attributes](../reference/observability#recording-purpose-enforcement-decisions).
+A record keeps the fields it was written with. A record without `purpose_version` can't show which version of the purpose applied to it. For field names, limits, and availability, see [Decision attributes](../reference/observability#recording-purpose-enforcement-decisions).
 
 ## Finding the role a purpose had at decision time
 
-A decision record names a purpose and, starting in AIDB 7.10.0, the version of that purpose. Join the purpose name and version to `aidb.purpose_history` to see the role, description, and change details in force for that decision:
+A decision record names a purpose and the version of that purpose. Join the purpose name and version to `aidb.purpose_history` to see the role, description, and change details in force for that decision:
 
 ```sql
 SELECT t.decision_id, h.role, h.description, h.valid_from, h.valid_to, h.changed_by
@@ -114,7 +114,7 @@ Keep these points in mind when you use the query:
 
 - OTLP JSON stores 64-bit integers as strings, so the query reads `intValue` as text and casts it to `int`.
 - The query reads `payload_json`. With `aidb.otel_client_storage_format = 'binary'`, `payload_json` is `NULL` and the query returns no rows. To resolve decisions in SQL, use `'json'` or `'both'`.
-- The query returns no rows for records written before AIDB 7.10.0, which have no `purpose_version`.
+- The query returns no rows for a record that has no `purpose_version`.
 - The result shows the role the purpose resolved to, not the privileges that role held at decision time. To establish what a decision could access, combine the result with a log of `GRANT` and `REVOKE` statements, for example from pgAudit or EDB Audit. See [Understanding what the history records](../reference/purposes#understanding-what-the-history-records).
 
 ## Finding unused permissions
@@ -226,7 +226,7 @@ In the following two cases, the agent's statement can be refused access to an ob
 
 - If a function catches the denial and continues, the error never reaches AIDB, so the decision is recorded as `allowed`.
 
-- PL/Perl and PL/Tcl convert a denial to SQLSTATE `38000`. The call fails and the error does reach AIDB, but AIDB no longer sees a privilege error (`42501`). The decision is `allowed` with a failed call.
+- PL/Perl and PL/Tcl convert a denial to SQLSTATE `38000`. The call fails and the error does reach AIDB, but AIDB doesn't see a privilege error (`42501`). The decision is `allowed` with a failed call.
 
 ### Queried objects that are missing from `referenced_relations`
 
@@ -326,5 +326,5 @@ ORDER BY id DESC
 LIMIT 10;
 ```
 
-Starting in AIDB 7.9.0, add `source = 'internal'` to decision queries to exclude decisions reported by external telemetry senders. Older rows retained during upgrade are also labeled `internal`, but their original source wasn't recorded. See [Common columns](../reference/observability#common-columns).
+Add `source = 'internal'` to decision queries to exclude decisions reported by external telemetry senders. See [Common columns](../reference/observability#common-columns).
 

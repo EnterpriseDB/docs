@@ -78,7 +78,7 @@ GRANT aidb_users TO alice;
 
 `alice` now inherits whatever privileges `aidb_users` has — for example, `EXECUTE` on routines in the `aidb` schema.
 
-Membership in `aidb_users` doesn't grant access to your own data. Give `alice` (not `aidb_users`) the privileges it needs on the tables AIDB will read or write. This example grants access to three arbitrary tables that would ordinarily be source tables used in a pipeline:
+Membership in `aidb_users` doesn't grant access to your own data. Give `alice` (not `aidb_users`) the privileges it needs on the tables AIDB reads or writes. This example grants access to three arbitrary tables that would ordinarily be source tables used in a pipeline:
 
 ```sql
 GRANT SELECT, INSERT, UPDATE, DELETE
@@ -98,7 +98,7 @@ GRANT CREATE ON SCHEMA public TO alice;
 
 When you create the AIDB extension, Postgres also creates a role named `aidb_governance`, separate from `aidb_users`. The role exists to give an auditor or monitoring tool read access to the trace, log, and metric data AIDB records for [observability](../reference/observability), without also granting that auditor or tool the ability to use AIDB's functions.
 
-- Purpose: `aidb_governance` can read the `aidb_otel.metrics`, `aidb_otel.logs`, and `aidb_otel.traces` tables, run the manual retention cleanup function, starting in AIDB 7.10.0, read the [purpose change history](../reference/purposes#aidbpurpose_history), and list an agent's [unused permissions](../governance/decision-records#finding-unused-permissions). It can also read the `id`, `name`, `purpose`, and `created_at` columns of `aidb.agents` (and, since 7.10.0, the `input_token_budget` and `output_token_budget` columns), and it's the only role that can create, change, and delete agent purposes. See [Permissions](../agents/creating-agents#permissions).
+- Purpose: `aidb_governance` can read the `aidb_otel.metrics`, `aidb_otel.logs`, and `aidb_otel.traces` tables, run the manual retention cleanup function, read the [purpose change history](../reference/purposes#aidbpurpose_history), and list an agent's [unused permissions](../governance/decision-records#finding-unused-permissions). It can also read the `id`, `name`, `purpose`, `created_at`, `input_token_budget`, and `output_token_budget` columns of `aidb.agents`, and it's the only role that can create, change, and delete agent purposes. See [Permissions](../agents/creating-agents#permissions).
 
 - Security: By default, `aidb_governance` is the only non-superuser role granted `SELECT` on the `aidb_otel.*` tables. Administrators can grant a separate role read access to selected tables. For EDB Agent Governance, use a [dedicated viewer role](/agent-governance/latest/connecting_aidb/#creating-the-viewer-role) to avoid granting retention cleanup and purpose-management privileges.
 
@@ -156,7 +156,7 @@ GRANT aidb_admins TO <your_admin_role>;
 
 A role that doesn't inherit privileges from `aidb_admins`, because it's `NOINHERIT` or was granted the role `WITH INHERIT FALSE`, isn't treated as an admin.
 
-Members of `aidb_admins` can also disable or delete a pipeline whose owner role no longer exists. For the steps and the privileges you need, see [Recovering a pipeline with a renamed or dropped owner role](../data-pipelines/troubleshooting#recovering-a-pipeline-with-a-renamed-or-dropped-owner-role).
+Members of `aidb_admins` can also disable or delete a pipeline whose owner role doesn't exist. For the steps and the privileges you need, see [Recovering a pipeline with a renamed or dropped owner role](../data-pipelines/troubleshooting#recovering-a-pipeline-with-a-renamed-or-dropped-owner-role).
 
 For more information about credentials, see [Model credentials](../integrating-models/credentials).
 
@@ -305,7 +305,7 @@ SET aidb.download_max_attempts = 5;
 
 | Parameter                   | Type    | Default | Range | Description                                                                                                                                                                    |
 |------------------------------|---------|---------|-------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `aidb.enable_llamacpp_logs` | boolean | `false` | —     | Controls whether llama.cpp's own diagnostic output (GGUF metadata, tensor shapes, and backend/model initialization) is written to the server log. `SUSET`. Read once at extension initialization — see below. |
+| `aidb.enable_llamacpp_logs` | boolean | `off`   | —     | Controls whether llama.cpp's own diagnostic output (GGUF metadata, tensor shapes, and backend/model initialization) is written to the server log. `SUSET`. Read once at extension initialization — see below. |
 
 #### `aidb.enable_llamacpp_logs`
 
@@ -446,36 +446,50 @@ To set a limit, see [Setting the limits](../data-pipelines/orchestration/memory-
 
 ### Tool results
 
-| Parameter                    | Type    | Default  | Range               | Description |
-|------------------------------|---------|----------|---------------------|-------------|
-| `aidb.tool_result_max_bytes` | integer | `8MB`    | 1kB–1073741823 bytes | Largest result, in bytes, that the `run_sql_query` tool returns. The value accepts unit suffixes, such as `'16MB'`. `SUSET`. |
+AIDB limits the size of a tool result in two places: the `aidb.tool_result_max_bytes` setting for `run_sql_query`, and a fixed cap on every result that the MCP server returns.
+
+| Parameter                    | Type    | Default  | Range                    | Description |
+|------------------------------|---------|----------|--------------------------|-------------|
+| `aidb.tool_result_max_bytes` | integer | `8MB`    | 1024–1073741823 bytes    | Largest result, in bytes, that the `run_sql_query` tool returns. The value accepts unit suffixes, such as `'16MB'`. `SUSET`. |
 
 #### `aidb.tool_result_max_bytes`
 
-`run_sql_query` measures its result as one JSON array of rows, in text form. When the result is larger than the limit, the call fails with SQLSTATE `54000` and returns no rows. `aidb.run_tool()` reports the failure as a tool error. A result exactly at the limit is returned. To stay under the limit, add a `LIMIT` to the query or select fewer columns.
+`run_sql_query` measures its result as one JSON array of rows, in text form. When the result is larger than the limit, the call fails and returns no rows. A result exactly at the limit is returned. To stay under the limit, add a `LIMIT` to the query or select fewer columns.
 
 AIDB checks the size after each row, so a single very wide row is read in full before the call fails.
+
+How the failure reaches the caller depends on who calls the tool:
+
+- For a registered external agent, `aidb.run_tool` raises SQLSTATE `54000`. See [Calling run_sql_query as an external agent](../mcp-endpoint/external-agents#calling-run_sql_query-as-an-external-agent).
+- For other callers, `aidb.run_tool()` reports the failure as a tool error.
 
 ```sql
 ALTER SYSTEM SET aidb.tool_result_max_bytes = '16MB';
 SELECT pg_reload_conf();
 ```
 
-The MCP server also caps every result at 10 MiB, so raising the setting above 10 MiB doesn't raise the limit for a registered external agent. For a registered external agent, `aidb.run_tool` raises SQLSTATE `54000` when a result is over the limit. Other callers get a tool error. See [Calling run_sql_query as an external agent](../mcp-endpoint/external-agents#calling-run_sql_query-as-an-external-agent).
+#### MCP server result cap
+
+The MCP server caps every result it returns at 10 MB (10,485,760 bytes). The cap applies to `execute_sql`, catalog tools, AIDB agents, and the `run_sql_query` calls of registered external agents, and you can't change it. A larger result returns an error.
+
+For a registered external agent, the smaller of the two limits applies, so raising `aidb.tool_result_max_bytes` above 10 MB doesn't raise the limit. A result that passes `aidb.tool_result_max_bytes` but is over the MCP cap returns an error with no `decision_id`, although AIDB records the decision as allowed.
 
 ### Configuring external agent settings
 
 | Parameter                            | Type    | Default | Description |
 |--------------------------------------|---------|---------|-------------|
-| `aidb.mcp_allow_unregistered_agents` | boolean | `off`   | Whether the MCP server serves logins that aren't registered as external agents. It exists to keep an upgrade from 7.10.1 working. A new installation starts with default value `off`, and an upgrade from 7.10.1 sets it `on` for the current database. `SUSET`. |
+| `aidb.mcp_allow_unregistered_agents` | boolean | `off`   | Whether the MCP server serves logins that aren't registered as external agents. `SUSET`. |
 
 #### `aidb.mcp_allow_unregistered_agents`
 
-The setting has an effect only on PostgreSQL 18, EDB Postgres Advanced Server 18, and EDB Postgres Extended Server 18. On other builds, and for any login in a database whose extension is older than 7.11, the MCP server serves unregistered logins as before, whatever the setting says.
+The setting has an effect only on PostgreSQL 18, EDB Postgres Advanced Server 18, and EDB Postgres Extended Server 18. On other builds, and in a database whose installed aidb extension doesn't support external agents, the MCP server serves unregistered logins whatever the setting says.
 
-On a build where it has an effect, with the setting off, the MCP server refuses `execute_sql` and catalog tool calls from a login that has no external agent registration, and the login can call only AIDB agents. An AIDB agent runs its tools as the calling login, so an agent whose tools include `run_sql_query` still runs SQL for that login, with the login's own privileges.
+On a build where it has an effect, the setting controls what an unregistered login, meaning a login with no external agent registration, can do through the MCP server:
 
-An upgrade sets the setting to `on` so existing MCP clients keep working, and a new installation starts with it `off`. Prefer registering a login as an external agent where that covers what the login does. See [Understanding the limits of registered external agents](../mcp-endpoint/external-agents#understanding-the-limits-of-registered-external-agents) for why some logins stay unregistered and for the plan to deprecate this setting.
+- `on`: The MCP server serves the login as usual, with `execute_sql`, catalog tools, and AIDB agents.
+- `off`: The MCP server refuses the login's `execute_sql` and catalog tool calls, and the login can call only AIDB agents. The refusal reads `login "<role>" is not registered as an external agent and aidb.mcp_allow_unregistered_agents is off`. An AIDB agent runs its tools as the calling login, so an agent whose tools include `run_sql_query` still runs SQL for that login, with the login's own privileges.
+
+A registered external agent is read-only and has the single tool `run_sql_query`. A login that needs more stays unregistered and needs the setting `on`. Prefer registering a login as an external agent where that covers what the login does. See [Understanding the limits of registered external agents](../mcp-endpoint/external-agents#understanding-the-limits-of-registered-external-agents).
 
 The setting takes effect on the next call. Set it for a database to serve unregistered logins, or to refuse them once none needs it:
 
@@ -484,9 +498,11 @@ ALTER DATABASE <database> SET aidb.mcp_allow_unregistered_agents = on;
 ALTER DATABASE <database> SET aidb.mcp_allow_unregistered_agents = off;
 ```
 
+When you restore a dump made with `pg_dump --create` or `pg_dumpall`, or restore with `pg_restore --create`, the database keeps its value of the setting.
+
 The setting is a serving policy of the MCP server, not a security boundary. A login that connects to Postgres directly isn't affected by it.
 
-See [Registering external agents](../mcp-endpoint/external-agents) and [Upgrading from 7.10.1](../release-notes/7/aidb_7.11.0_rel_notes#upgrading-from-7101).
+See [Registering external agents](../mcp-endpoint/external-agents).
 
 ### Semantic knowledge base audit log
 
@@ -525,7 +541,7 @@ With `aidb.otel_client = 'database'`, each backend stores its own telemetry insi
 
 | Parameter                       | Type    | Default | Range        | Description                                                                                                                                                                                                                                                                             |
 |---------------------------------|---------|---------|--------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `aidb.otel_collector_enabled`   | boolean | `false` | —            | Starts a collector for the database, and makes backends with `aidb.otel_client = 'database'` hand their telemetry to it. Set it for one database with `ALTER DATABASE <db> SET`, or for the instance in `postgresql.conf` or with `ALTER SYSTEM`. `SUSET`.                              |
+| `aidb.otel_collector_enabled`   | boolean | `off`   | —            | Starts a collector for the database, and makes backends with `aidb.otel_client = 'database'` hand their telemetry to it. Set it for one database with `ALTER DATABASE <db> SET`, or for the instance in `postgresql.conf` or with `ALTER SYSTEM`. `SUSET`.                              |
 | `aidb.otel_collector_slots`     | integer | `0`     | 0–64         | The number of databases that can use the collector at once. Each database takes one slot. `0` reserves no shared memory and turns the collector off. Postmaster setting: needs `aidb` in `shared_preload_libraries` and a restart.                                                       |
 | `aidb.otel_collector_slot_size` | integer | `8MB`   | 64kB–1GB     | The shared memory that each slot reserves, and the largest batch a backend can hand over at once. The server reserves `aidb.otel_collector_slots` times this size at startup. Postmaster setting: needs `aidb` in `shared_preload_libraries` and a restart.                                |
 | `aidb.otel_collector_mode`      | enum    | `sync`  | `sync`, `async` | How long a backend waits after it hands over telemetry. `sync` waits until the collector stores it, so the rows are in `aidb_otel` when the call returns. `async` waits only for space in the queue, which is faster. `SUSET`.                                                       |
@@ -540,8 +556,8 @@ The `database` client stores telemetry with an `INSERT`, which a read-only trans
 
 | Parameter                                  | Type    | Default | Description                                                                                                                                                                    |
 |---------------------------------------------|---------|---------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `aidb.otel_capture_query_parameters`        | boolean | `false` | Also record each captured SQL statement's bound parameter values in the `db.query.text` trace attribute.                                                                          |
-| `aidb.otel_capture_own_telemetry_params`    | boolean | `false` | When the above is on, also show AIDB's own writes into `aidb_otel.*` with real parameter values instead of `(suppressed)`.                                                        |
+| `aidb.otel_capture_query_parameters`        | boolean | `off`   | Also record each captured SQL statement's bound parameter values in the `db.query.text` trace attribute.                                                                          |
+| `aidb.otel_capture_own_telemetry_params`    | boolean | `off`   | When the above is on, also show AIDB's own writes into `aidb_otel.*` with real parameter values instead of `(suppressed)`.                                                        |
 
 Both are off by default: parameter values are live application data, not a query's own hand-written literals.
 
@@ -551,10 +567,10 @@ Forwards rows from `aidb_otel.{traces,logs,metrics}` to an external OTLP/HTTP co
 
 | Parameter                          | Type    | Default | Range      | Description                                                                                                                                       |
 |-------------------------------------|---------|---------|------------|-------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `aidb.otel_exporter_enabled`        | boolean | `false` | —          | Enables the exporter worker for a database. `SUSET`.                                                                                                  |
+| `aidb.otel_exporter_enabled`        | boolean | `off`   | —          | Enables the exporter worker for a database. `SUSET`.                                                                                                  |
 | `aidb.otel_exporter_endpoint`       | string  | unset   | —          | Base URL of the OTLP/HTTP collector, for example `http://otel-collector:4318`. `/v1/metrics`, `/v1/logs`, or `/v1/traces` is appended per signal. Empty means the worker never starts. Outbound requests go through AIDB's [egress allowlist](#network-egress). Set the authentication headers with [`AIDB_OTEL_EXPORTER_HEADERS`](#exporter-headers). `SUSET`.  |
 | `aidb.otel_exporter_langfuse_endpoint` | string | unset | — | Base URL of a [Langfuse](https://langfuse.com) OTLP/HTTP endpoint, for example `http://langfuse:3000/api/public/otel`. When set, the exporter sends traces there instead of to `aidb.otel_exporter_endpoint`, and logs and metrics, which Langfuse doesn't ingest, keep going to the general endpoint. The exporter worker starts when either endpoint is set. Set the authentication headers with [`AIDB_OTEL_EXPORTER_LANGFUSE_HEADERS`](#exporter-headers). See [Exporting to Langfuse](../reference/observability#exporting-to-langfuse). `SUSET`. |
-| `aidb.otel_langfuse_attributes_enabled` | boolean | `false` | — | Adds the attributes Langfuse reads to agent spans. On automatically while `aidb.otel_exporter_langfuse_endpoint` is set. `SUSET`. |
+| `aidb.otel_langfuse_attributes_enabled` | boolean | `off`   | — | Adds the attributes Langfuse reads to agent spans. On automatically while `aidb.otel_exporter_langfuse_endpoint` is set. `SUSET`. |
 | `aidb.otel_exporter_timeout_ms`     | integer | `5000`  | 1–600000   | Per-attempt HTTP timeout. `SUSET`.                                                                                                                     |
 | `aidb.otel_exporter_max_retries`    | integer | `5`     | 1–100      | Maximum export attempts for a row before it's marked permanently failed. `SUSET`.                                                                     |
 | `aidb.otel_exporter_batch_size`     | integer | `100`   | 1–1000000  | Maximum rows read per table per export tick. `SUSET`.                                                                                                 |
@@ -590,7 +606,7 @@ Deletes rows older than a retention window from `aidb_otel.{traces,logs,metrics}
 
 | Parameter                          | Type    | Default | Range    | Description                                                                                                     |
 |-------------------------------------|---------|---------|----------|-----------------------------------------------------------------------------------------------------------------|
-| `aidb.otel_cleaner_enabled`         | boolean | `false` | —        | Enables the cleaner worker for a database. `SUSET`.                                                              |
+| `aidb.otel_cleaner_enabled`         | boolean | `off`   | —        | Enables the cleaner worker for a database. `SUSET`.                                                              |
 | `aidb.otel_cleaner_retention_days`  | integer | `365`   | 0–3650   | Rows older than this are deleted. `0` disables cleanup entirely. A cleanup ignores any value set in a session with `SET`. `SUSET`. |
 | `aidb.otel_cleaner_batch_size`      | integer | `5000`  | 1–1000000| Maximum rows deleted per table in a single `DELETE`. `SUSET`.                                                    |
 
@@ -606,7 +622,7 @@ __OUTPUT__
                                      List of installed extensions
        Name            | Version |   Schema   |                        Description
 -----------------------+---------+------------+------------------------------------------------------------
- aidb                  | 7.6.0   | aidb       | aidb: makes it easy to build AI applications with postgres
+ aidb                  | 7.11.0  | aidb       | aidb: makes it easy to build AI applications with postgres
  pgfs                  | 3.3.0   | pgfs       | pgfs: enables access to filesystem-like storage locations
  vector                | 0.8.0   | public     | vector data type and ivfflat and hnsw access methods
 ```
