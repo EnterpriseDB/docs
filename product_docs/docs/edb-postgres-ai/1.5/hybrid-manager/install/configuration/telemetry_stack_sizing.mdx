@@ -26,13 +26,79 @@ Storage speed affects how well the telemetry stack performs, so use SSD-backed s
 
 ClickHouse Keeper also needs fast writes, because it writes every change to disk. If Keeper shares a disk with ClickHouse or other write-heavy workloads, put it on a separate disk. To do so, set its StorageClass with `spec.componentsParameters.upm-clickhouse.keeper.storageClass` in your `HybridControlPlane` custom resource (CR) before you install. Changing it later means recreating Keeper's volume.
 
-The telemetry collector reads its whole disk queue each time it starts. On slow storage, reading the queue can take longer than its startup probe allows, so the collector keeps restarting. To prevent these restarts, lower the `queueSizeBytes` values under `spec.componentsParameters.upm-telemetry-otel-collector.centralCollector.persistence.queues` in your `HybridControlPlane` CR. Smaller queues hold less telemetry during an outage. Lowering the queue sizes doesn't remove telemetry that's already queued.
+### Preventing collector restarts on slow storage
 
-To recover a collector that's already restarting repeatedly, also raise `spec.componentsParameters.upm-telemetry-otel-collector.centralCollector.probes.startup.failureThreshold` to give it time to read the existing queue. Keep the value below 120, because Hybrid Manager reports the collector as failed if it takes more than 20 minutes to start.
+The telemetry collector reads its whole disk queue each time it starts. On slow storage, reading the queue can take longer than its startup probe allows, so the collector keeps restarting. To prevent these restarts, lower the `queueSizeBytes` values under `spec.componentsParameters.upm-telemetry-otel-collector.centralCollector.persistence.queues` in your `HybridControlPlane` CR. Smaller queues hold less telemetry during an outage.
+
+Each signal has its own queue:
+
+| Queue | Default `queueSizeBytes` | Default size |
+| --- | --- | --- |
+| `logs` | `2147483648` | 2 GiB |
+| `traces` | `536870912` | 512 MiB |
+| `metrics` | `536870912` | 512 MiB |
+| `queryStats` | `536870912` | 512 MiB |
+
+On slow storage, start with a quarter of the default sizes, as in this example:
+
+```yaml
+spec:
+  componentsParameters:
+    upm-telemetry-otel-collector:
+      centralCollector:
+        persistence:
+          queues:
+            logs:
+              queueSizeBytes: 536870912 # 512 MiB
+            traces:
+              queueSizeBytes: 134217728 # 128 MiB
+            metrics:
+              queueSizeBytes: 134217728 # 128 MiB
+            queryStats:
+              queueSizeBytes: 134217728 # 128 MiB
+```
+
+A secondary Hybrid Manager forwards telemetry to the primary through a separate set of queues. Set these under `queues.crossdc`, using the same four names. Their defaults are half the sizes in the table.
+
+!!! Warning
+Enter `queueSizeBytes` as a whole number of bytes. A value with a unit, such as `512Mi`, sets the queue size to 0.
+!!!
+
+Hybrid Manager replaces the collector pod when you apply the change, so you don't need to restart it yourself.
+
+### Recovering a collector that keeps restarting
+
+Lowering the queue sizes doesn't remove telemetry that's already queued. To recover a collector that's already restarting repeatedly, also give it more time to read the existing queue by raising `failureThreshold` for its startup probe:
+
+```yaml
+spec:
+  componentsParameters:
+    upm-telemetry-otel-collector:
+      centralCollector:
+        probes:
+          startup:
+            failureThreshold: 115
+```
+
+`failureThreshold` is the number of failed checks allowed before the collector restarts. Checks run every 10 seconds, so the default of 90 allows 15 minutes. Keep the value below 120, because Hybrid Manager reports the collector as failed if it takes more than 20 minutes to start.
+
+If the collector still can't start, the remaining option is to delete its queue volume, the `central-collector-buffer` persistent volume claim (PVC) in the `edb-observability` namespace. This permanently deletes all telemetry still in the queue. Contact EDB Support before you delete it.
 
 ### Using node-local LVM storage
 
-With node-local logical volume manager (LVM) storage, such as TopoLVM, volumes on the same physical disk share its I/O, even when they're separate logical volumes. Heavy ClickHouse writes can then stall Keeper. Give Keeper a StorageClass that's backed by a different physical disk than the one ClickHouse uses. Each of these volumes stays on one node, so also set `spec.componentsParameters.upm-clickhouse.keeper.nodeSelector` in your `HybridControlPlane` CR to the node labels that identify the nodes with that StorageClass. Keeper then runs only on those nodes.
+With node-local logical volume manager (LVM) storage, such as TopoLVM, volumes on the same physical disk share its I/O, even when they're separate logical volumes. Heavy ClickHouse writes can then stall Keeper. Give Keeper a StorageClass that's backed by a different physical disk than the one ClickHouse uses.
+
+Keeper must run on a node that has this storage. With its default settings, TopoLVM handles this for you. If your storage provisioner doesn't, add a label of your choice to the nodes that have the storage, then set it as Keeper's `nodeSelector`. In this example, the StorageClass is `keeper-storage` and the node label is `example.com/keeper-storage`:
+
+```yaml
+spec:
+  componentsParameters:
+    upm-clickhouse:
+      keeper:
+        storageClass: keeper-storage
+        nodeSelector:
+          example.com/keeper-storage: "true"
+```
 
 Alternatively, run Keeper on nodes that don't run ClickHouse. In your `HybridControlPlane` CR, set a pod anti-affinity rule in `spec.componentsParameters.upm-clickhouse.keeper.affinity` that matches the ClickHouse pod label `app.kubernetes.io/name: clickhouse-server`.
 
