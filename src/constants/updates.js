@@ -5,7 +5,7 @@ export const updates = [
     title: "Hybrid Manager 1.5",
     icon: IconNames.MODULE,
     description:
-      "Hybrid Manager 1.5.0 is the new Long Term Support release and consolidates Innovation Releases 2026.7 through 2026.11. It adds project resource quotas, operator-driven disaster recovery, and an embedded ClickHouse backend for Query Diagnostics, metrics and alerting, and it removes the migration scenario, Langflow and the Pipeline Designer. Every Postgres cluster that Hybrid Manager manages restarts during the upgrade.",
+      "Hybrid Manager 1.5.0 is the new LTS release, consolidating Innovation Releases 2026.7 to 2026.11. It adds project resource quotas, operator-driven disaster recovery and ClickHouse-backed observability, and removes the migration scenario, Langflow and the Pipeline Designer.",
     url: "/edb-postgres-ai/latest/hybrid-manager/",
     moreUrl:
       "/edb-postgres-ai/1.5/hybrid-manager/release_notes/hm_1.5.0_rel_notes/",
