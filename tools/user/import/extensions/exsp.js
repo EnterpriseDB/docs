@@ -126,6 +126,10 @@ const TABLE_STYLES = `
   text-align: left;
   padding-left: 2em;
 }
+.ext-table .et-notes::before {
+  content: "↳ ";
+  font-style: normal;
+}
 .ext-table .et-yes,
 .ext-table .et-no {
   margin: 0;
