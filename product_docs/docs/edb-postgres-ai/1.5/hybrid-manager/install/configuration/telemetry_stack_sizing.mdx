@@ -2,6 +2,7 @@
 title: Sizing the telemetry stack
 navTitle: Telemetry stack sizing
 description: Storage requirements for the Hybrid Manager telemetry stack.
+deepToC: true
 ---
 
 Hybrid Manager stores logs, metrics, and traces in the ClickHouse® database. Size its storage for the number of Postgres clusters you manage and their workloads. For an overview of how Hybrid Manager collects and stores this data, see [Understanding the monitoring architecture](../../using_hybrid_manager/monitoring/#understanding-the-monitoring-architecture).
@@ -26,7 +27,7 @@ Storage speed affects how well the telemetry stack performs, so use SSD-backed s
 
 ClickHouse Keeper also needs fast writes, because it writes every change to disk. If Keeper shares a disk with ClickHouse or other write-heavy workloads, put it on a separate disk. To do so, set its StorageClass with `spec.componentsParameters.upm-clickhouse.keeper.storageClass` in your `HybridControlPlane` custom resource (CR) before you install. Changing it later means recreating Keeper's volume.
 
-### Checking your storage
+### Testing storage performance
 
 Before you install Hybrid Manager, check that heavy writes to ClickHouse's storage don't slow down Keeper's. You can use [fio](https://fio.readthedocs.io/en/latest/), an open-source storage testing tool.
 
@@ -38,11 +39,7 @@ This test writes many gigabytes of data and slows down anything else that uses t
 
 1.  Save this manifest as `storage-check.yaml`, then edit it for your environment:
 
-    - Replace the StorageClass placeholders with the classes you plan to use.
-    - Replace `<fio-image>` with an image that your cluster can pull and that includes `fio` and a shell. The image must support your nodes' CPU architecture.
-    - If the image is in a private registry, replace `<pull-secret>` with the name of a pull secret in the same namespace. Otherwise, remove `imagePullSecrets`.
-    - If you plan to use a ClickHouse volume larger than 100Gi, request that size, because some storage gets faster as volumes get larger.
-    - On OpenShift, remove the `securityContext` that sets `fsGroup`, because OpenShift assigns its own value. Keep the container's `securityContext`.
+    <details><summary>storage-check.yaml</summary>
 
     ```yaml
     apiVersion: v1
@@ -126,6 +123,14 @@ This test writes many gigabytes of data and slows down anything else that uses t
             claimName: storage-check-keeper
     ```
 
+    </details>
+
+    - Replace `<clickhouse-storage-class>` and `<keeper-storage-class>` with the StorageClasses you plan to use.
+    - Replace `<fio-image>` with an image that your cluster can pull and that includes `fio` and a shell. The image must support your nodes' CPU architecture.
+    - If the image is in a private registry, replace `<pull-secret>` with the name of a pull secret in the same namespace. Otherwise, remove `imagePullSecrets`.
+    - If you plan to use a ClickHouse volume larger than 100Gi, request that size, because some storage gets faster as volumes get larger.
+    - On OpenShift, remove the `securityContext` that sets `fsGroup`, because OpenShift assigns its own value. Keep the container's `securityContext`.
+
 1.  Run the test and watch the pod's status:
 
     ```bash
@@ -133,7 +138,7 @@ This test writes many gigabytes of data and slows down anything else that uses t
     kubectl get pod storage-check --watch
     ```
 
-    The test takes about five minutes. When the status is `Completed`, press Ctrl+C and go to the next step.
+    The pod runs `fio` twice, for two minutes each time. The first run writes to Keeper's volume on its own. The second run does the same while heavy writes go to the other volume. The whole test takes about five minutes. When the status is `Completed`, press Ctrl+C and go to the next step.
 
     If the status stays at `Pending`, run `kubectl describe pod storage-check` and check the events. Common causes are nodes without the control plane label and volumes that can't be created.
 
@@ -145,7 +150,16 @@ This test writes many gigabytes of data and slows down anything else that uses t
     kubectl logs storage-check
     ```
 
-    For each run, find the `keeper` job and its `fsync/fdatasync/sync_file_range` section. The `sync percentiles` show how long each write took to reach the disk. Check the unit in the heading, because it can differ between runs.
+    The output has one section for each run, headed `=== Keeper writes alone ===` and `=== Keeper writes with heavy ClickHouse writes ===`. In each, find the `keeper` job and its `fsync/fdatasync/sync_file_range` section. The `sync percentiles` show how long each write took to reach the disk. Check the unit in the heading, because it can differ between runs.
+
+1.  Compare the `99.00th` sync percentile between the two runs. The gap shows how much heavy ClickHouse writes delay Keeper's writes in your environment:
+
+    - If the two values are close, the extra write load doesn't affect Keeper, and you can keep your current storage.
+    - If the value from the second run is much higher, heavy ClickHouse writes are slowing Keeper. The bigger the gap, the bigger the impact. If the volumes share a physical disk, set `spec.componentsParameters.upm-clickhouse.keeper.storageClass` in your `HybridControlPlane` CR to a StorageClass that's backed by a different one, before you install. If you use node-local LVM storage, also see [Using node-local LVM storage](#using-node-local-lvm-storage). If they're already on different disks, contact EDB Support.
+
+    On burstable volumes, the whole test can run at burst speed, so the results can look better than the performance you get over time. Check the volume's baseline performance too.
+
+    Results vary between runs, so repeat the test before you change your storage. If you have more than one StorageClass to choose from, run the test with each one and give Keeper the one with the lowest times. If you need help with the results, contact EDB Support.
 
 1.  Delete the pod and its volumes:
 
@@ -153,22 +167,13 @@ This test writes many gigabytes of data and slows down anything else that uses t
     kubectl delete -f storage-check.yaml
     ```
 
-Compare the `99.00th` sync percentile between the two runs. The gap shows how much heavy ClickHouse writes delay Keeper's writes in your environment:
-
-- If the results are similar, ClickHouse writes have little effect on Keeper.
-- If the second run is slower, ClickHouse writes are delaying Keeper. The bigger the gap, the bigger the impact. If the volumes share a physical disk, give Keeper a StorageClass that's backed by a different one. If they're already on different disks, contact EDB Support.
-
-The first run shows how Keeper's storage performs without that extra load. If you have more than one StorageClass to choose from, run the test with each one and use the one with the lowest times for Keeper.
-
-On burstable volumes, the whole test can run at burst speed, so the results can look better than the performance you get over time. Check the volume's baseline performance too.
-
-Results vary between runs, so repeat the test before you change your storage. If you need help with the results, contact EDB Support.
+    To repeat the test, for example with a different StorageClass, wait until the pod and volumes are gone. Then edit the manifest if needed and apply it again. You can't repeat the test while they still exist, because the manifest reuses the same names.
 
 ### Preventing collector restarts on slow storage
 
 The telemetry collector reads its whole disk queue each time it starts. On slow storage, reading the queue can take longer than its startup probe allows, so the collector keeps restarting. To prevent these restarts, lower the `queueSizeBytes` values under `spec.componentsParameters.upm-telemetry-otel-collector.centralCollector.persistence.queues` in your `HybridControlPlane` CR. Smaller queues hold less telemetry during an outage.
 
-Each signal has its own queue:
+The collector keeps a separate queue for each type of telemetry, with these default sizes:
 
 | Queue | Default `queueSizeBytes` | Default size |
 | --- | --- | --- |
@@ -176,6 +181,10 @@ Each signal has its own queue:
 | `traces` | `536870912` | 512 MiB |
 | `metrics` | `536870912` | 512 MiB |
 | `queryStats` | `536870912` | 512 MiB |
+
+!!! Warning
+Enter `queueSizeBytes` as a whole number of bytes. A value with a unit, such as `512Mi`, sets the queue size to 0.
+!!!
 
 On slow storage, start with a quarter of the default sizes, as in this example:
 
@@ -196,13 +205,9 @@ spec:
               queueSizeBytes: 134217728 # 128 MiB
 ```
 
-A secondary Hybrid Manager forwards telemetry to the primary through a separate set of queues. Set these under `queues.crossdc`, using the same four names. Their defaults are half the sizes in the table.
+If you use multiple locations, a secondary Hybrid Manager also has a separate set of queues for the telemetry that it forwards to the primary. To lower the sizes of these queues, set the same four names under `queues.crossdc`. The defaults for these queues are half the sizes in the table.
 
-!!! Warning
-Enter `queueSizeBytes` as a whole number of bytes. A value with a unit, such as `512Mi`, sets the queue size to 0.
-!!!
-
-Hybrid Manager replaces the collector pod when you apply the change, so you don't need to restart it yourself.
+Apply the change with `kubectl apply -f hybridmanager.yaml`. Hybrid Manager then replaces the collector pod, so you don't need to restart it yourself.
 
 ### Recovering a collector that keeps restarting
 
@@ -220,13 +225,13 @@ spec:
 
 `failureThreshold` is the number of failed checks allowed before the collector restarts. Checks run every 10 seconds, so the default of 90 allows 15 minutes. Keep the value below 120, because Hybrid Manager reports the collector as failed if it takes more than 20 minutes to start.
 
-If the collector still can't start, the remaining option is to delete its queue volume, the `central-collector-buffer` persistent volume claim (PVC) in the `edb-observability` namespace. This permanently deletes all telemetry still in the queue. Contact EDB Support before you delete it.
+If the collector still can't start, the remaining option is to delete its queue volume, the `central-collector-buffer` persistent volume claim (PVC) in the `edb-observability` namespace. Deleting the volume permanently removes all telemetry still in the queue. Contact EDB Support before you delete it.
 
 ### Using node-local LVM storage
 
 With node-local logical volume manager (LVM) storage, such as TopoLVM, volumes on the same physical disk share its I/O, even when they're separate logical volumes. Heavy ClickHouse writes can then stall Keeper. Give Keeper a StorageClass that's backed by a different physical disk than the one ClickHouse uses.
 
-Keeper must run on a node that has this storage. With its default settings, TopoLVM handles this for you. If your storage provisioner doesn't, add a label of your choice to the nodes that have the storage, then set it as Keeper's `nodeSelector`. In this example, the StorageClass is `keeper-storage` and the node label is `example.com/keeper-storage`:
+Keeper must run on a node that has this storage. With its default settings, TopoLVM handles the placement for you. If your storage provisioner doesn't, add a label of your choice to the nodes that have the storage, then set it as Keeper's `nodeSelector`. In this example, the StorageClass is `keeper-storage` and the node label is `example.com/keeper-storage`:
 
 ```yaml
 spec:
@@ -242,7 +247,7 @@ Alternatively, run Keeper on nodes that don't run ClickHouse. In your `HybridCon
 
 ## Changing telemetry retention periods
 
-By default, Hybrid Manager moves telemetry to cold storage after 24 hours and deletes it after 30 days. To change these periods, set `hotRetention` and `coldRetention` for each signal under `spec.componentsParameters.upm-clickhouse.clickhouse.tiering` in your `HybridControlPlane` CR. This example shows the default values for logs:
+By default, Hybrid Manager moves telemetry to cold storage after 24 hours and deletes it after 30 days. To change these periods, set `hotRetention` and `coldRetention` for each type of telemetry under `spec.componentsParameters.upm-clickhouse.clickhouse.tiering` in your `HybridControlPlane` CR. This example shows the default values for logs:
 
 ```yaml
 spec:
