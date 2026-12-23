@@ -1,0 +1,192 @@
+---
+title: Migrating from PostgreSQL to PostgreSQL or EPAS
+navTitle: PostgreSQL to PostgreSQL or EPAS
+description: End-to-end guide for migrating a PostgreSQL database to PostgreSQL or EDB Postgres Advanced Server with Migration Studio and the DMS agent.
+deepToC: true
+---
+
+Migrate a PostgreSQL database to another PostgreSQL server or to EDB Postgres Advanced Server (EPAS). The schema doesn't need converting: Migration Portal assesses it and passes it through unchanged, and the DMS agent creates it on the target. The DMS agent then copies the data with a consistent snapshot and, if you choose streaming, keeps the target up to date with PostgreSQL logical replication until you cut over.
+
+You run the migration as a journey in Migration Studio. The DMS agent on a data plane host does the work: it reads the source with `pg_dump` and a database connection, and it writes the target directly.
+
+## 1. Before you begin
+
+Make sure you have:
+
+- A control plane host with the `migration-studio-control-plane` package, set up with `migration-studio-setup`. See [Installing the control plane](../install/installing-control-plane).
+
+- A data plane host with the `migration-studio-data-plane` package. See [Installing the data plane](../install/installing-data-plane).
+
+- `pg_dump` on the `PATH` of the data plane host, from the same PostgreSQL major version as the source or a newer one. The DMS agent uses it to extract the source schema. See [Installing the data plane](../install/installing-data-plane#installing-pg_dump-for-postgresql-sources).
+
+- Network access from the data plane host to the source, the target, and the control plane. See [Network and ports](../install/prerequisites#network-and-ports).
+
+- A source and target pair that the preview supports. See [Supported versions](../planning/supported-versions).
+
+  
+
+## 2. Preparing the source
+
+For the full list of settings and privileges, see [Preparing a PostgreSQL or EDB Postgres Advanced Server source](../prepare/postgres-source).
+
+How you prepare the source depends on the journey template you plan to use:
+
+- **Snapshot and streaming.** Set `wal_level` to `logical` and restart the server. The DMS agent connects as a role that can read the migrated tables and create a publication and a logical replication slot.
+
+- **Snapshot only.** No logical replication setup is needed. A plain role with `CONNECT` on the database, `USAGE` on the schemas, and `SELECT` on the tables is enough.
+
+For streaming, every migrated table needs a usable replica identity: a primary key, `REPLICA IDENTITY USING INDEX` on a unique index over `NOT NULL` columns, or `REPLICA IDENTITY FULL`. The DMS agent confirms this before it adds a table to its publication and refuses tables without one, because PostgreSQL then rejects `UPDATE` and `DELETE` on those tables from every connection, including your application's. Prefer a unique index over `REPLICA IDENTITY FULL`: with `FULL`, the DMS agent treats the table as keyless, so writes aren't idempotent and duplicate rows aren't removed.
+
+## 3. Preparing the target
+
+For the full procedure, see [Preparing the target database](../prepare/target-database).
+
+Create the target database and the migration role: a login role with `CREATEDB` that owns the target database and can set `session_replication_role`. It doesn't need to be a superuser. The DMS agent creates the schema in the target database, and keeps its own state in a separate `edb_dms_state` database on the target server.
+
+If the target is EPAS, decide on Oracle compatibility before you create the database. See [EPAS targets](#epas-targets).
+
+## 4. Configuring the DMS agent for this path
+
+For how to supply credentials, size the agent's memory, and every other setting, see [Configuring the DMS agent](../configure/dms-agent) and [migration.yaml reference](../reference/migration-yaml).
+
+On the data plane host, write a `migration.yaml` file for the migration. For a PostgreSQL source:
+
+```yaml
+source:
+  type: postgres
+  host: pg-source.example.com
+  port: 5432
+  catalog: sales                 # the source database
+  username: dms_source
+  password: ${SOURCE_PASSWORD}
+  sslmode: WEAK                  # WEAK (prefer), STRICT (verify-full), or leave out (require)
+  resourceId: pg-sales
+target:
+  type: postgres                 # also for an EPAS target
+  host: pg-target.example.com
+  port: 5432
+  catalog: sales                 # the target database, which must exist
+  username: dms_target
+  password: ${TARGET_PASSWORD}
+  sslmode: WEAK
+  resourceId: pg18-sales
+migration:
+  name: sales
+  include:
+    - public.*                   # every table of the public schema
+  schemaTransformationHandlers:
+    - kind: mp
+      mpEndpoint: http://<control-plane-host>:9090
+agent:
+  jvmOptions: "-Xms4g -Xmx8g"
+```
+
+The settings that are specific to this path:
+
+| Setting | What to set |
+|---|---|
+| `source.type` | `postgres` |
+| `target.type` | `postgres`, for both a PostgreSQL and an EPAS target |
+| `migration.include`, `migration.exclude` | The tables to migrate, as `schema.table`, with `*` and `?` in the table name: `public.*` is every table of the `public` schema. Names match ignoring case. List the tables to leave out in `exclude`. Each table is loaded into the target table of the same name, and names keep their case. |
+| `migration.schemaTransformationHandlers` | `kind: mp` with the URL of Migration Portal on the control plane (port 9090). Set it explicitly: without it, the DMS agent doesn't use Migration Portal, and Migration Studio's schema steps depend on it. Naming Migration Portal here is enough for both assessment and conversion. |
+| `migration.snapshotOnly` | `true` if you use the **Database migration with EDB DMS, snapshot only** template. Leave it out for snapshot and streaming. You can't change it after you launch the migration. |
+
+Keep passwords out of the file: `${SOURCE_PASSWORD}` and `${TARGET_PASSWORD}` are read from the environment.
+
+## 5. Creating the journey in Migration Studio
+
+For the full procedure, see [Setting up a fleet and a journey](../migrating/fleet-and-journeys) and [Connecting the migration to its journey](../configure/dms-agent#connecting-the-migration-to-its-journey).
+
+1. Under **Fleet**, import the source database and add it to a workload.
+
+1. Under **Journeys**, create a journey for the workload from one of the templates:
+
+    - **Database migration with EDB DMS** for snapshot and streaming, with a cutover.
+    - **Database migration with EDB DMS, snapshot only** for a source that takes no writes during the move.
+
+1. Open the journey in the **Workbench** and run the step **Assess the source database**. Until a DMS agent is attached to the database, the database's card shows **Blocked** with a `dms migrate launch` command.
+
+1. Select **Copy**, and run the command on the data plane host, in the directory that holds `migration.yaml`, with the control plane's bootstrap token in place of `<bootstrap token>`. Then select **Retry** on the card.
+
+After the launch, Migration Studio drives the migration, and the `dms` commands that change a migration, such as `start`, `stop`, `complete`, and `delete`, refuse it on the data plane host.
+
+## 6. Assessing and converting the schema
+
+For the full procedure, see [Assessing and converting the schema](../migrating/assessing-and-converting).
+
+In the Assess and Rehearse phases on this path:
+
+- The DMS agent extracts the schema with `pg_dump` and uploads it to Migration Portal. Migration Portal assesses every object as compatible and returns the DDL unchanged, so the assessment usually has nothing that needs attention.
+- **Rehearse the schema on the target** applies the DDL to a throwaway database on the target server (`dms_rehearsal_<migration name>`), which it creates and drops. On a PostgreSQL target of the same or a newer major version, it normally applies cleanly. Review any object that fails, for example one that depends on an extension the target doesn't have.
+- After the rehearsal, a DBA gives the **DDL sign-off**. Nothing is created on the real target before that.
+
+### EPAS targets
+
+EPAS runs in Oracle-compatible mode by default, and some of its behavior differs from PostgreSQL even though the DDL is the same:
+
+- With `edb_redwood_date` on, which is the default in Oracle-compatible mode, a `date` column is created as a timestamp, and values print in the Oracle style (`14-FEB-06 00:00:00`). If your application expects PostgreSQL `date` semantics, see [EPAS for a PostgreSQL source](../prepare/target-database#epas-for-a-postgresql-source) before you run the rehearsal.
+
+  <!-- TODO(eng): seen in the two-database demo (rw-service dms-demo/hr-studio-mp-multi-db/FINDINGS.md, item 6). Confirm the recommended setting (ALTER DATABASE ... SET edb_redwood_date = off, or a target created without Oracle compatibility) with the EPAS team. -->
+
+- EPAS has built-in functions that PostgreSQL doesn't, such as `last_day()`. A function of the same name in your schema is created, but an unqualified call resolves to the built-in. Before you cut over, qualify the calls in your application's SQL with the schema name.
+- EPAS's default `DateStyle` is `Redwood`, so a timestamp cast to text looks different from PostgreSQL. Test queries and reports that compare or format timestamps as text.
+
+## 7. Moving the data
+
+For the full procedure, see [Performing a data migration](../migrating/data-migration).
+
+### Snapshot and streaming
+
+After the **Data access approval**, run **Move the data and finish the target schema**. The DMS agent copies each table with a consistent snapshot, then streams changes from the publication and replication slot it created on the source. When the snapshot is complete and the stream is healthy, select **Finish the target schema**, well before the cutover window. See [Finishing the target schema](../migrating/data-migration#finishing-the-target-schema).
+
+On this path, keep these points in mind while the stream runs:
+
+- The replication slot keeps WAL on the source until the DMS agent has applied it. If the agent stops for a long time, WAL builds up on the source. Watch the source's disk space, and don't leave a migration stopped.
+- The stream moves data changes only. Schema changes on the source during the migration aren't applied to the target.
+- A table that the replica identity check refuses stops the stream with an error that names the table and the fix. Fix the table on the source, then run the step again.
+
+### Snapshot only
+
+After the **Data access approval**, select **Confirm no writes** in **Confirm the source takes no writes** once nothing writes to the source, then run **Move the data**. The DMS agent loads every table, finishes the target schema, and completes the migration by itself. It creates no publication or replication slot.
+
+## 8. Verifying and cutting over
+
+For the full procedure, see [Verifying and cutting over](../migrating/verifying-and-cutover).
+
+### Snapshot and streaming
+
+1. Get the **Cutover approval**.
+1. Stop the application writing to the source, then select **Mark as frozen** in **Freeze writes on the source**. Don't make the source read-only: the stream needs to read the last changes.
+1. In **Watch the stream go quiet, compare and complete the migration**, wait until the stream applies no more changes, optionally select **Compare the data**, then select **Complete the migration**. Completing validates the foreign keys, creates the materialized views, advances the sequences, and stops the DMS agent's stream. You can't resume the stream afterward. The materialized views are created empty: run `REFRESH MATERIALIZED VIEW` for each one before the application uses it.
+1. Run your control queries in **Run the control queries on the completed target**, then point the application at the target.
+
+### Snapshot only
+
+Run **Compare the data** after the move, then the control queries.
+
+## 9. After the migration
+
+On the source:
+
+- Completing the migration drops the publication and the logical replication slot the DMS agent created. If the migration doesn't complete, for example when you abandon the journey after a failed data move, they can stay on the source. Look for them and drop the ones the migration created. A leftover slot keeps WAL on the source and can fill its disk.
+
+    ```sql
+    SELECT slot_name, active FROM pg_replication_slots
+     WHERE slot_type = 'logical' AND database = current_database();
+    SELECT pubname FROM pg_publication;
+
+    SELECT pg_drop_replication_slot('<slot_name>');
+    DROP PUBLICATION <pubname>;
+    ```
+
+  <!-- TODO(eng): rw-service internal/lifecycle/ops.go: Complete tears down (drops slot and publication); without a running agent, "a publication and logical replication slot may still exist on the source and must be dropped manually". Document how users recognize the DMS agent's slot and publication names (PgPubName: <replid>_<hash> and <replid>_<hash>_<hash>). -->
+
+- If you set `wal_level` to `logical` only for the migration, set it back and restart the server.
+- Drop the migration role when you no longer need it.
+
+On the target:
+
+- Run `ANALYZE` on the migrated tables so the planner has statistics before the application's load arrives.
+- When no other migration uses it, drop the `edb_dms_state` database on the target server.
+
+  <!-- TODO(eng): confirm that dropping edb_dms_state is safe after the journey is completed, and whether `dms` or Studio offers a cleanup for it. -->

@@ -1,0 +1,160 @@
+---
+title: Verifying the Migration Studio installation
+navTitle: Verifying
+description: Verify the control plane with one command, then verify each service and the connection from the data plane hosts.
+---
+
+Run these checks after you install the control plane and the data plane. If a check fails, see [Troubleshooting](../reference/troubleshooting).
+
+## Verifying the control plane
+
+On the control plane host:
+
+```shell
+sudo migration-studio-setup --check
+```
+
+The command checks that each service is enabled at boot and running, that each one answers its health check, and that Migration Studio reaches the DMS APIServer and Migration Portal. Each line starts with `ok` or `FAIL`, and the last line is `The control plane is up.` when every check passes. A failed check names the service: read its log with `sudo journalctl -u <service>`.
+
+Once you've set Migration Copilot's chat model, the command also checks that Migration Copilot runs and that Migration Portal reaches it. Until then, it reports that no chat model is set, and AI fix doesn't work. See [Verifying Migration Portal and Migration Copilot](#verifying-migration-portal-and-migration-copilot).
+
+### Verifying the services and their ports
+
+1. Confirm that the services are active:
+
+   ```shell
+   systemctl status postgresql-18 postgresql-19 edb-migration-copilot edb-migration-copilot-embeddings edb-migration-portal dms-apiserver edb-migration-studio
+   ```
+
+   Skip `postgresql-18` if the state database is on an external server.
+
+   The two `edb-migration-copilot` units, and their ports `8075` and `11435`, stay stopped until you set Migration Copilot's chat model. See [Configuring and starting Migration Copilot](installing-control-plane#configuring-and-starting-migration-copilot).
+
+1. Confirm that each service listens on its port:
+
+   ```shell
+   ss -ltn | grep -E ':(5432|5433|7070|8075|8080|9090|11435)\b'
+   ```
+
+   | Port | Service | Expected address |
+   |---|---|---|
+   | `5432` | PostgreSQL state databases | Local server only |
+   | `5433` | Migration Portal's PostgreSQL execution database | Local server only |
+   | `7070` | Migration Studio | `127.0.0.1`, unless you changed `STUDIO_HOST` |
+   | `8075` | Migration Copilot | `127.0.0.1` |
+   | `8080` | DMS APIServer | All addresses (`*` or `0.0.0.0`) |
+   | `9090` | Migration Portal | All addresses (`*` or `0.0.0.0`) |
+   | `11435` | Migration Copilot's embeddings server | `127.0.0.1` |
+
+### Verifying the DMS APIServer
+
+```shell
+curl -s http://127.0.0.1:8080/api/v1/ready
+curl -s http://127.0.0.1:8080/plugins/dms-assess/v1/health
+```
+
+The first command answers `200` with a small JSON document. The second tests the assessment endpoint and the DMS APIServer's connection to the state database. It answers:
+
+```json
+{"migration":"control-plane","status":"ok"}
+```
+
+If the state database is unreachable, it answers `503` with `"status":"unavailable"` and the error.
+
+### Verifying Migration Studio
+
+1. Confirm the service's health:
+
+   ```shell
+   curl -s http://127.0.0.1:7070/v1/health
+   ```
+
+   The answer includes `"ok":true`, `"status":"ok"`, the product name, and the build.
+
+1. Open Migration Studio at `http://127.0.0.1:7070/`, or at your reverse proxy's address if you put one in front of it. Confirm that the **Fleet** and **Journeys** pages open.
+
+When Migration Studio listens on `127.0.0.1` only, open Migration Studio from the control plane host, or through an SSH tunnel:
+
+```shell
+ssh -L 7070:127.0.0.1:7070 <user>@<control-plane-host>
+```
+
+### Verifying Migration Studio's connections
+
+`migration-studio-setup` connects Migration Studio to its five endpoints. To connect them again and see their health, post each endpoint to Migration Studio's API. Posting needs the `admin` role. The default actor, `local-admin`, has it.
+
+1. Connect the five endpoints:
+
+   ```shell
+   for ep in \
+     http://127.0.0.1:8080/plugins/dms-assess \
+     http://127.0.0.1:8080/plugins/dms-verify \
+     http://127.0.0.1:8080/plugins/dms-data \
+     http://127.0.0.1:9090/plugins/mp \
+     http://127.0.0.1:9090/plugins/mp-ai-fix
+   do
+     curl -sS -X POST http://127.0.0.1:7070/v1/plugins \
+       -H 'X-Studio-Actor: local-admin' -H 'Content-Type: application/json' \
+       -d "{\"endpoint\":\"$ep\"}"
+     echo
+   done
+   ```
+
+   Posting the same endpoint again is safe: it refreshes the connection.
+
+1. List the connections:
+
+   ```shell
+   curl -s http://127.0.0.1:7070/v1/plugins -H 'X-Studio-Actor: local-admin'
+   ```
+
+   The answer lists one item for each of the five endpoints. Each one's `status` is `healthy`. Migration Studio polls every connection every 30 seconds, and `degraded` means the service's health check failed. To read the list as one line per endpoint, use `jq`:
+
+   ```shell
+   curl -s http://127.0.0.1:7070/v1/plugins -H 'X-Studio-Actor: local-admin' \
+     | jq -r '.items[] | "\(.status)\t\(.endpoint)"'
+   ```
+
+If a post fails with `Plugin unreachable`, the service behind that endpoint isn't running or listens elsewhere. If Migration Studio refuses AI fix in sovereign mode, see [Troubleshooting](../reference/troubleshooting#a-step-is-blocked-because-a-service-isnt-reachable).
+
+### Verifying Migration Portal and Migration Copilot
+
+```shell
+curl -s http://127.0.0.1:9090/plugins/mp/v1/health
+curl -s http://127.0.0.1:9090/plugins/mp-ai-fix/v1/health
+curl -s http://127.0.0.1:8075/ready
+```
+
+- The `mp` endpoint answers `{"status":"ok"}`.
+- The `mp-ai-fix` endpoint answers `"status":"ok"` and a `copilot` field, which is `ready` when Migration Portal reaches Migration Copilot. When AI fix is off in Migration Portal, it answers `503` with `"status":"degraded"`.
+- Migration Copilot answers `{"status":"ready"}`. For the state of its chat model, embeddings model, and database, read `http://127.0.0.1:8075/health/`. That check calls the chat model, so each one costs a request.
+
+## Verifying the connection from a data plane host
+
+On each data plane host:
+
+1. Confirm that `dms` and its agent are installed:
+
+   ```shell
+   dms version
+   ```
+
+1. Confirm that the host reaches the DMS APIServer at the address in `CP_PUBLIC_URL`:
+
+   ```shell
+   curl -s -o /dev/null -w '%{http_code}\n' http://<control-plane-host>:8080/api/v1/ready
+   ```
+
+   The command prints `200`. Any other result, or a timeout, means that a firewall or the address in `CP_PUBLIC_URL` blocks the connection.
+
+1. Confirm that the host reaches Migration Portal at the address you use for the agent's `mpEndpoint`:
+
+   ```shell
+   curl -s http://<control-plane-host>:9090/plugins/mp/v1/health
+   ```
+
+   It answers `{"status":"ok"}`. A timeout means that a firewall blocks port `9090` from this host.
+
+1. Confirm that the host reaches the source and target databases with the client tools, for example `psql`, `sqlplus`, or your SQL Server client.
+
+The bootstrap token is checked when you launch a migration with `dms migrate launch`. See [Configuring the DMS agent](../configure/dms-agent).

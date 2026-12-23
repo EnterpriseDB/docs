@@ -1,0 +1,190 @@
+---
+title: Setting up a fleet and a journey
+navTitle: Fleet and journeys
+description: Import your source databases into the fleet, group them into a workload, create a journey from a template, and attach a DMS agent to each database.
+---
+
+A migration starts in the fleet, the inventory of the source databases you want to move. You group the databases that belong to one application into a workload, and you create a journey from a template to move that workload. Then you start a DMS agent on a data plane host for each database of the journey.
+
+## Before you start
+
+- Migration Studio and the control plane are installed and running. See [Installing the control plane](../install/installing-control-plane).
+- The people who work on the migration are added to Migration Studio with the roles they need. See [Configuring the control plane](../configure/control-plane).
+- The source and target databases are prepared. See [Preparing your databases](../prepare).
+
+## Creating a migration space
+
+A migration space is the workspace of one migration program. It holds a fleet of databases, the journeys that move them, and the users who work on them. Create one space for each program, so that its databases, journeys, and members stay together. The user who creates a space is its space admin.
+
+1.  Open Migration Studio at `http://<control-plane-host>:7070/`.
+1.  In the space picker in the top bar, select **New migration space**.
+1.  Enter a **Name** and, optionally, a description, then select **Create the space**.
+1.  To add users, select **Settings > People and teams > Add a person or team**. Choose the user or team and a **Role**: **Space admin** or **Space contributor**. Then select **Add to the space**. The list offers only users who already exist in Migration Studio. To create a user, with a Studio role such as DBA, select **New person** instead. See [Adding people](../configure/control-plane#adding-people).
+
+Space admins and space contributors can import databases, edit the fleet, and create journeys. Only space admins can remove databases and change who is in the space. To see the full permission matrix, expand **What each role can do** on the **People and teams** page.
+
+## Importing your source databases
+
+The fleet is the inventory of the source databases you plan to move. It's also where you plan the work before the first journey starts:
+
+- Each database gets a complexity estimate from its engine, size, routines, and features, so you can see which databases take the most effort. The assessment of the database replaces the estimate with the measured result.
+- You group the databases that move together into workloads. See [Grouping databases into a workload](#grouping-databases-into-a-workload).
+- Each database has a lifecycle status that shows how far it is. See [Tracking the status of each database](#tracking-the-status-of-each-database).
+
+Migration Studio loads the inventory from an Excel (`.xlsx`) or CSV file. Nothing reaches the fleet until you review the rows and add them.
+
+We recommend that you build the file with `dms inventory` rather than fill it in yourself. It reads the catalog of your source instances and writes one row per database, with the engine, version, size, number of tables and routines, and the features that raise migration effort, ready to import.
+
+### Building the file with `dms inventory`
+
+1.  On a data plane host, where the `dms` command is installed (see [Installing the data plane](../install/installing-data-plane)), list your source instances in a file, for example `instances.yaml`. Keep the passwords in environment variables:
+
+    ```yaml
+    defaults:
+      username: inventory_reader
+      environment: production
+    instances:
+      - type: sqlserver
+        host: sql-01.example.com
+        password: ${MSSQL_INVENTORY_PASSWORD}
+      - type: oracle
+        host: ora-01.example.com
+        catalog: ORCLPDB1
+        password: ${ORA_INVENTORY_PASSWORD}
+    ```
+
+    The login needs to read only the catalog. For the keys and the privileges on each engine, see [dms inventory](../reference/dms-cli#dms-inventory).
+
+1.  Run the inventory:
+
+    ```shell
+    dms inventory --targets instances.yaml --out fleet.csv
+    ```
+
+    It writes `fleet.csv`, and `fleet-errors.csv` for any instance or database it couldn't read.
+
+1.  Copy `fleet.csv` to a computer where you use Migration Studio, and import it. See [Importing the file](#importing-the-file).
+
+To refresh the fleet later, run the inventory again and import the new file. Databases already in the fleet are updated, and what users entered in Migration Studio, such as the owner team or criticality, is kept. Keep the instance list the same between runs, so that each database is matched to the one already in the fleet.
+
+### Importing the file
+
+1.  Select **Fleet > Import**.
+1.  Optionally, select **Download the Excel template**. It has an instructions sheet and a Fleet sheet with the column headings, example rows, and drop-down lists. Using it is optional: you map your own columns in the next step.
+1.  Drop your file on the upload area, or browse to it. A file can be up to 25 MB and 20,000 rows.
+1.  Under **1. Check the columns**, review the fleet field each column goes to. Change any that are wrong, or choose **Do not import**. **Database** and **Engine** are required.
+1.  Under **2. Review the rows**, review what happens to each row: **New**, **Update**, **Unchanged**, **Problem**, or **Repeat**. A row with a problem is never added. When a database appears in more than one row, the first row is added and its repeats aren't. Clear the check box of any other row you want to leave out.
+1.  Under **3. Add to the fleet**, select the button that adds the rows, for example **Add 12 databases to the fleet**. To drop the import instead, select **Discard this import**.
+
+### Import file columns
+
+If you fill in the file yourself, or export it from another tool, the importer matches your column headings to fleet fields by name and by common aliases, such as `DB Name`, `Platform`, `Server Name`, and `Application`, also written as one word, such as `ServerName` or `DatabaseName`. The headings in the table are the ones the template uses. In a CSV file separated by semicolons, numbers can use a comma as the decimal mark and a dot to group thousands, such as `1.234,5`.
+
+| Column | Required | What it holds |
+|---|---|---|
+| `Database` | Yes | The database (or schema) name. On Oracle, a row is a schema. |
+| `Engine` | Yes | The source engine, such as `SQL Server`, `Oracle`, or `PostgreSQL`. |
+| `Version` | No | The engine version or release year. |
+| `Server` | No | The server or instance that hosts the database. Include the port (`host:port`) to tell two instances on one host apart. |
+| `Environment` | No | `production`, `staging`, `development`, `test`, or `dr`. |
+| `Size (GB)` | No | Allocated or used data size in gigabytes. Units such as `1.5 TB` or `800 MB` are accepted. A heading that names another unit, such as `Size (MB)`, `SizeMB`, or `Database Size (TB)`, is read in that unit. |
+| `Routines` | No | The number of stored procedures, functions, and triggers. |
+| `Tables` | No | The number of tables. |
+| `Workload` | No | The application or system the database belongs to. Rows with the same workload are grouped into one workload on import. |
+| `Owner team` | No | The team that owns the database. |
+| `App stack` | No | The technology of the application that uses the database. |
+| `Criticality` | No | `low`, `medium`, `high`, or `critical`. |
+| `Features` | No | Source features that raise migration effort, separated by commas, such as `CLR`, `linked servers`, `partitioning`, or `PL/SQL packages`. |
+| `Detected features` | No | Features found by a tool that read the database catalog. Leave it out of a file you fill in by hand. |
+| `Tags` | No | Free labels, separated by commas. |
+| `Infra connection` | No | The name of the infra connection the database runs in. |
+| `Notes` | No | Anything the team needs to know. |
+
+A database is identified by its engine, server, and name together. When you import a file again, a row that matches a database already in the fleet updates it, and a blank cell never overwrites a stored value.
+
+A minimal CSV file looks like this:
+
+```csv
+Database,Engine,Version,Server,Environment,Size (GB),Workload
+hr,Oracle,19c,ora-hr-01.example.com,production,40,Human Resources
+sales,SQL Server,2019,sql-sales-01.example.com,production,180,Sales
+```
+
+## Tracking the status of each database
+
+The **Fleet > Databases** list shows each database with its engine, size, complexity, workload, and lifecycle status. The **Fleet > Overview** page counts the databases in each status.
+
+| Status | Meaning | How a database gets there |
+|---|---|---|
+| **Discovered** | In the fleet, and nobody has reviewed it. | Every database starts here. |
+| **Qualified** | Reviewed or assessed. | The assessment moves a **Discovered** database here. You can also set it. |
+| **Planned** | In a workload, ready for a journey. | A database moves here when you add it to a workload, and back to **Qualified** when you remove it. |
+| **In journey** | An open journey is moving it. | Creating a journey moves its databases here. |
+| **Migrated** | A completed journey moved it. | Completing the journey moves its databases here. |
+| **Excluded** | Out of the plan. The record is kept. | You set it with **Exclude from the plan**. **Include again** puts the database back. |
+
+Migration Studio sets **In journey** and **Migrated** itself, and you can't set them. You set **Discovered**, **Qualified**, **Planned**, and **Excluded** by hand, in a database's page or for several databases at once. While an open journey holds a database, its status can't change.
+
+The fleet shows how far a database is in the migration as a whole, not which step it's at. To follow the steps, see the journey's **Board** tab and **Journeys > Command center**.
+
+## Grouping databases into a workload
+
+A journey moves one workload: the databases of one application that move together. A database belongs to at most one workload.
+
+If your import file had a `Workload` column, the workloads already exist. To create one by hand:
+
+1.  Select **Fleet > Workloads > New workload**.
+1.  Enter the **Workload name** and, optionally, the criticality and owner team.
+1.  Under **Databases**, select the databases that move together. Only databases that aren't in a workload yet are listed.
+1.  Select **Create the workload**.
+
+To change the databases of a workload later, open the workload and select **Add databases**, or **Remove** next to a database.
+
+!!!important
+A journey keeps the list of databases its workload had when you created the journey. While a workload has an open journey, its databases can't change. Add every database to the workload before you create the journey.
+!!!
+
+## Planning waves (optional)
+
+A wave is a planned window of your program. You organize journeys into waves to plan and track them together. To create one, select **Journeys > Waves > New wave**. You choose a journey's wave when you create the journey, or later in **Journey actions > Edit details**.
+
+## Creating a journey
+
+1.  Choose one:
+    - Select **Journeys > Journeys > New journey**.
+    - Open the workload in **Fleet > Workloads** and select **Start a journey**.
+1.  Under **1. Workload**, choose the workload. Only workloads that have databases and no open journey are offered.
+1.  Under **2. Template**, select **Use this template** on the template that fits your source: snapshot and streaming, or snapshot only. See [Journey templates](../migrating#journey-templates).
+1.  Under **3. Name and dates**, enter the **Journey name**, an optional description, the **Start date**, the **Target completion date**, and the **Wave**.
+1.  Under **4. People**, select the users who work on the journey and give each a journey role: **Journey admin** or **Journey contributor**. You're added as a journey admin.
+1.  Select **Create the journey**.
+
+The journey page opens. Its **Board** tab shows the phases and steps of the template, its **People** tab the journey members, and its **Schedule** tab the plan with the baseline and forecast dates of each step. The workload's databases are in the journey.
+
+The dialog sets no target, so the **Target** column in the fleet and the journey page show PostgreSQL without a version, whatever the target database is. After the rehearsal, the Workbench shows the engine and version found on the target server.
+
+### Adding users and assigning steps
+
+- To add someone to the journey after you create it, open the **People** tab and select **Add a person or team**. The person must already exist in Migration Studio, so add them first. See [Adding people](../configure/control-plane#adding-people).
+- To assign a step to a user, open the step on the **Board** tab and choose **Assigned to** in the task panel. The panel also holds the start date, due date, and effort of the step.
+
+A user can run a step or decide an approval only when they hold one of the Migration Studio roles the step names, such as DBA for the DDL sign-off. See [Roles](../migrating#roles).
+
+### Schedule and due dates
+
+Each step starts with planned dates, calculated from the journey's start date and the duration the template gives each step. When you move a step's due date, Migration Studio keeps the original plan as the baseline. The **Schedule** tab and **Journeys > Schedule** show how late a step or journey is forecast to finish against that baseline.
+
+The **Journeys > Command center** page shows the program at a glance: the number of journeys and how complete they are, the journeys at risk of finishing late, the databases in the fleet, the decisions waiting for you, and the progress of each wave.
+
+## Attaching a DMS agent to each database
+
+Every step that touches a database runs on the DMS agent attached to that database, the assessment included. Attach one agent for each database of the journey, on a data plane host that can reach the source and the target. For each database:
+
+1.  Write its `migration.yaml` file, with its source, target, and migration settings. See [Writing the `migration.yaml` file](../configure/dms-agent#writing-the-migrationyaml-file).
+1.  Run step **1.1 Assess the source database** in the **Workbench**. The database's card shows the command that connects the migration to the journey and starts its DMS agent. Run it on the data plane host. See [Connecting the migration to its journey](../configure/dms-agent#connecting-the-migration-to-its-journey).
+
+For what to do when an agent stops later in the journey, see [If the DMS agent isn't running](data-migration#if-the-dms-agent-isnt-running).
+
+## Next steps
+
+[Assess the source and convert the schema](assessing-and-converting).

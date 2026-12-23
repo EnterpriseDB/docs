@@ -1,0 +1,71 @@
+---
+title: Known issues, limitations, and notes
+navTitle: Limitations
+description: Review what the Migration Studio private preview doesn't cover and the data migration limitations of each source engine.
+deepToC: true
+---
+
+The Migration Studio private preview is for testing and early evaluation. Review these limitations before you plan a migration.
+
+## What isn't in the preview
+
+- **Other sources and targets.** The preview migrates PostgreSQL, EDB Postgres Advanced Server (EPAS), Oracle, and SQL Server sources to PostgreSQL or EPAS targets only. SQL Server sources migrate to PostgreSQL only, not to EPAS. See [Supported versions](supported-versions).
+- **Other platforms.** The preview ships RPM packages for Red Hat Enterprise Linux (RHEL) 9 and 10 only. DEB packages, SUSE Linux Enterprise Server (SLES), and RHEL 8 aren't supported.
+- **Row-level data comparison.** The data comparison compares the row count of each table, the non-null count of each column, and the sum of each numeric column. A row-by-row comparison with LiveCompare isn't part of the preview.
+- **High availability and scale-out of the control plane.** A control plane runs on one host, with one instance of each service. You can't add a second host to the same control plane, to share its load or to take over when the first host fails. If the control plane host is down, running migrations keep moving data on the data plane hosts, but you can't run steps or give approvals until it's back. You can install several control planes on separate hosts, but each one is a separate Migration Studio, with its own fleet, journeys, and migrations. They don't share anything, and a migration stays on the control plane where you created it.
+- **Sign-in and authentication.** Migration Studio has no sign-in: you choose who you act as, so anyone who can reach it can act as any person. Migration Portal has no authentication. Data plane hosts present a bootstrap token to the control plane. Try the preview on a trusted, controlled network only.
+
+<!-- TODO(eng): OPEN-4. The full list of preview security limits behind the sign-in bullet: no sign-in to Studio (Act as / X-Studio-Actor), no authentication between Studio and the DMS APIServer, the bootstrap token over plain HTTP between the data plane and the control plane, and no login to Portal. Migration Portal listens on all addresses on port 9090 with no authentication, because data plane hosts call it. -->
+
+<!-- TODO(eng): Confirm that a running change stream keeps applying changes while the control plane host is down (the agent's state and CDC position are in edb_dms_state on the target, and it only pulls work and reports progress to the DMS APIServer). -->
+
+## Assessment and conversion limitations
+
+- **AI fix for SQL Server routines.** For SQL Server sources, AI fix covers structural objects such as tables, views, and indexes. It doesn't propose fixes for procedures, functions, or triggers. Fix those by editing the DDL and reassessing it.
+- **SQL Server permissions.** The DMS agent extracts the source's `GRANT`, `REVOKE`, and `DENY` statements, but it doesn't send them to Migration Portal, because Migration Portal can't yet convert most of them to PostgreSQL. They aren't assessed, converted, or created on the target. [`dms coverage`](../reference/dms-cli#dms-coverage) lists them. Grant the privileges on the target yourself.
+- **Known conversion failures.** Some SQL Server constructs don't convert, or behave differently on PostgreSQL. See [SQL Server to PostgreSQL known failures](../reference/sql-server-to-postgresql-known-failures).
+
+<!-- TODO(eng): Portal's dms profile sets spring.ragchew.ddl_repair_dialects=oracle,sqlserver:structural ("procedures, functions and triggers stay off"). Confirm the list of SQL Server object types the AI fix covers in the preview, and whether Oracle routines are covered. The agent withholds SQL Server GRANT/REVOKE/DENY from the upload to Portal (MpUploadFilter.withholdPermissions, ET-8403), except inside a procedure, function, trigger, or view body or a batch with control flow. plte converts only GRANT/REVOKE CONNECT and role membership (TPRH-171/172); DENY, SCHEMA::, VIEW DEFINITION and EXECUTE stay T-SQL. Portal's own extractor keeps them since MIG-13125. Revisit when Portal converts object permissions. Update 16 Dec 2026: edb-migration-portal main (MIG-13136, #852) sets spring.ragchew.ddl_repair_dialects=oracle,sqlserver in the dms profile, so AI fix would also cover SQL Server procedures, functions and triggers in a Portal build that has that commit. The preview pages (Overview, this page, and the SQL Server migration guide) say it doesn't. Confirm which Portal version the preview ships, and update those pages if it includes MIG-13136. -->
+
+## Data migration limitations
+
+### All sources
+
+- **Schema changes during a migration.** The DMS agent doesn't migrate schema changes (DDL) made to the source after the assessment. Don't change the schema of the source tables from the assessment until the migration completes.
+- **Snapshot-only migrations and writes.** A snapshot-only migration copies the data once. A write to the source after the snapshot starts is lost without any error. Stop the applications that write to the source before you move the data.
+- **Tables without a primary key.** In a snapshot and streaming migration, the DMS agent identifies each changed row by its primary key or a unique index. A table with neither is streamed without a key: rows can only be appended, so a restart or a redelivered change can create duplicate rows on the target. Add a primary key or a unique index to the source table when you can. For the rules of each source, see [Preparing your databases](../prepare).
+
+<!-- TODO(eng): Confirm the behavior when the source schema changes during streaming (the writer stops with a missing-column error for an added column, from the Migration Portal project schema case), and whether a documented recovery exists for the preview. -->
+
+### PostgreSQL and EPAS sources
+
+- **Replica identity.** A snapshot and streaming migration refuses a table that has no primary key and no usable replica identity, because adding it to the publication makes PostgreSQL reject updates and deletes on it from every application. Set `REPLICA IDENTITY USING INDEX` on a unique index of `NOT NULL` columns, or, if the table has none, `REPLICA IDENTITY FULL`. With `REPLICA IDENTITY FULL`, the table is treated as keyless. Or leave the table out of the migration. See [Preparing a PostgreSQL or EDB Postgres Advanced Server source](../prepare/postgres-source).
+- **Large objects.** Large objects stored in `pg_largeobject` aren't migrated. The `oid` columns that reference them are copied, but the content isn't.
+- **User-defined base types.** A table with a column of a user-defined base type, such as `hstore`, is left out of the migration. Composite types are supported.
+
+### Oracle sources
+
+- **`BINARY_FLOAT` and `BINARY_DOUBLE` values.** Columns that hold `NaN`, `Inf`, or `-Inf` values aren't supported. The table is reported with an error when the agent scans the data.
+- **Unsupported data types.** `BFILE`, `LONG`, `LONG RAW`, `UROWID`, `ANYDATA`, `XMLTYPE`, spatial types, and user-defined types (`REF`, `VARRAY`, and nested tables) aren't supported for data migration.
+- **LOB columns without a primary key.** For tables that contain `BLOB`, `CLOB`, or `NCLOB` columns and have no primary key, streaming applies inserts only.
+- **Null characters.** Text values that contain a null character (`0x00`) aren't supported, because PostgreSQL text types can't store it.
+
+<!-- TODO(eng): The Oracle unsupported types, the LOB-without-primary-key rule and the null-character rule come from the Hybrid Manager DMS limitations page (Debezium Oracle connector). The agent code on main checks only BINARY_FLOAT and BINARY_DOUBLE for Inf and NaN (OracleDialect.checkUnsupportedValues). Confirm they all apply to the preview's DMS agent, which writes the target directly with no message broker. -->
+
+### SQL Server sources
+
+- **`sql_variant` and `hierarchyid` values.** A `sql_variant` value moves to a `jsonb` column as `{"t": <PostgreSQL type>, "v": <value>}`. A `hierarchyid` value moves to a `bytea` column as its binary encoding, not as path text such as `/1/2/`.
+- **Geography values that PostGIS can't store.** PostGIS `geography` has no equivalent for SQL Server's `FULLGLOBE` value or for the curved shapes `CIRCULARSTRING`, `COMPOUNDCURVE`, and `CURVEPOLYGON`. The data migration stops on such a value with an error that names the table and the column. Leave the table out of the migration, or change the value on the source. Curved shapes in `geometry` columns are supported.
+- **Temporal history tables.** SQL Server doesn't allow CDC on the history table of a system-versioned temporal table. In a snapshot and streaming migration, the DMS agent copies the history table's rows with the snapshot, but not the rows SQL Server adds to it afterwards, one for each update or delete of the temporal table. The assessment reports each history table. Leave history tables out of the migration, or accept that their history on the target ends at the snapshot. On the target, the temporal table is an ordinary table, so nothing records history after the cutover.
+- **Constraints the source doesn't check.** SQL Server keeps rows that break a foreign key or CHECK constraint created `WITH NOCHECK` or disabled later. On the target, such a foreign key or CHECK constraint stays `NOT VALID` and isn't validated later: it's enforced on the rows written after it's created, but not validated on the rows the migration moved. The DMS agent logs a warning for each such foreign key. PostgreSQL has no disabled constraints: after the cutover, the target enforces every constraint on every row written to it, including rows that a constraint disabled on the source lets through.
+- **`time(7)` columns.** PostgreSQL stores time values to the microsecond, and SQL Server `time(7)` holds 100-nanosecond precision. The DMS agent can't detect a `time(7)` column from its type before the data move, so compare these columns on the source and the target after the move.
+- **Computed columns.** SQL Server CDC doesn't capture the values of computed columns, so the DMS agent doesn't read them from the source.
+- **Identifier case.** For a case-insensitive source database, which is the default, every SQL Server name becomes lower case on the target: `dbo.MyTable` becomes `dbo.mytable`, and a name that PostgreSQL takes only in quotes, such as `Order Details`, becomes `"order details"`. A source database with a case-sensitive collation whose names differ only by case, such as `dbo.Foo` and `dbo.foo`, isn't supported. See [Identifier case](../reference/sql-server-to-postgresql-known-failures/application-changes#identifier-case).
+
+<!-- TODO(eng): case-sensitive SQL Server sources: Portal PR edb-migration-portal#849 (MIG-13052) makes the converter keep the case of names for a _CS_ or _BIN database, and rw-service#748 matches rehearsal objects by exact name, but rw-service still lower-cases every SQL Server target name for the data path (targetNamer + identifier.PGCompatibleName; KeepSourceCase is Oracle-only). Update this item when the data path follows the source collation. -->
+
+- **Columns that differ only by case.** In a source database with a case-sensitive collation, a table can have two columns whose names differ only by case, such as `Id` and `id`. The DMS agent can't read both columns. The data move fails for that table, and it stops for every table of the migration. Migration Portal doesn't flag the table before the data move. Before the migration, rename one of the columns on the source.
+
+<!-- TODO(eng): Columns that differ only by case (MS-369, To Do on 18 Dec 2026): Debezium's SQL Server connector drops one of the two columns, the writer fails with KAFKA_MISSING_VALUE, and after 5 tries the data move stops for all tables. The rename workaround is Debezium's own advice and isn't tested with Migration Studio. Update when MS-369 is fixed or the assessment flags such tables. -->
+
+<!-- TODO(eng): time(7): SqlServerDialect says scale-7 TIME maps to nanosecond precision that the writer doesn't support and is "flagged at the value level" when the scale is available. Confirm what the user sees (error, truncation) so this item can say it. Computed columns: excluded at discovery (ET-8327) until ET-8330. Confirm how the target column is filled in the preview (generated column on the target, or NULL). -->

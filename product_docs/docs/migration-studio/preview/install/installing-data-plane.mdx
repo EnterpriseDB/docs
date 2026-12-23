@@ -1,0 +1,190 @@
+---
+title: Installing the Migration Studio data plane
+navTitle: Installing the data plane
+description: Install the dms command-line tool, the DMS agent, and the source client tools on a data plane host.
+---
+
+A data plane host runs the DMS agent, which reads the source database and writes the target database. Install the data plane on each host where you want to run DMS agents. Each of these hosts needs network access to the source and target databases.
+
+Before you begin, review the [prerequisites](prerequisites) and [install the control plane](installing-control-plane).
+
+Run the commands as a user with `sudo` access.
+
+## Setting up the EDB repository
+
+Setting up the repository is a one-time task on each host. If you already set it up, skip this step.
+
+The preview packages are in the EDB `tech-preview` repository, which isn't part of the standard EDB repositories. EDB gives your account access to it when you join the preview. If you don't know whether your account has access, ask your EDB contact.
+
+1. Save your EDB repository token in the `EDB_SUBSCRIPTION_TOKEN` environment variable. For how to get a token, see [Get your token](https://www.enterprisedb.com/docs/repos/getting_started/get_your_token/).
+
+   ```shell
+   export EDB_SUBSCRIPTION_TOKEN=<your-token>
+   ```
+
+1. Run the repository setup script from a directory where root can write, such as `/tmp`, because the script writes a temporary log file in the current directory:
+
+   ```shell
+   cd /tmp
+   curl -1sSLf "https://downloads.enterprisedb.com/$EDB_SUBSCRIPTION_TOKEN/tech-preview/setup.rpm.sh" | sudo -E bash
+   ```
+
+   If the command returns an error like `curl: (22) The requested URL returned error: 404`, confirm that the token is correct and that your account has access to `tech-preview`.
+
+   The setup script writes your token into the repository files in `/etc/yum.repos.d/`, which every user on the host can read. `dnf` also shows the repository address, token included, in some error messages. Remove the token before you share `dnf` output.
+
+1. Confirm that `dnf` finds the package:
+
+   ```shell
+   dnf info migration-studio-data-plane
+   ```
+
+   If `dnf` finds no package, the repository isn't set up on this host, or your account doesn't have access to it.
+
+## Installing the data plane package
+
+```shell
+sudo dnf install migration-studio-data-plane
+```
+
+The package installs the `dms` command (`/usr/bin/dms`) and pulls in:
+
+- `transporter-rw-service`, which provides `dms`.
+- `cdcagent`, the DMS agent, and through it Java 17, or Java 21 on RHEL 10.
+
+## Setting the Java for the agent
+
+`dms` runs the agent on the first Java 17 or Java 21 it finds under `/usr/lib/jvm` or `/usr/lib64/jvm`, even when the default `java` on the host is older, so you usually don't set anything. Set `DMS_JAVA` only if the agent must run on another Java 17 or later installation:
+
+```shell
+export DMS_JAVA=/usr/lib/jvm/jre-17/bin/java
+```
+
+If `dms` finds no suitable Java, it stops with `dms needs Java 17 or newer to run its agent`.
+
+## Installing the client tools for your sources
+
+The DMS agent runs a client tool on this host to extract the source schema: `pg_dump` for PostgreSQL sources, SQL\*Plus for Oracle sources, and Microsoft `sqlpackage` for SQL Server sources. Install each tool where you choose, then give its full path to the agent under `agent.config` in each migration's `migration.yaml`. The example shows the key for each source engine. Set the one for the migration's source:
+
+```yaml
+agent:
+  config:
+    schema.pg-dump.path: /usr/pgsql-18/bin/pg_dump
+    schema.sqlplus.path: /opt/oracle/instantclient_19_19/sqlplus
+    schema.sqlpackage.path: /opt/sqlpackage/sqlpackage
+```
+
+The DMS agent can start without your shell profile, for example as a systemd service, so it doesn't see a `PATH` or `LD_LIBRARY_PATH` that you set there. Without the full path, it looks for `pg_dump` or `sqlplus` on the `PATH` of its own service, which can differ from your shell's. Each tool's libraries must also load without your shell's `LD_LIBRARY_PATH`.
+
+### Installing `pg_dump` for PostgreSQL sources
+
+Install a PostgreSQL client of the same major version as the source, or newer. The RHEL AppStream repository has clients for several major versions: as module streams on RHEL 9 (`dnf module list postgresql`) and as versioned packages on RHEL 10. For example, for PostgreSQL 18:
+
+```shell
+# RHEL 9
+sudo dnf module enable postgresql:18
+sudo dnf install postgresql
+# RHEL 10
+sudo dnf install postgresql18
+```
+
+For a version that RHEL doesn't provide, install the client from the [PostgreSQL community repository](https://www.postgresql.org/download/linux/redhat/). Don't add the community repository on a host that also runs the control plane: it has packages with the same names as the `enterprise` repository's, and `dnf` can replace the control plane's PostgreSQL with them. On that host, install `postgresql18` from the `enterprise` repository instead, which provides `/usr/pgsql-18/bin/pg_dump`.
+
+Confirm the client's version, using its full path. The RHEL packages install it as `/usr/bin/pg_dump`, and the PostgreSQL community packages as `/usr/pgsql-<version>/bin/pg_dump`:
+
+```shell
+/usr/bin/pg_dump --version
+```
+
+Set that path in `schema.pg-dump.path`. See [Installing the client tools for your sources](#installing-the-client-tools-for-your-sources).
+
+### Installing Oracle Instant Client and SQL\*Plus for Oracle sources
+
+The agent runs SQL\*Plus to extract the Oracle schema.
+
+1. [Download Oracle Instant Client](https://www.oracle.com/database/technologies/instant-client/downloads.html) for your platform. You need the **Basic** and **SQL\*Plus** packages, in a version compatible with your source Oracle database.
+
+1. Install them. With the ZIP files, unzip both into the same directory:
+
+   ```shell
+   sudo dnf install libaio unzip
+   sudo mkdir -p /opt/oracle
+   sudo unzip -o instantclient-basic-<platform>-<version>.zip -d /opt/oracle
+   sudo unzip -o instantclient-sqlplus-<platform>-<version>.zip -d /opt/oracle
+   ```
+
+1. Register the Instant Client libraries with the dynamic linker. Replace `<instantclient-dir>` with the directory the ZIP files created, for example `/opt/oracle/instantclient_19_19`:
+
+   ```shell
+   echo <instantclient-dir> | sudo tee /etc/ld.so.conf.d/oracle-instantclient.conf
+   sudo ldconfig
+   ```
+
+   Registering the libraries this way means the agent's service needs no `LD_LIBRARY_PATH`.
+
+1. Confirm that SQL\*Plus starts, using its full path:
+
+   ```shell
+   <instantclient-dir>/sqlplus -V
+   ```
+
+1. Set that path in `schema.sqlplus.path` in each Oracle migration's `migration.yaml`. See [Installing the client tools for your sources](#installing-the-client-tools-for-your-sources).
+
+<!-- TODO(eng): Confirm the Oracle Instant Client versions supported for the preview, and whether the libaio package name differs on RHEL 10 (libaio vs libaio1t64). The EDB test stack uses Instant Client 19.19 (dms-demo/hr-studio-mp/Dockerfile.vm). -->
+
+### Installing `sqlpackage` for SQL Server sources
+
+The DMS agent extracts the SQL Server schema with Microsoft `sqlpackage`. It runs on x86_64 and arm64 (aarch64) data plane hosts. On a ppc64le host, skip this section: export the schema script on another machine and set `schema.sqlpackage.script`. See [Using a script exported on another host](../configure/dms-agent#using-a-script-exported-on-another-host).
+
+1. Install `sqlpackage` in `/opt/sqlpackage`. It doesn't start without `libicu`.
+
+   On an x86_64 host, download Microsoft's build for Linux and unpack it:
+
+   ```shell
+   sudo dnf install -y libicu unzip
+   sudo mkdir -p /opt/sqlpackage
+   curl -fsSL -o /tmp/sqlpackage.zip https://aka.ms/sqlpackage-linux
+   sudo unzip -q /tmp/sqlpackage.zip -d /opt/sqlpackage
+   sudo chmod a+x /opt/sqlpackage/sqlpackage
+   ```
+
+   On an arm64 host, Microsoft has no download. Install the .NET SDK, then install `sqlpackage` as a .NET tool. The host needs access to `nuget.org`:
+
+   ```shell
+   sudo dnf install -y dotnet-sdk-10.0 libicu
+   sudo env DOTNET_CLI_TELEMETRY_OPTOUT=1 dotnet tool install microsoft.sqlpackage --tool-path /opt/sqlpackage
+   ```
+
+   With `--tool-path`, every user on the host can run the command, including the user the agent runs as. Without it, the tool goes into your own `~/.dotnet/tools` directory. To update it later, run the same command with `update` instead of `install`.
+
+1. Confirm that it runs:
+
+   ```shell
+   /opt/sqlpackage/sqlpackage /version
+   ```
+
+1. Set its path for the agent in each SQL Server migration's `migration.yaml`. See [SQL Server schema extraction with sqlpackage](../configure/dms-agent#extracting-the-sql-server-schema-with-sqlpackage).
+
+## Verifying the installation
+
+Confirm the versions of `dms` and the DMS agent:
+
+```shell
+dms version
+rpm -q cdcagent
+```
+
+`dms version` prints the version of `dms`, and `rpm -q cdcagent` prints the version of the DMS agent.
+
+List the commands that `dms` offers:
+
+```shell
+dms --help
+```
+
+To confirm that this host can reach the control plane, see [Verifying the installation](verifying#verifying-the-connection-from-a-data-plane-host).
+
+## Next steps
+
+- [Prepare your source and target databases](../prepare).
+- [Configure the DMS agent](../configure/dms-agent) for a migration, and launch it against the control plane.
