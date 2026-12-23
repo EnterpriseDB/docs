@@ -1,9 +1,9 @@
 ---
 title: Pipeline steps
-description: Learn how to configure each pipeline step — ChunkText, ParseHtml, ParsePdf, PdfToImage, PerformOcr, SummarizeText, and KnowledgeBase — and how to persist intermediate step output, when building AI pipelines in EDB Postgres AI.
+description: Learn how to configure each pipeline step — ChunkText, ParseHtml, ParsePdf, ParseDocument, PdfToImage, PerformOcr, SummarizeText, and KnowledgeBase — and how to persist intermediate step output, when building AI pipelines in EDB Postgres AI.
 ---
 
-Each step in an AI pipeline is defined by its operation type and an optional configuration object. You pass the operation name as a string to the `step_N` parameter of `aidb.create_pipeline()`, and the configuration as JSONB to the corresponding `step_N_options` parameter.
+An operation type and an optional configuration object define each step in an AI pipeline. You pass the operation name as a string to the `step_N` parameter of `aidb.create_pipeline()`, and the configuration as JSONB to the corresponding `step_N_options` parameter.
 
 ```sql
 SELECT aidb.create_pipeline(
@@ -84,6 +84,8 @@ Divides text into smaller segments to fit within LLM context windows.
 | `max_length`     | `INTEGER` | `NULL`   | Maximum chunk size. If omitted, `desired_length` is a strict upper limit. |
 | `overlap_length` | `INTEGER` | `NULL`   | Amount of content to overlap between consecutive chunks. Defaults to 0 (no overlap).                   |
 | `strategy`       | `TEXT`    | `NULL`   | `'chars'` (default) for character-based or `'words'` for word-based chunking.                          |
+| `delimiters`     | `TEXT[]`  | `NULL`   | Strings at which to split the text. Replaces the built-in delimiters and works for any language. An empty array turns delimiter handling off. When `NULL`, Japanese text uses built-in Japanese delimiters. |
+| `normalize_whitespace` | `BOOLEAN` | `NULL` | Whether to remove whitespace from the ends of chunks and join soft line wraps. Defaults to `true`. Applies only when splitting at delimiters. |
 
 **Basic chunking example**:
 
@@ -99,6 +101,24 @@ SELECT aidb.create_pipeline(
         max_length     => 150,
         overlap_length => 20,
         strategy       => 'words'
+    )
+);
+```
+
+**Japanese text example**:
+
+AIDB splits Japanese text at `。`, `、`, and other Japanese punctuation without any extra configuration. Set `max_length` above `desired_length` so that a chunk can run a little long to end at a sentence boundary. To use your own delimiters, or to turn this off, see [Chunking Japanese text and using custom delimiters](../sql-functions/chunk-text#chunking-japanese-text-and-using-custom-delimiters).
+
+```sql
+SELECT aidb.create_pipeline(
+    name               => 'chunk_pipeline_ja',
+    source             => 'source_table_ja',
+    source_key_column  => 'id',
+    source_data_column => 'content',
+    step_1             => 'ChunkText',
+    step_1_options     => aidb.chunk_text_config(
+        desired_length => 200,
+        max_length     => 250
     )
 );
 ```
@@ -166,6 +186,45 @@ SELECT aidb.create_pipeline(
 ### Result
 
 `ParsePdf` unnests results — a multi-page PDF produces one row per page, each with a `part_id` corresponding to the page index.
+
+## ParseDocument
+
+Extracts text from PDF, Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), and Visio (`.vsdx`) files. Use `ParseDocument` when a source holds a mix of Microsoft Office files and PDFs, or when you don't know in advance which format each file is. The step identifies each file from its contents and parses it with the matching parser. A file that isn't one of these formats is recorded in the pipeline's [error log](./orchestration/error-log) and doesn't stop the run.
+
+!!!note
+Reading Office files from SharePoint requires a [SharePoint storage location](/pg_extensions/pgfs/using/sharepoint).
+!!!
+
+**Helper function:** `aidb.document_parse_config()`
+
+Use `max_bytes` to reject files over a size limit (the pipeline records an oversized file as a permanent record error) and `pdf` to pass options to PDF files only. Word, PowerPoint, Excel, and Visio files have no options. For the full parameter list, see [`aidb.document_parse_config()`](./reference#aidbdocument_parse_config).
+
+The `part_id` column identifies the page, section, slide, or sheet that each text came from. See [Parse documents](../sql-functions/parse#parse-documents-pdf-and-microsoft-office) for what counts as a part in each format.
+
+```sql
+SELECT aidb.create_pipeline(
+    name               => 'office_pipeline',
+    source             => 'documents_table',
+    source_key_column  => 'id',
+    source_data_column => 'file_data',
+    step_1             => 'ParseDocument',
+    step_1_options     => aidb.document_parse_config(max_bytes => 50000000),
+    step_2             => 'ChunkText',
+    step_2_options     => aidb.chunk_text_config(desired_length => 300),
+    step_3             => 'KnowledgeBase',
+    step_3_options     => aidb.knowledge_base_config(model => 'bert', data_format => 'Text')
+);
+```
+
+The source data column must be `BYTEA`. To read files from SharePoint or other external storage, use a [volume](../external-data-sources#reading-office-documents-from-sharepoint) as the source.
+
+### Result
+
+`ParseDocument` unnests results — each file produces one row per page, section, slide, or sheet, each with a `part_id` corresponding to the part index.
+
+!!!note
+`ParseDocument` doesn't render Office files to images. To run OCR on a PDF, use `PdfToImage` followed by `PerformOcr`. Charts, shapes, and pictures inside Office files aren't extracted; AIDB extracts only the text.
+!!!
 
 ## PdfToImage
 

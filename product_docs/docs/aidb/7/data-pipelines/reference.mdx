@@ -6,7 +6,7 @@ deepToC: true
 indexCards: none
 ---
 
-This page covers the full public API for AI pipelines: the types and enums used across the API, the views for inspecting pipeline state, the core CRUD and execution functions, and the configuration helper functions for pipeline steps and vector indexes. For model configuration helpers, see the [Models reference](../reference/models#model-config-helpers).
+The full public API for AI pipelines includes the types and enums used across the API, the views for inspecting pipeline state, the core CRUD and execution functions, and the configuration helper functions for pipeline steps and vector indexes. For model configuration helpers, see the [Models reference](../reference/models#model-config-helpers).
 
 ## Types
 
@@ -105,6 +105,7 @@ CREATE TYPE PipelineStepOperation AS ENUM (
     'SummarizeText',
     'ParseHtml',
     'ParsePdf',
+    'ParseDocument',
     'PerformOcr',
     'KnowledgeBase',
     'PdfToImage',
@@ -118,6 +119,7 @@ CREATE TYPE PipelineStepOperation AS ENUM (
 | `SummarizeText`| Summarizes text using a language model.               |
 | `ParseHtml`    | Extracts text content from HTML.                      |
 | `ParsePdf`     | Extracts text or images from PDFs.                    |
+| `ParseDocument`| Extracts text from PDF, Word, PowerPoint, Excel, and Visio files. |
 | `PerformOcr`   | Runs optical character recognition on images.         |
 | `KnowledgeBase`| Computes and stores embeddings in a knowledge base.   |
 | `PdfToImage`   | Converts PDF pages to images.                         |
@@ -256,7 +258,7 @@ Also accessible as `aidb.pipem`. Shows current processing statistics for each pi
 | `Status`                   | text   | Current [pipeline status](#aidbpipelinestatus).                                               |
 | `count(record errors)`     | bigint | Number of record-level errors logged for this pipeline (`RecordTemporary` plus `RecordPermanent`).       |
 | `count(blocking errors)`   | bigint | Number of pipeline-level errors logged for this pipeline (`PipelineTemporary` plus `PipelinePermanent`). |
-| `last run completed`       | timestamptz | When the pipeline's last run finished. Introduced in 7.6.0.                                       |
+| `last run completed`       | timestamptz | When the pipeline's last run finished.                                                          |
 
 #### Example
 
@@ -430,7 +432,7 @@ Returns current processing statistics for a pipeline.
 | `status`                | text   | Current [pipeline status](#aidbpipelinestatus).                                                          |
 | `count_errors_record`   | bigint | Number of record-level errors logged for this pipeline (`RecordTemporary` plus `RecordPermanent`).       |
 | `count_errors_pipeline` | bigint | Number of pipeline-level errors logged for this pipeline (`PipelineTemporary` plus `PipelinePermanent`). |
-| `last_run_completed`    | timestamptz | When the pipeline's last run finished. Introduced in 7.6.0.                                        |
+| `last_run_completed`    | timestamptz | When the pipeline's last run finished.                                                           |
 
 #### Example
 
@@ -462,12 +464,21 @@ Configures a `ChunkText` step to split text into smaller segments.
 | `max_length`     | INTEGER | NULL     | Maximum allowed chunk size.                                              |
 | `overlap_length` | INTEGER | NULL     | Number of units to overlap between consecutive chunks.                   |
 | `strategy`       | TEXT    | NULL     | Chunking unit: `'chars'` (default) or `'words'`.                        |
+| `delimiters`     | TEXT[]  | NULL     | Strings at which to split the text. Replaces the built-in delimiters and works for any language. An empty array turns delimiter handling off. When NULL, Japanese text uses built-in Japanese delimiters. |
+| `normalize_whitespace` | BOOLEAN | NULL | Whether to remove whitespace from the ends of chunks and join soft line wraps. Defaults to `true`. Applies only when splitting at delimiters. |
+
+The function has one signature.
+
+For how AIDB chooses delimiters and splits Japanese text, see [Chunking Japanese text and using custom delimiters](../sql-functions/chunk-text#chunking-japanese-text-and-using-custom-delimiters).
 
 #### Example
 
 ```sql
 -- Chunk into ~200 character segments, max 250, with 25-character overlap
 SELECT aidb.chunk_text_config(200, 250, 25, 'chars');
+
+-- Split at 。 only
+SELECT aidb.chunk_text_config(desired_length => 200, delimiters => ARRAY['。']);
 ```
 
 ### `aidb.summarize_text_config`
@@ -544,6 +555,26 @@ Configures a `ParsePdf` step to extract content from PDF documents.
 
 ```sql
 SELECT aidb.pdf_parse_config(allow_partial_parsing => true);
+```
+
+### `aidb.document_parse_config`
+
+Configures a `ParseDocument` step to extract text from PDF, Word, PowerPoint, Excel, and Visio files.
+
+#### Parameters
+
+| Parameter   | Type   | Default | Description                                                                                                  |
+| ----------- | ------ | ------- | ------------------------------------------------------------------------------------------------------------ |
+| `max_bytes` | BIGINT | NULL    | Rejects files larger than this many bytes. If `NULL`, there's no limit.                                      |
+| `pdf`       | JSONB  | NULL    | PDF options, from [`aidb.pdf_parse_config()`](#aidbpdf_parse_config). Applies to PDF files only. `method` is optional and defaults to `Structured`.               |
+
+#### Example
+
+```sql
+SELECT aidb.document_parse_config(
+    max_bytes => 50000000,
+    pdf       => aidb.pdf_parse_config(allow_partial_parsing => true)
+);
 ```
 
 ### `aidb.knowledge_base_config`
@@ -631,7 +662,7 @@ Configures an [HNSW](https://github.com/pgvector/pgvector?tab=readme-ov-file#hns
 | `vector_data_type` | TEXT    | NULL    | Vector storage type.                  |
 | `m`                | INTEGER | NULL    | Maximum number of connections per node (default: 16). |
 | `ef_construction`  | INTEGER | NULL    | Build-time search depth (default: 64).|
-| `ef_search`        | INTEGER | NULL    | Query-time search depth.              |
+| `ef_search`        | INTEGER | NULL    | Not applied. `aidb.retrieve_text()` and `aidb.retrieve_key()` raise `hnsw.ef_search` to `topk` for the call. For your own queries, set `hnsw.ef_search` in the session. |
 
 !!!note
 HNSW supports a maximum of 2000 dimensions. For higher-dimensional vectors, use `aidb.vector_index_disabled_config()`.
@@ -662,7 +693,7 @@ Configures a pgvector [IVFFlat](https://github.com/pgvector/pgvector?tab=readme-
 | ------------------ | ------- | ------- | -------------------------------------- |
 | `vector_data_type` | TEXT    | NULL    | Vector storage type.                   |
 | `lists`            | INTEGER | NULL    | Number of clusters (inverted lists).   |
-| `probes`           | INTEGER | NULL    | Number of clusters to search at query time. |
+| `probes`           | INTEGER | NULL    | Not applied. To set the number of clusters a query searches, set `ivfflat.probes` in the session. |
 
 #### Example
 
@@ -670,42 +701,41 @@ Configures a pgvector [IVFFlat](https://github.com/pgvector/pgvector?tab=readme-
 SELECT aidb.vector_index_ivfflat_config(lists => 100);
 ```
 
-### `aidb.vector_index_chord_hnsw_config`
+### `aidb.vector_index_ivfplus_config`
 
-Configures a VectorChord HNSW index.
+Configures an EDB Vector Plus `ivfplus` index.
 
-#### Parameters
-
-| Parameter          | Type             | Default | Description                                         |
-| ------------------ | ---------------- | ------- | --------------------------------------------------- |
-| `vector_data_type` | TEXT             | NULL    | Vector storage type.                                |
-| `m`                | INTEGER          | NULL    | Maximum connections per node.                       |
-| `ef_construction`  | INTEGER          | NULL    | Build-time search depth.                            |
-| `max_connections`  | INTEGER          | NULL    | Maximum connections in the graph.                   |
-| `ml`               | DOUBLE PRECISION | NULL    | Level multiplier controlling graph layer structure. |
-
-#### Example
+The `edb_vectorplus` extension must exist in the database. AIDB doesn't create it. If it's missing, creating, attaching, or running the pipeline fails with an error that shows the `CREATE EXTENSION` command:
 
 ```sql
-SELECT aidb.vector_index_chord_hnsw_config(m => 16, ef_construction => 64);
+CREATE EXTENSION edb_vectorplus CASCADE;
 ```
 
-### `aidb.vector_index_chord_vchordq_config`
-
-Configures a VectorChord `vchordq` index.
+The EDB Postgres Advanced Server and EDB Postgres Extended packages of AIDB install the Vector Plus package. The PostgreSQL package doesn't.
 
 #### Parameters
 
-| Parameter            | Type    | Default | Description                                          |
-| -------------------- | ------- | ------- | ---------------------------------------------------- |
-| `vector_data_type`   | TEXT    | NULL    | Vector storage type.                                 |
-| `lists`              | TEXT    | NULL    | Number of clusters.                                  |
-| `spherical_centroids`| BOOLEAN | NULL    | Use spherical (normalized) centroids when clustering.|
+| Parameter          | Type    | Default | Description                                                                                       |
+| ------------------ | ------- | ------- | ------------------------------------------------------------------------------------------------- |
+| `vector_data_type` | TEXT    | NULL    | Vector storage type: `vector` or `halfvec`.                                                       |
+| `lists`            | INTEGER | NULL    | Number of clusters, from 1 to 32768. When `NULL`, Vector Plus picks the value from the row count each time it builds the index. Leave it `NULL` unless you expect the table to grow far past its size when the index is built. |
+
+An `ivfplus` index supports the `L2`, `InnerProduct`, and `Cosine` distance operators. Creating a pipeline with another distance operator fails.
+
+AIDB rebuilds the index at the end of each manual or `Background` run, as it does for IVFFlat. A `Live` pipeline doesn't rebuild the index. Run `aidb.run_pipeline()` or `REINDEX` after you load data into a `Live` pipeline's knowledge base.
+
+Vector Plus picks the number of clusters that each query scans from the index's `lists`. To raise recall or to return more rows for a larger `topk` or `LIMIT`, set `ivfplus.probes` to a value from 1 to 32768. The setting also applies to `aidb.retrieve_text()` and `aidb.retrieve_key()`:
+
+```sql
+SET ivfplus.probes = 32;
+```
+
+See [Choosing `probes`](/vector-plus/latest/using/tuning#choosing-probes) in the Vector Plus documentation.
 
 #### Example
 
 ```sql
-SELECT aidb.vector_index_chord_vchordq_config(lists => '100', spherical_centroids => true);
+SELECT aidb.vector_index_ivfplus_config(lists => 100);
 ```
 
 ### `aidb.vector_index_hsphere_optimized_config`

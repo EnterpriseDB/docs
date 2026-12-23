@@ -24,7 +24,7 @@ Creates a semantic KB over one or more schemas, embeds the schema metadata with 
 | `auto_processing` | TEXT    | `Disabled`       | How the KB reacts to schema changes: `Disabled`, `Live`, or `Background`. See [Auto-processing modes](#auto-processing-modes).                        |
 | `bypass_triggers` | BOOLEAN | `false`          | Skips the DDL event triggers for this KB. Schema changes are only picked up on `refresh_semantic_kb()`.                                               |
 | `curation`        | BOOLEAN | `false`          | Turns on the comment review queue. See [Descriptions and curation](../semantic-knowledge-bases/curation).                                             |
-| `vector_index`    | JSONB   | `NULL`           | Vector index configuration, built with a [vector index config helper](../data-pipelines/reference#vector-index-config-helpers). The KB builds the same kind of index on its glossary concepts.                      |
+| `vector_index`    | JSONB   | `NULL`           | Vector index configuration, built with a [vector index config helper](../data-pipelines/reference#vector-index-config-helpers). A semantic KB supports `hnsw`, `ivfflat`, and `disabled`. Other index types fail. The KB builds the same kind of index on its glossary concepts.                      |
 | `user_defined_context` | TEXT | `NULL`       | Your description of the KB, such as business terms or how its tables relate. It can contain up to 4,000 characters. AIDB includes it in the KB's managed [agent plugin](../agents/plugins#managing-a-semantic-kb-plugin). Change it later with [`aidb.update_semantic_kb_context`](#aidbupdate_semantic_kb_context). |
 
 #### Returns
@@ -48,6 +48,8 @@ SELECT aidb.create_semantic_kb(
 
 Lists every semantic KB with its model, schemas, and processing mode. The `plugin_name` column holds the name of the KB's managed [agent plugin](../agents/plugins#managing-a-semantic-kb-plugin), `semkb_<kb_name>`. It's `NULL` until AIDB has published the plugin and all three of its tools.
 
+The `rerank_model` and `rerank_candidates` columns show the [reranking](#aidbupdate_semantic_kb_reranker) settings. `rerank_model` is `NULL` when reranking is off.
+
 #### Example
 
 ```sql
@@ -70,6 +72,66 @@ Re-crawls a KB's schemas from scratch to pick up structural changes, and republi
 
 ```sql
 SELECT aidb.refresh_semantic_kb('analytics_kb');
+```
+
+---
+
+### `aidb.update_semantic_kb_reranker`
+
+Turns on reranking for a semantic KB, or changes its settings. With reranking on, `aidb.semantic_kb_search()` scores its fused results with a reranking model and orders them by that score. Reranking is off by default.
+
+Before it stores the model, the function scores one short pair with it. The call fails, and the settings stay the same, if the model doesn't exist, isn't a reranking model, or you don't have `USAGE` on its credential. Each search calls the reranker as the searching role, so every role that searches the KB needs `USAGE` on the model's credential.
+
+You must be a member of the KB's owner role. The function isn't an agent tool.
+
+#### Parameters
+
+| Parameter    | Type | Default | Description                                                                                                       |
+| ------------ | ---- | ------- | ----------------------------------------------------------------------------------------------------------------- |
+| `model`      | TEXT | `NULL`  | A registered reranking model, such as one that uses the `nim_reranking`, `hf_tei_reranking`, or `llamacpp_reranking` provider. `NULL` keeps the current model. |
+| `candidates` | INT  | `NULL`  | How many fused rows the model scores, from 1 to 1000. `NULL` keeps the current value. A new KB has `60`.          |
+| `kb_name`    | TEXT | `NULL`  | The KB to change. Omit when only one KB exists.                                                                    |
+
+Pass at least one of `model` and `candidates`.
+
+#### Returns
+
+A `JSONB` object with `previous` and `current`, each with `model` and `candidates`. Each call writes one record to the [audit log](../semantic-knowledge-bases/auditing).
+
+#### Example
+
+```sql
+SELECT aidb.update_semantic_kb_reranker('kb_reranker', 60, 'analytics_kb');
+```
+
+To change the number of candidates and keep the model:
+
+```sql
+SELECT aidb.update_semantic_kb_reranker(candidates => 40, kb_name => 'analytics_kb');
+```
+
+---
+
+### `aidb.remove_semantic_kb_reranker`
+
+Turns off reranking for a semantic KB. Searches return the fused order and score again. The function keeps the `candidates` value, so the next `aidb.update_semantic_kb_reranker()` call with a model uses it again. Removing a reranker that isn't set doesn't raise an error.
+
+You must be a member of the KB's owner role. The function isn't an agent tool.
+
+#### Parameters
+
+| Parameter | Type | Default | Description                                      |
+| --------- | ---- | ------- | ------------------------------------------------ |
+| `kb_name` | TEXT | `NULL`  | The KB to change. Omit when only one KB exists.  |
+
+#### Returns
+
+A `JSONB` object with `previous` and `current`. Each call writes one record to the [audit log](../semantic-knowledge-bases/auditing).
+
+#### Example
+
+```sql
+SELECT aidb.remove_semantic_kb_reranker('analytics_kb');
 ```
 
 ---
@@ -125,7 +187,7 @@ SELECT aidb.update_semantic_kb_context(NULL, 'analytics_kb');
 Returns entity counts and pending-change status for a KB.
 
 !!!note
-This function is deprecated. It remains callable in SQL, but it's no longer an agent tool, and a later release will remove it. Use [`aidb.semantic_kb_health_report`](#aidbsemantic_kb_health_report) instead. The report doesn't return the `tables`, `views`, `columns`, `drifted`, or `queries` counts, and its relationship total excludes retired relationships, which `relationships` here counts.
+This function is deprecated. It remains callable in SQL, but it isn't an agent tool, and a later release removes it. Use [`aidb.semantic_kb_health_report`](#aidbsemantic_kb_health_report) instead. The report doesn't return the `tables`, `views`, `columns`, `drifted`, or `queries` counts, and its relationship total excludes retired relationships, which `relationships` here counts.
 !!!
 
 #### Parameters
@@ -198,7 +260,7 @@ The composite entry point: runs the per-source ranked searches (schema metadata,
 | ------------------- | ------------------ | ------- | ------------------------------------------------------------------------------------------------------- |
 | `query_text`        | TEXT               | —       | The natural-language query.                                                                            |
 | `kb_name`           | TEXT               | `NULL`  | The KB to search. Omit to target the single KB when only one exists.                                    |
-| `top_k`             | INT                | `10`    | Number of ranked rows to return.                                                                        |
+| `top_k`             | INT                | `10`    | Number of ranked rows to return. With reranking on, a search returns at most the KB's `rerank_candidates` rows and raises a notice when `top_k` is larger. |
 | `sources`           | TEXT[]             | `NULL`  | Sources to search: `schema`, `alias`, `relationship`, `history`, `concept`. Omit for all.                          |
 | `entity_types`      | TEXT[]             | `NULL`  | Entity types to include: `Table`, `View`, `Column`, `Alias`, `Relationship`, `Query`. Omit for all.      |
 | `rrf_k`             | INT                | `60`    | Rank-fusion damping constant.                                                                            |
@@ -217,9 +279,9 @@ The composite entry point: runs the per-source ranked searches (schema metadata,
 | `object_ref`    | A qualified reference to the matched object. Populated for `relationship` rows, and for `history` rows, where it lists the tables the stored statement reads. Schema rows identify themselves through `schema_name`, `relation_name`, and `column_name`. |
 | `definition`    | The structural definition that was embedded.               |
 | `comment`       | The `COMMENT ON` text for the entity, if any.               |
-| `score`         | The fused RRF score: `1 / (rrf_k + rank_within_source)`. Rows from different sources can tie — see [Tuning results](../semantic-knowledge-bases/searching#tuning-results). |
+| `score`         | The fused RRF score: `1 / (rrf_k + rank_within_source)`. Rows from different sources can tie — see [Tuning results](../semantic-knowledge-bases/searching#tuning-results). With reranking on, the reranker's score, on the model's own scale. |
 | `rank`          | The 1-based rank within the fused result set.               |
-| `components`    | JSONB detail of the per-source scores that fed the fusion.  |
+| `components`    | JSONB detail of the per-source scores that fed the fusion. With reranking on, it also has `rerank`, the reranker's score rounded to six decimals. |
 
 #### Example
 
@@ -409,7 +471,7 @@ Writes a business glossary document into the term store of a KB and embeds its n
 
 The import checks the whole document before it writes. If the document has a problem, the import raises an error that names each field at fault, and it writes nothing.
 
-Every member of `aidb_users` can run it. You need `USAGE` on the credential of the KB's model. It isn't a [native tool](../tools/native-tools), because it writes bindings as `approved`.
+You must be a member of `aidb_users` with `EXECUTE` privilege on the function and a member of the owner role of the KB. Otherwise the function raises SQLSTATE `42501`. You also need `USAGE` on the credential of the KB's model. It isn't a [native tool](../tools/native-tools), because it writes bindings as `approved`.
 
 #### Parameters
 
@@ -441,12 +503,153 @@ Each import also writes one row to the [audit log](../semantic-knowledge-bases/a
 ```sql
 SELECT * FROM aidb.semantic_kb_import_concepts('{
   "concepts": [
-    {"id": "c-soiling", "pref_label": "Soiling", "alt_labels": ["dirty panel"]}
+    {"id": "c-reason", "pref_label": "Return Reason", "alt_labels": ["damaged item"]}
   ],
   "bindings": [
-    {"concept": "c-soiling", "schema": "telemetry", "relation": "panel_readings", "column": "amb"}
+    {"concept": "c-reason", "schema": "fulfillment", "relation": "returns", "column": "rsn_cd"}
   ]
-}', 'ops_kb');
+}', 'shop_kb');
+```
+
+---
+
+### `aidb.semantic_kb_attach_openmetadata`
+
+Records the OpenMetadata server and glossaries that a KB takes its glossary from. For the steps, see [Importing from OpenMetadata](../semantic-knowledge-bases/business-glossary#importing-from-openmetadata).
+
+You must be a member of `aidb_users` with `EXECUTE` privilege on the function and a member of the owner role of the KB. Otherwise the function raises SQLSTATE `42501`. It isn't a [native tool](../tools/native-tools).
+
+Attach reads the cached tool list of the server and doesn't call the server. It refuses a KB that already has a source, a server that isn't in `aidb.mcp_registry`, and a server whose tool list lacks `search_metadata` or `get_entity_details`. It also refuses a blank server name, an empty, blank, padded, or repeated glossary name, and a blank `database_fqn`.
+
+#### Parameters
+
+| Parameter      | Type   | Default  | Description                                                                                                                  |
+| -------------- | ------ | -------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `server_name`  | TEXT   | Required | The name of the OpenMetadata MCP server, as registered with [`aidb.import_mcp_tools`](tools#aidbimport_mcp_tools).            |
+| `glossaries`   | TEXT[] | Required | The names of the OpenMetadata glossaries to read.                                                                            |
+| `kb_name`      | TEXT   | `NULL`   | The KB to attach. Omit to target the single KB when only one exists.                                                         |
+| `database_fqn` | TEXT   | `NULL`   | The OpenMetadata name of this database, as `<service>.<database>`. If `NULL`, any service matches. The database is always the current database. |
+
+#### Returns
+
+`VOID`. Each call also writes one row to the [audit log](../semantic-knowledge-bases/auditing), with `op` `admin` and `func` `semantic_kb_attach_openmetadata`.
+
+#### Example
+
+```sql
+SELECT aidb.semantic_kb_attach_openmetadata(
+  server_name  => 'openmetadata',
+  glossaries   => ARRAY['Shop'],
+  kb_name      => 'shop_kb',
+  database_fqn => 'shop_prod.shop');
+```
+
+---
+
+### `aidb.semantic_kb_detach_openmetadata`
+
+Removes the OpenMetadata source of a KB and the data that the fetch stored. It keeps the concepts, relations, and bindings that the KB already has. To remove them, import an empty document with [`aidb.semantic_kb_import_concepts`](#aidbsemantic_kb_import_concepts).
+
+You must be a member of `aidb_users` with `EXECUTE` privilege on the function and a member of the owner role of the KB. Otherwise the function raises SQLSTATE `42501`. It isn't a [native tool](../tools/native-tools).
+
+#### Parameters
+
+| Parameter | Type | Default | Description                                                                |
+| --------- | ---- | ------- | -------------------------------------------------------------------------- |
+| `kb_name` | TEXT | `NULL`  | The KB to detach. Omit to target the single KB when only one exists.       |
+
+#### Returns
+
+`VOID`. Each call also writes one row to the [audit log](../semantic-knowledge-bases/auditing), with `op` `admin` and `func` `semantic_kb_detach_openmetadata`.
+
+#### Example
+
+```sql
+SELECT aidb.semantic_kb_detach_openmetadata('shop_kb');
+```
+
+---
+
+### `aidb.semantic_kb_fetch_openmetadata`
+
+Reads the glossaries of the source of the KB, their terms, and the tables that have those terms as tags, and stores each answer unchanged. It only reads from OpenMetadata, and it doesn't change the glossary of the KB. Run [`aidb.semantic_kb_import_openmetadata`](#aidbsemantic_kb_import_openmetadata) afterwards to import the result.
+
+The function calls the MCP tools `search_metadata` (in pages of 50) and `get_entity_details` (10 entities per call) through `aidb.run_tool` as the calling role, so the argument checks and the egress policy apply. You must be a member of `aidb_users` with `EXECUTE` privilege on the function, a member of the owner role of the KB, and a member of the role that registered the MCP server. The function checks this before it calls OpenMetadata, and raises SQLSTATE `42501` otherwise. It isn't a [native tool](../tools/native-tools).
+
+The tool list of the server is cached for 60 minutes. If the cache of one of the two tools has expired, the function runs [`aidb.refresh_mcp_tools`](tools#aidbrefresh_mcp_tools) first. That refresh locks the server until the transaction of the fetch ends, so other fetches from the same server wait. To prevent this, call `aidb.refresh_mcp_tools` before the fetch.
+
+#### Parameters
+
+| Parameter | Type | Default | Description                                                              |
+| --------- | ---- | ------- | ------------------------------------------------------------------------ |
+| `kb_name` | TEXT | `NULL`  | The KB to fetch for. Omit to target the single KB when only one exists.  |
+
+#### Returns
+
+One row:
+
+| Column               | Type    | Description                                                                                          |
+| -------------------- | ------- | ---------------------------------------------------------------------------------------------------- |
+| `fetch_id`           | BIGINT  | The number of this fetch for the KB. It starts at 1.                                                 |
+| `glossary_terms`     | BIGINT  | The glossary terms that the fetch read.                                                              |
+| `tables`             | BIGINT  | The tables that the fetch read. A table counts once, even when it has terms from two glossaries.       |
+| `payloads_written`   | BIGINT  | The new or changed answers that the fetch stored.                                                    |
+| `payloads_unchanged` | BIGINT  | The answers that were the same as in an earlier fetch.                                               |
+| `complete`           | BOOLEAN | `true` if every call worked and OpenMetadata returned every entity.                                  |
+| `errors`             | JSONB   | The failed calls, as an array. Each item has `tool`, `request`, and `message`.                       |
+
+A failed call stops the fetch, except an error for a single entity, which the fetch records before it continues. In both cases the fetch stores what it read and records `complete = false` with the errors. [`aidb.semantic_kb_import_openmetadata`](#aidbsemantic_kb_import_openmetadata) refuses an incomplete fetch.
+
+A fetch is safe to run again. Each answer is identified by a hash of its content, so a fetch of unchanged data stores nothing. The import reads only the answers of the last fetch, so the fetch deletes the older answers of each entity that it read again. A complete fetch also deletes the answers of an entity that OpenMetadata no longer has. The function refuses a source that changed while it ran.
+
+Each call also writes one row to the [audit log](../semantic-knowledge-bases/auditing), with `op` `write` and `func` `semantic_kb_fetch_openmetadata`.
+
+#### Example
+
+```sql
+SELECT * FROM aidb.semantic_kb_fetch_openmetadata('shop_kb');
+```
+
+---
+
+### `aidb.semantic_kb_import_openmetadata`
+
+Converts the last complete fetch to a glossary document and imports it into the term store of a KB. It makes no call to OpenMetadata.
+
+The function behaves like [`aidb.semantic_kb_import_concepts`](#aidbsemantic_kb_import_concepts): the import replaces the whole glossary, one import runs at a time for each KB, and an import writes a row only when a value changed. It marks every concept that the fetch didn't return as deleted, so it refuses a KB whose last fetch is incomplete. For an incomplete fetch, the message quotes the first three fetch errors. It also refuses a KB with no source and a KB that hasn't fetched.
+
+You must be a member of `aidb_users` with `EXECUTE` privilege on the function and a member of the owner role of the KB. Otherwise the function raises SQLSTATE `42501`. You also need `USAGE` on the credential of the KB's model. It isn't a [native tool](../tools/native-tools), because it writes bindings as `approved`.
+
+#### Parameters
+
+| Parameter | Type | Default | Description                                                              |
+| --------- | ---- | ------- | ------------------------------------------------------------------------ |
+| `kb_name` | TEXT | `NULL`  | The KB to import into. Omit to target the single KB when only one exists. |
+
+#### Returns
+
+One row. The columns from `concepts_added` to `bindings_removed` are the counts that [`aidb.semantic_kb_import_concepts`](#aidbsemantic_kb_import_concepts) returns.
+
+| Column               | Type   | Description                                                                                                  |
+| -------------------- | ------ | ------------------------------------------------------------------------------------------------------------ |
+| `fetch_id`           | BIGINT | The fetch that the import used.                                                                              |
+| `concepts_added`     | BIGINT | Concepts that the KB didn't store before.                                                                    |
+| `concepts_updated`   | BIGINT | Stored concepts whose values changed.                                                                        |
+| `concepts_unchanged` | BIGINT | Stored concepts that the fetch returned with the same values.                                                |
+| `concepts_deleted`   | BIGINT | Concepts that the import marked as deleted.                                                                  |
+| `concepts_embedded`  | BIGINT | Concepts that the import embedded with the model of the KB.                                                  |
+| `relations_written`  | BIGINT | Relations that the import added or changed.                                                                  |
+| `relations_removed`  | BIGINT | Stored relations that the fetch doesn't state.                                                               |
+| `bindings_written`   | BIGINT | Bindings that the import added or changed.                                                                   |
+| `bindings_removed`   | BIGINT | Stored `catalog_tag` bindings that the fetch doesn't state.                                                  |
+| `report`             | JSONB  | What the conversion left out: skipped tags, skipped links, and custom relation types.                         |
+
+Each call also writes one row to the [audit log](../semantic-knowledge-bases/auditing), with `op` `write`, `func` `semantic_kb_import_openmetadata`, and the counts, the `fetch_id`, and the size of each `report` list in `detail`.
+
+#### Example
+
+```sql
+SELECT * FROM aidb.semantic_kb_import_openmetadata('shop_kb');
 ```
 
 ---
@@ -487,7 +690,7 @@ Lists recorded relationships, optionally filtered.
 | `is_validated`     | Whether PostgreSQL has validated the backing foreign key. `false` for a crawled `NOT VALID` foreign key and for every non-crawl relationship. |
 | `confidence`       | Ranking order, not a probability — see [Status and confidence](../semantic-knowledge-bases/relationships#status-and-confidence). |
 | `status`           | `proposed`, `approved`, `stale`, or `retired`.                              |
-| `level`            | The relationship's level: `data` or `concept`. `concept` isn't usable yet — every relationship in Phase 1 is `data`. |
+| `level`            | The relationship's level: `data` or `concept`. `concept` isn't usable, so every relationship is `data`. |
 | `join_expr`        | The join expression.                                                       |
 | `definition`       | The relationship's join definition.                                       |
 | `constraint_name`  | The backing constraint's name, when the relationship came from one.        |
@@ -512,13 +715,13 @@ Finds a route between two tables, ranked shortest first, then by confidence.
 
 #### Parameters
 
-| Parameter      | Type | Default | Description                                                                                         |
-| -------------- | ---- | ------- | ------------------------------------------------------------------------------------------------------ |
-| `kb_name`      | TEXT | `NULL`   | The KB to search.                                                                                      |
-| `from_object`  | TEXT | `NULL`   | The starting table (`schema.relation`).                                                               |
-| `to_object`    | TEXT | `NULL`   | The destination table (`schema.relation`).                                                            |
-| `max_hops`     | INT  | `4`      | Maximum number of hops in a single route. |
-| `max_paths`    | INT  | `10`    | Caps the search, not the ranking — enumeration stops as soon as `max_paths` routes are found, so a small value can discard the best route. |
+| Parameter     | Type | Default | Description                                                                                                                                |
+|---------------|------|---------|--------------------------------------------------------------------------------------------------------------------------------------------|
+| `kb_name`     | TEXT | `NULL`  | The KB to search.                                                                                                                          |
+| `from_object` | TEXT | `NULL`  | The starting table (`schema.relation`).                                                                                                    |
+| `to_object`   | TEXT | `NULL`  | The destination table (`schema.relation`).                                                                                                 |
+| `max_hops`    | INT  | `4`     | Maximum number of hops in a single route.                                                                                                  |
+| `max_paths`   | INT  | `10`    | Caps the search, not the ranking — enumeration stops as soon as `max_paths` routes are found, so a small value can discard the best route. |
 
 #### Returns
 
@@ -606,8 +809,8 @@ Records a relationship by hand. SQL-only — not registered as a native agent to
 | `description`   | TEXT   | `NULL`     | Stored as the relationship's description.                                                        |
 | `curated_label` | TEXT   | `NULL`     | A short, human-written name for the relationship (for example, `loan repayment`). Refreshes and re-crawls never overwrite it. If the backing constraint is dropped, a labelled relationship is marked `retired` rather than deleted, so the label is kept. Stored and returned only: it isn't embedded, doesn't affect `aidb.semantic_kb_search()`, and isn't used by the route finders. |
 | `source`        | TEXT   | `manual`   | Only `manual` or `agent` are accepted here. `crawl` is rejected.                                  |
-| `level`         | TEXT   | `data`     | `concept` is rejected today — concept-level relationships aren't traversable yet.                |
-| `concept_relation` | TEXT | `NULL`   | For relationships between concepts rather than relations, paired with `level => 'concept'`. Not usable yet — `level => 'concept'` is rejected today.                                       |
+| `level`         | TEXT   | `data`     | `concept` is rejected, because concept-level relationships aren't traversable.                |
+| `concept_relation` | TEXT | `NULL`   | For relationships between concepts rather than relations, paired with `level => 'concept'`. Not usable, because `level => 'concept'` is rejected.                                       |
 
 #### Returns
 
@@ -681,7 +884,7 @@ Deletes a relationship. Overloaded — takes either a `relationship_id` or the f
 | `source`            | TEXT   | `NULL`  | Restrict to one [source](../semantic-knowledge-bases/relationships#source). |
 | `constraint_name`   | TEXT   | `NULL`  | The backing constraint's name, when the relationship came from one. |
 | `level`             | TEXT   | `data`  | Restrict to one level (`data` or `concept`).                      |
-| `concept_relation`  | TEXT   | `NULL`  | For relationships between concepts rather than relations, paired with `level => 'concept'`. Not usable yet — `level => 'concept'` is rejected today. |
+| `concept_relation`  | TEXT   | `NULL`  | For relationships between concepts rather than relations, paired with `level => 'concept'`. Not usable, because `level => 'concept'` is rejected. |
 
 #### Returns
 
@@ -1025,7 +1228,7 @@ Writes a `COMMENT ON` for a table, view, column, or constraint, and reconciles e
 | `previous`                   | The comment before the call.                                              |
 | `proposed`                   | The proposed comment, when `outcome` is `queued`.                         |
 | `knowledge_bases_reconciled` | KBs updated by the write (only when `outcome` is `applied`).              |
-| `knowledge_bases`            | KBs that will be updated once the proposal is approved (when `outcome` is `queued`). |
+| `knowledge_bases`            | KBs that are updated when the proposal is approved (when `outcome` is `queued`).      |
 
 #### Example
 
@@ -1148,7 +1351,7 @@ Lists recorded semantic KB operations. AIDB grants the function to `aidb_users`,
 | `kb_name`     | The semantic KB the record belongs to.                                                                                                     |
 | `op`          | The operation category: `retrieve`, `execute`, `annotate`, `write`, `propose`, `approve`, `reject`, or `admin`.                            |
 | `func`        | The function that ran. It isn't always the name of the SQL function you called. See [What's recorded](../semantic-knowledge-bases/auditing#whats-recorded). |
-| `caller_kind` | How the operation arrived. In AIDB 7.9.0 it's always `direct`, including for operations that an agent or an MCP client runs.               |
+| `caller_kind` | How the operation arrived. It's always `direct`, including for operations that an agent or an MCP client runs.                            |
 | `actor_name`  | The effective role that invoked the operation.                                                                                             |
 | `login_name`  | The role that authenticated the database session.                                                                                          |
 | `object_ref`  | What the operation named as its subject, such as an alias name or a table. Searches don't have an object reference.                        |
