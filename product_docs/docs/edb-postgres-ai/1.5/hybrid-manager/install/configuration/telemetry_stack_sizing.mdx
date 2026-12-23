@@ -26,6 +26,144 @@ Storage speed affects how well the telemetry stack performs, so use SSD-backed s
 
 ClickHouse Keeper also needs fast writes, because it writes every change to disk. If Keeper shares a disk with ClickHouse or other write-heavy workloads, put it on a separate disk. To do so, set its StorageClass with `spec.componentsParameters.upm-clickhouse.keeper.storageClass` in your `HybridControlPlane` custom resource (CR) before you install. Changing it later means recreating Keeper's volume.
 
+### Checking your storage
+
+Before you install Hybrid Manager, check that heavy writes to ClickHouse's storage don't slow down Keeper's. You can use [fio](https://fio.readthedocs.io/en/latest/), an open-source storage testing tool.
+
+This example creates one pod with two temporary volumes. It measures small, Keeper-style writes on their own for two minutes, then again for two minutes while it writes heavily to the other volume.
+
+!!! Warning
+This test writes many gigabytes of data and slows down anything else that uses the same disks. Don't run it on storage that's serving production workloads.
+!!!
+
+1.  Save this manifest as `storage-check.yaml`, then edit it for your environment:
+
+    - Replace the StorageClass placeholders with the classes you plan to use.
+    - Replace `<fio-image>` with an image that your cluster can pull and that includes `fio` and a shell. The image must support your nodes' CPU architecture.
+    - If the image is in a private registry, replace `<pull-secret>` with the name of a pull secret in the same namespace. Otherwise, remove `imagePullSecrets`.
+    - If you plan to use a ClickHouse volume larger than 100Gi, request that size, because some storage gets faster as volumes get larger.
+    - On OpenShift, remove the `securityContext` that sets `fsGroup`, because OpenShift assigns its own value. Keep the container's `securityContext`.
+
+    ```yaml
+    apiVersion: v1
+    kind: PersistentVolumeClaim
+    metadata:
+      name: storage-check-clickhouse
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: <clickhouse-storage-class>
+      resources:
+        requests:
+          storage: 100Gi
+    ---
+    apiVersion: v1
+    kind: PersistentVolumeClaim
+    metadata:
+      name: storage-check-keeper
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: <keeper-storage-class>
+      resources:
+        requests:
+          storage: 4Gi
+    ---
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: storage-check
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        edbaiplatform.io/control-plane: "true"
+      tolerations:
+        - key: edbaiplatform.io/control-plane
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+        - key: kubernetes.io/arch
+          operator: Equal
+          value: arm64
+          effect: NoSchedule
+      securityContext:
+        fsGroup: 101
+      imagePullSecrets:
+        - name: <pull-secret>
+      containers:
+        - name: fio
+          image: <fio-image>
+          command: ["sh", "-ec"]
+          args:
+            - |
+              keeper="--name=keeper --directory=/keeper --rw=write
+                --bs=4k --size=64m --ioengine=sync --overwrite=1
+                --fsync=1 --thinktime=10ms --time_based --runtime=120"
+              clickhouse="--name=clickhouse --directory=/clickhouse
+                --rw=write --bs=1m --size=16g --ioengine=sync
+                --time_based --runtime=120"
+
+              echo "=== Keeper writes alone ==="
+              fio $keeper
+
+              echo "=== Keeper writes with heavy ClickHouse writes ==="
+              fio $keeper $clickhouse
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: clickhouse
+              mountPath: /clickhouse
+            - name: keeper
+              mountPath: /keeper
+      volumes:
+        - name: clickhouse
+          persistentVolumeClaim:
+            claimName: storage-check-clickhouse
+        - name: keeper
+          persistentVolumeClaim:
+            claimName: storage-check-keeper
+    ```
+
+1.  Run the test and watch the pod's status:
+
+    ```bash
+    kubectl apply -f storage-check.yaml
+    kubectl get pod storage-check --watch
+    ```
+
+    The test takes about five minutes. When the status is `Completed`, press Ctrl+C and go to the next step.
+
+    If the status stays at `Pending`, run `kubectl describe pod storage-check` and check the events. Common causes are nodes without the control plane label and volumes that can't be created.
+
+    If the status is `Error`, the test didn't complete, so ignore its results. Check the pod's logs for the cause.
+
+1.  View the results:
+
+    ```bash
+    kubectl logs storage-check
+    ```
+
+    For each run, find the `keeper` job and its `fsync/fdatasync/sync_file_range` section. The `sync percentiles` show how long each write took to reach the disk. Check the unit in the heading, because it can differ between runs.
+
+1.  Delete the pod and its volumes:
+
+    ```bash
+    kubectl delete -f storage-check.yaml
+    ```
+
+Compare the `99.00th` sync percentile between the two runs. The gap shows how much heavy ClickHouse writes delay Keeper's writes in your environment:
+
+- If the results are similar, ClickHouse writes have little effect on Keeper.
+- If the second run is slower, ClickHouse writes are delaying Keeper. The bigger the gap, the bigger the impact. If the volumes share a physical disk, give Keeper a StorageClass that's backed by a different one. If they're already on different disks, contact EDB Support.
+
+The first run shows how Keeper's storage performs without that extra load. If you have more than one StorageClass to choose from, run the test with each one and use the one with the lowest times for Keeper.
+
+On burstable volumes, the whole test can run at burst speed, so the results can look better than the performance you get over time. Check the volume's baseline performance too.
+
+Results vary between runs, so repeat the test before you change your storage. If you need help with the results, contact EDB Support.
+
 ### Preventing collector restarts on slow storage
 
 The telemetry collector reads its whole disk queue each time it starts. On slow storage, reading the queue can take longer than its startup probe allows, so the collector keeps restarting. To prevent these restarts, lower the `queueSizeBytes` values under `spec.componentsParameters.upm-telemetry-otel-collector.centralCollector.persistence.queues` in your `HybridControlPlane` CR. Smaller queues hold less telemetry during an outage.
