@@ -1,0 +1,177 @@
+---
+title: Changes needed in your application
+navTitle: Changes needed in your application
+description: Changes to make in your application or on the target database after you migrate from SQL Server to PostgreSQL.
+deepToC: true
+---
+
+Some differences between SQL Server and PostgreSQL require changes in your application or on the target database. Unless a workaround says otherwise, make them after the migration.
+
+!!! Note
+Migration Studio converts for the PostgreSQL version of the target, 16 to 19. Where the result depends on the version, the entry says so. The examples were run with PostgreSQL 19.
+!!!
+
+## Identifier case
+
+SQL Server ignores case in identifiers by default, so `[CustomerID]`, `CustomerID` and `customerid` are the same identifier. PostgreSQL folds unquoted identifiers to lower case and treats quoted identifiers as case sensitive.
+
+For a case-insensitive source database, which is the default, Migration Studio converts all spellings of an identifier to the same lower case name, to keep every reference consistent. Keeping the case as written would break objects that spell a name differently from its definition.
+
+Example: the same table is spelled three ways in the source DDL.
+
+```sql
+CREATE TABLE [dbo].[Order Details] (
+    [OrderID] INT NULL,
+    [Qty]     INT NULL
+);
+GO
+CREATE VIEW dbo.vOD AS SELECT OrderID, Qty FROM dbo.[order Details];
+GO
+CREATE VIEW dbo.vOD2 AS SELECT d.OrderID, [Order Details].Qty FROM dbo.[ORDER DETAILS] d, dbo.[Order Details];
+GO
+```
+
+Migration Studio produces:
+
+```sql
+CREATE TABLE dbo."order details" (OrderID INT NULL, Qty INT NULL);
+CREATE VIEW dbo.vOD AS SELECT OrderID, Qty FROM dbo."order details";
+CREATE VIEW dbo.vOD2 AS SELECT d.OrderID, "order details".Qty FROM dbo."order details" d, dbo."order details";
+```
+
+Every spelling lands on `"order details"`, so the references agree with the table. If the case were kept as written, `vOD` and `vOD2` would fail, because the table is `"Order Details"` and the views would look for `"order Details"` and `"ORDER DETAILS"`.
+
+After the migration, use the converted names in your application.
+
+## Unqualified names need `dbo` on the search path
+
+SQL Server resolves an unqualified name in the default schema of the user, which is `dbo` when none is set, and then in `dbo`. PostgreSQL resolves it through `search_path`, which defaults to `"$user", public`. A migrated routine whose body uses unqualified table names fails with `relation "t" does not exist` unless the session has `dbo` on its path.
+
+Migration Studio doesn't migrate users, so it doesn't set `search_path` for any role. See [Database users, database roles, application roles, and role membership](objects-not-migrated#database-users-database-roles-application-roles-and-role-membership).
+
+Workaround: after the migration, set `search_path` on the target for every role or connection that calls migrated objects. Set it for one role in the migrated database, or for every role in the migrated database. For a user that had a `DEFAULT_SCHEMA` in SQL Server, put that schema first. For example:
+
+```sql
+ALTER ROLE app_user IN DATABASE mydb SET search_path = dbo, public;
+ALTER DATABASE mydb SET search_path = dbo, public;
+```
+
+A setting for the role in the database takes precedence over the setting for the database.
+
+## Users are scoped to the cluster, not the database
+
+A SQL Server user belongs to one database, and `db_datareader` and `db_datawriter` are roles of that database only. A PostgreSQL role belongs to the whole cluster, so it is visible from every database. Migration Studio doesn't migrate users and roles, so you create them on the target.
+
+The predefined roles `pg_read_all_data` and `pg_write_all_data` look like `db_datareader` and `db_datawriter`, but they apply to every database in the cluster. For example, a user that is a member of `db_datareader` in one SQL Server database has no access to a second database. If you make the same user a member of `pg_read_all_data`, it can read every database in the cluster.
+
+`ALTER ROLE ... IN DATABASE` limits per-role settings such as `search_path`. It doesn't cover membership or the read and write grants.
+
+Workaround: after the migration, grant privileges on the migrated schemas instead of the predefined roles. For example, for read access to `dbo`:
+
+```sql
+GRANT USAGE ON SCHEMA dbo TO app_user;
+GRANT SELECT ON ALL TABLES IN SCHEMA dbo TO app_user;
+```
+
+`GRANT ... ON ALL TABLES` covers only the tables that exist when you run it. For tables created later, also use `ALTER DEFAULT PRIVILEGES`. To keep other databases out of reach completely, migrate to a cluster that holds only the migrated database.
+
+## Arithmetic on `real` columns can differ by a cent
+
+SQL Server evaluates `money * smallint * (1 - real) / 100` in single-precision `real`. The converted expression is evaluated in double precision, and the `real` value is widened first, so `0.15::real` becomes `0.15000000596...`. A result that falls on a half cent can round differently.
+
+Example: an order line with a unit price of 31.50, a quantity of 3 and a discount of 0.15.
+
+| SQL Server | PostgreSQL 19 |
+|------------|---------------|
+| 80.33      | 80.32         |
+
+Workaround: accept the one-cent difference on the affected lines.
+
+## A failing `EXEC` in an `IF` branch stops the procedure
+
+On SQL Server, a runtime error such as a constraint violation ends only the failing statement, and the batch continues. On PostgreSQL, an error raises an exception and leaves the procedure.
+
+Migration Studio wraps a statement in an exception block only when the procedure reads `@@ERROR` after it. An `EXEC` inside an `IF` branch whose error is never read isn't wrapped.
+
+Example: `outer_p` calls `inner_p` inside `IF @x = 1`, then counts the rows of a table. `inner_p` fails with a duplicate key error.
+
+| SQL Server                                                                      | PostgreSQL 19                                                                 |
+|---------------------------------------------------------------------------------|-------------------------------------------------------------------------------|
+| Prints Msg 2627 (`The statement has been terminated`), then returns the row count. | Fails with `duplicate key value violates unique constraint` and returns nothing. |
+
+Workaround: before the migration, add a check of `@@ERROR` right after the `EXEC` in the source procedure. The check is valid T-SQL.
+
+```sql
+CREATE PROCEDURE dbo.outer_p @x int AS BEGIN
+    DECLARE @err int = 0;
+    IF @x = 1 BEGIN
+        EXEC dbo.inner_p;
+        IF @@ERROR <> 0 SET @err = 1;          -- the check
+    END
+    SELECT COUNT(*) AS rows_after, @err AS err FROM dbo.t;
+END
+```
+
+With the check, the procedure continues on PostgreSQL and returns the row count and `err = 1`, as it does on SQL Server. The check has a side effect. See [A checked EXEC that fails undoes the work of the called procedure](#a-checked-exec-that-fails-undoes-the-work-of-the-called-procedure).
+
+## A checked `EXEC` that fails undoes the work of the called procedure
+
+To let the caller carry on after `EXEC proc; IF @@ERROR <> 0 ...`, Migration Studio wraps the call in a `BEGIN ... EXCEPTION WHEN OTHERS` block. That block is a subtransaction, so PostgreSQL rolls back everything done inside it when it catches an error. The caller continues and the error flag is set, but the earlier changes of the called procedure are gone. SQL Server ends only the failing statement, and the earlier statements stay done.
+
+Example: `inner_p` inserts the key `1`, then inserts it again and fails with a duplicate key error. `outer_p` calls it with the `@@ERROR` check, then counts the rows of the table.
+
+| SQL Server                                              | PostgreSQL 19                                                           |
+|---------------------------------------------------------|-------------------------------------------------------------------------|
+| The first `INSERT` stays: `rows_after = 1`, `err = 1`. | The first `INSERT` is undone too: `rows_after = 0`, `err = 1`.          |
+
+Workaround: before the migration, put the `@@ERROR` check in the called procedure, right after the statement that can fail, and return a status to the caller with `RETURN`. Migration Studio then wraps only the failing statement, so the earlier changes of the called procedure stay, as on SQL Server. The caller reads the status with `EXEC @rc = inner_p`.
+
+```sql
+CREATE PROCEDURE dbo.inner_p AS BEGIN
+    DECLARE @err int = 0;
+    INSERT INTO dbo.t (id) VALUES (1);
+    INSERT INTO dbo.t (id) VALUES (1);
+    IF @@ERROR <> 0 SET @err = 1;          -- the check
+    RETURN @err;
+END
+```
+
+## Temporary tables have a different scope
+
+A SQL Server `#temp` table belongs to the procedure that creates it. It is dropped when that procedure returns, every procedure the creator calls can see it, and two procedures that use the same name don't clash.
+
+PostgreSQL has temporary tables of the session, not of a call. Migration Studio gives each procedure its own table, named `mp_tt_<schema>_<procedure>_<name>`, and creates it with `ON COMMIT DROP` after a `DROP TABLE IF EXISTS`. The table lives until the end of the transaction, not the end of the procedure, and only the creating procedure knows its name.
+
+This causes three differences from SQL Server:
+
+- A procedure that returns a result set and uses a `#temp` table can run only once per transaction. The result set is a cursor that reads the table after the call returns, and a second call in the same transaction fails because it tries to drop the table while the cursor is open: `cannot DROP TABLE "mp_tt_dbo_outer1_t" because it is being used by active queries in this session`.
+- A procedure that reads a `#temp` table made by its caller isn't converted. The table has the generated name of the caller, so the inner procedure doesn't know it. Migration Studio leaves `#t` in the SQL, and PostgreSQL can't create the procedure. The caller then fails with `function dbo.inner1() does not exist`. The pattern is common in SQL Server: the caller fills `#t` and the callee uses it.
+- A procedure that calls itself and uses a `#temp` table isn't converted, because every level of the recursion would share the table. The procedure stays T-SQL.
+
+Each transaction that calls the procedure creates and drops the table. The role needs the `TEMP` privilege, and the procedure can't run on a read-only hot standby.
+
+Workaround:
+
+- After the migration, change your application to call a result-set procedure that uses a `#temp` table once per transaction. Read the first result set and commit before the next call.
+- Before the migration, rewrite a pair of procedures that share a `#temp` table in their target DDL. Pass the data in a parameter, for example an array of a composite type, or have your application create one session temporary table that both procedures use.
+- Before the migration, rewrite a recursive procedure that needs one table per level in its target DDL, so that it doesn't use a shared table.
+
+## Parameter names get a `p_` prefix
+
+SQL Server parameter names start with `@`. PostgreSQL parameter names can't be the same as a column name in a query, because the reference becomes ambiguous. When Migration Studio removes the `@`, it adds the prefix `p_` to every parameter name, so `@user_id` becomes `p_user_id`.
+
+After the migration, update any application code that passes parameters by name to use the new names.
+
+Example: PostgreSQL creates this procedure without error, but `user_id = user_id` compares the column with itself.
+
+```sql
+CREATE PROCEDURE deactivate_user(user_id INT)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    UPDATE users
+    SET status = 'inactive'
+    WHERE user_id = user_id; -- ambiguous reference
+END;
+$$;
+```

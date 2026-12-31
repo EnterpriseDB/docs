@@ -1,0 +1,393 @@
+---
+title: Configuring the DMS agent
+navTitle: DMS agent
+description: Describe a migration's source and target in migration.yaml on a data plane host, connect it to its Migration Studio journey, and keep its DMS agent running.
+---
+
+The DMS agent runs on a data plane host, on the same network as the source and target databases. It reads the source, writes the target, and performs each step that you run in Migration Studio: it extracts and assesses the schema, rehearses it, moves the data, and verifies the result. The agent opens no listening port. It starts every connection itself, to the DMS APIServer (port 8080) and Migration Portal (port 9090) on the control plane, and to the two databases, so the data plane host needs no inbound ports.
+
+Each pair of a source database and its target database has its own `migration.yaml` file and its own DMS agent. To set one up:
+
+1. [Write the `migration.yaml` file](#writing-the-migrationyaml-file) that names the source, the target, and the tables to move.
+1. [Pass the database passwords](#passing-credentials) through the environment.
+1. [Connect the migration to its journey](#connecting-the-migration-to-its-journey) by running the command that Migration Studio displays. The command also starts the DMS agent.
+1. [Keep the agent running](#keeping-the-agent-running) for as long as the migration runs, including after the host restarts.
+
+## Before you start
+
+- [Install the data plane packages](../install/installing-data-plane) on the host.
+- Prepare the source and the target. See [Preparing your databases for migration](../prepare).
+- Create the journey for the database in Migration Studio. See [Fleet and journeys](../migrating/fleet-and-journeys).
+- Get the bootstrap token from your control plane administrator. See [Getting the bootstrap token](../install/installing-control-plane#getting-the-bootstrap-token).
+- The host can reach the DMS APIServer at its `CP_PUBLIC_URL` (port `8080` by default), Migration Portal on the control plane host (port `9090`), the source, and the target. To confirm, see [Verifying the connection from a data plane host](../install/verifying#verifying-the-connection-from-a-data-plane-host).
+
+## Writing the `migration.yaml` file
+
+`migration.yaml` has three required sections and one optional section:
+
+| Section | What it describes |
+|---|---|
+| `source` | The database to migrate from: its type, address, database, and login |
+| `target` | The PostgreSQL or EPAS database to migrate to |
+| `migration` | The migration's name, the tables to move, and how the schema is assessed and converted |
+| `agent` | Optional. Java options and advanced settings of the DMS agent |
+
+Create the file in a directory of its own on the data plane host, owned by the user that runs the agent. For every key, see the [migration.yaml reference](../reference/migration-yaml).
+
+Follow these rules:
+
+- **Set `resourceId` on the source and the target.** It's the database's identity in the DMS APIServer and on the host. Pick a short name that's unique across your migrations, for example `sales-source`. Don't change it after you connect the migration, because the host keeps the migration's files under the target's `resourceId`.
+- **Choose the tables with `include`.** Write each entry as `SCHEMA.TABLE`. In the table name, `*` matches any run of characters and `?` one character, so `HR.*` moves every table of the `HR` schema. Names match ignoring case. To leave tables out, list them in `exclude`. See [include and exclude](../reference/migration-yaml#include-and-exclude).
+- **Match `snapshotOnly` to the journey's template.** A journey created from the **Database migration with EDB DMS, snapshot only** template needs `snapshotOnly: true`. A journey from the **Database migration with EDB DMS** template needs it left out or `false`. The setting is fixed when you connect the migration.
+- **Use Migration Portal for the schema.** In `schemaTransformationHandlers`, set `kind: mp` and set `mpEndpoint` to Migration Portal's URL. The DMS agent then sends the extracted schema to Migration Portal, which assesses it and converts it for the target. Migration Studio's object pages read the converted DDL from Migration Portal.
+
+!!! important "Always set kind: mp"
+Set `kind: mp` and `mpEndpoint` explicitly for every source. Without them, the DMS agent doesn't use Migration Portal, and Migration Studio's schema steps don't work.
+!!!
+
+<!-- TODO(eng): Without schemaTransformationHandlers, the agent's default for Oracle and SQL Server sources is its test-only LLM handler (SchemaTransformationHandlerFactory), and pg-passthrough for PostgreSQL, which gives Studio's DDL view and Reassess no Portal object. Make kind: mp the default, or refuse a migration.yaml without it, before release. The PostgreSQL Studio demo (hr-studio-mp-multi-db, dvdrental) uses kind: mp. -->
+
+### Example: Oracle to EPAS
+
+```yaml
+source:
+  type: oracle
+  host: oracle.example.com
+  port: 1521
+  catalog: ORCLCDB/ORCLPDB1      # container database / pluggable database
+  username: c##dms_reader
+  password: ${HR_SOURCE_PASSWORD}
+  resourceId: hr-oracle
+target:
+  type: postgres                 # PostgreSQL and EPAS targets are both type postgres
+  host: epas.example.com
+  port: 5444
+  catalog: hr
+  username: dms_writer
+  password: ${HR_TARGET_PASSWORD}
+  resourceId: hr-epas
+migration:
+  name: hr
+  include:
+    - HR.*
+  schemaTransformationHandlers:
+    - kind: mp
+      mpEndpoint: http://<control-plane-host>:9090
+```
+
+### Example: SQL Server to PostgreSQL
+
+```yaml
+source:
+  type: sqlserver
+  host: mssql.example.com
+  port: 1433
+  catalog: Sales
+  username: dms_reader
+  password: ${SALES_SOURCE_PASSWORD}
+  resourceId: sales-mssql
+target:
+  type: postgres
+  host: pg.example.com
+  port: 5432
+  catalog: sales
+  username: dms_writer
+  password: ${SALES_TARGET_PASSWORD}
+  resourceId: sales-pg
+migration:
+  name: sales
+  include:
+    - dbo.Customers
+    - dbo.Order*
+  schemaTransformationHandlers:
+    - kind: mp
+      mpEndpoint: http://<control-plane-host>:9090
+agent:
+  config:
+    schema:
+      sqlpackage:
+        path: /opt/sqlpackage/sqlpackage
+```
+
+### Example: PostgreSQL to PostgreSQL
+
+```yaml
+source:
+  type: postgres
+  host: pg-old.example.com
+  port: 5432
+  catalog: orders
+  username: dms_reader
+  password: ${ORDERS_SOURCE_PASSWORD}
+  sslmode: STRICT
+  resourceId: orders-pg16
+target:
+  type: postgres
+  host: pg-new.example.com
+  port: 5432
+  catalog: orders
+  username: dms_writer
+  password: ${ORDERS_TARGET_PASSWORD}
+  sslmode: STRICT
+  resourceId: orders-pg18
+migration:
+  name: orders
+  include:
+    - public.*
+  exclude:
+    - public.tmp_*
+  schemaTransformationHandlers:
+    - kind: mp
+      mpEndpoint: http://<control-plane-host>:9090
+```
+
+### Where the agent keeps its state
+
+The agent keeps its own state, such as its change-capture positions and per-table progress, in a separate database named `edb_dms_state` on the target server. The target database receives only the migrated objects and rows. The rehearsal step also creates and drops a temporary database, `dms_rehearsal_<migration name>`, on the target server. For the privileges both need, see [Why the role needs `CREATEDB`](../prepare/target-database#why-the-role-needs-createdb).
+
+### Adding control queries
+
+Control queries are optional SQL checks that you write. At the end of the journey, the DMS agent runs them on the completed target, for example to confirm that the row counts match the source. To use them, write the checks in a YAML file next to `migration.yaml`. See [Writing and installing a suite](../migrating/verifying-and-cutover#writing-and-installing-a-suite) for the file format.
+
+Then name the file in `migration.yaml`:
+
+```yaml
+migration:
+  verification:
+    controlChecks: hr-control-queries.yaml
+```
+
+Set this before you connect the migration to its journey. The agent installs the file when it first starts, and a later start doesn't replace an installed file. For how the checks run, see [Verifying and cutover](../migrating/verifying-and-cutover#running-the-control-queries).
+
+## Passing credentials
+
+Don't write passwords in `migration.yaml`. Instead, store each password in an environment variable that you name, and reference the variable as `${VARIABLE_NAME}`. When `dms` reads the file, it replaces the reference with the variable's value. For example, if the environment variable `SALES_SOURCE_PASSWORD` holds the source password:
+
+```yaml
+  password: ${SALES_SOURCE_PASSWORD}
+```
+
+- `dms` reads the variables from its environment and from a `.env` file. It loads `./.env` from the directory you run `dms` in, and, when it restarts an agent, the `.env` file in the directory of the original `migration.yaml`. A variable already set in the environment wins over the `.env` file.
+- A reference to a variable that isn't set is an error that names the line. A variable that's set but empty is accepted.
+- Only the braced form is replaced. Write `$${` for a literal `${`. Any other `$`, as in `pa$$word`, stays as it is.
+
+A variable that you set in a shell session is lost when the session ends, but the agent keeps running. Keep the passwords in a `.env` file next to `migration.yaml` that only the agent's user can read, so the agent finds them again after a restart:
+
+```shell
+cat > .env <<'EOF'
+SALES_SOURCE_PASSWORD=<source password>
+SALES_TARGET_PASSWORD=<target password>
+EOF
+chmod 600 .env
+```
+
+`dms` never writes a password that came from the environment to disk:
+
+- The copy of `migration.yaml` it keeps for the migration holds the file as you wrote it, with `${VARIABLE_NAME}`, not the values.
+- It passes the database passwords to the DMS agent in the agent's environment, not in the agent's settings file.
+- It refuses `${VARIABLE_NAME}` anywhere in `agent.config`, because those settings are saved to a file.
+
+## Connecting the migration to its journey
+
+A migration on a data plane host serves one database of one Migration Studio journey. To make Migration Studio recognize the migration and connect to its DMS agent, run one command on the host. Migration Studio shows you the command.
+
+1.  In Migration Studio, open the journey in the **Workbench**, and run the first step, **Assess the source database**.
+
+    The database's card says that its DMS agent hasn't started, and shows the command to run on the database's host, with a copy button. The command has this form:
+
+    ```shell
+    DMS_CP_TOKEN=<bootstrap token> dms migrate launch -m migration.yaml \
+        --server <CP_PUBLIC_URL> \
+        --studio-journey <journey id> \
+        --studio-database <fleet database id>
+    ```
+
+    `--server` is the control plane's `CP_PUBLIC_URL`. `--studio-journey` and `--studio-database` identify the journey and the database in Migration Studio's fleet.
+
+    The command runs the agent as a systemd service. On a host without systemd, such as a container, add `--no-systemd`. See [Keeping the agent running](#keeping-the-agent-running).
+
+1.  Copy the command.
+
+1.  On the data plane host, change to the directory that holds `migration.yaml` and `.env`, as the user that runs the agent.
+
+1.  Run the command, with `<bootstrap token>` replaced by the bootstrap token. To keep the token out of your shell history, leave `DMS_CP_TOKEN=<bootstrap token>` out of the command, and `dms` prompts for the token.
+
+    ```console
+    dms: migration "hr" created on http://cp.example.com:8080 (control plane dms-cp)
+    dms: agent installed as dms-agent-local-hr-epas-hr.service (logs: /home/dms/.dms/logs/local-hr-epas/agent-hr.log)
+    dms: this migration is managed by Migration Studio; continue in Studio (journey 01J...)
+    ```
+
+1.  In Migration Studio, select **Retry** on the database's card. The step runs on the agent you started.
+
+`dms migrate launch`:
+
+- Registers the migration with the DMS APIServer, bound to the journey and the database. The DMS APIServer issues the migration its own runner token, which replaces the bootstrap token for everything the agent does afterward.
+- Creates the `edb_dms_state` database on the target server if needed, and records there which control plane manages the migration. A target that another control plane already manages for the same migration name is refused.
+- Saves a copy of `migration.yaml` and the binding to the control plane in the migration's directory on the host. See [Finding files and logs](#finding-files-and-logs).
+- Starts the DMS agent, which connects to the control plane and takes the work Migration Studio sends. It installs the agent as a systemd unit, which restarts the agent after a failure or a restart of the host. With `--no-systemd`, it starts the agent as a detached process instead. See [Keeping the agent running](#keeping-the-agent-running).
+
+The command reads no data from the source. Running it again with the same `migration.yaml` and binding reconnects the migration and replaces its runner token.
+
+For every option, see [`dms migrate launch`](../reference/dms-cli#dms-migrate-launch).
+
+### Commands that Migration Studio controls
+
+Once a migration is connected to a journey, Migration Studio drives it. On the host, `dms` refuses the commands that change the migration (`dms migrate start`, `stop`, `prepare-cutover`, `complete`, `dms delete`, the `run` commands of `dms assess`, `dms rehearse`, and `dms verify`, and the `import` commands). Run those steps in Migration Studio instead.
+
+The commands that read the migration still work, for example `dms migrate status`, `dms migrate tables`, `dms migrate errors`, `dms migrate logs`, and `dms list`. See the [dms command reference](../reference/dms-cli).
+
+## Keeping the agent running
+
+The agent is a long-running process. If it stops, Migration Studio shows the database as blocked by its agent, with the command to start it again: `dms agent --all`.
+
+### Running the agent with systemd
+
+`dms migrate launch` installs, enables, and starts a systemd unit named `dms-agent-local-<target resourceId>-<migration name>.service`:
+
+- Run as `root`, it installs a system unit in `/etc/systemd/system`.
+- Run as another user, it installs a user unit in `~/.config/systemd/user`. A user unit stops when the user's last session ends unless lingering is on: `sudo loginctl enable-linger <user>`.
+
+The systemd unit restarts the agent after a failure, up to five times in ten minutes, and starts it when the host starts. It doesn't restart an agent that exits because the control plane deleted the migration, or because a later launch replaced its runner token.
+
+The unit doesn't get the environment of the shell you ran `dms migrate launch` from. Put the passwords in the `.env` file next to `migration.yaml`, which the agent loads, or in `~/.dms/local-<target resourceId>/<migration name>/.env`, which the unit reads.
+
+If systemd stopped restarting the agent, run `dms agent --all` as the user that ran `dms migrate launch`. It restarts the unit.
+
+### Running the agent without systemd
+
+With `--no-systemd`, the agent runs as a detached process of the user who ran `dms migrate launch`. It keeps running after you log out, but not after the host restarts, and nothing restarts it after a failure.
+
+To start the agents again, for example after a restart, run as the same user, in an environment that has the passwords or from the directory with the `.env` file:
+
+```shell
+dms agent --all
+```
+
+It starts an agent for every migration on the host that's connected to a control plane and has none running. It skips migrations the control plane deleted.
+
+## Tuning the agent
+
+The `agent` section of `migration.yaml` controls how `dms` starts the Java process of the agent. A default setup works without it.
+
+### Setting Java options
+
+Set the agent's Java options, for example its heap size, with `agent.jvmOptions`, as one string or as a list:
+
+```yaml
+agent:
+  jvmOptions: "-Xms4g -Xmx8g"
+```
+
+Without this setting, Java uses its default maximum heap, a quarter of the host's memory. Set the heap size when a migration has large tables or loads many tables at once and the agent needs more memory. Also set it when several agents share a host and each needs a defined share of its memory. The values are a starting point.
+
+`dms` adds these options after the ones it always sets. Options that replace the agent's jar or make Java exit without running it (`-jar`, `-cp`, `-version`, `@argfiles`, and others) are refused.
+
+To apply the same options to every agent on the host, use the environment variable `DMS_JAVA_OPTS` instead. They come after `agent.jvmOptions`. `dms` picks the Java that runs the agent on its own. See [Setting the Java for the agent](../install/installing-data-plane#setting-the-java-for-the-agent).
+
+### Setting agent properties
+
+`agent.config` sets any setting of the agent by its own property name. Use it only when a step in a migration guide or EDB Support tells you to change an agent setting. Nested keys and dotted keys mean the same thing:
+
+```yaml
+agent:
+  config:
+    transformation:
+      enable:
+        nullchar:
+          replacement: "true"
+```
+
+`dms` writes these settings to the agent's settings file, so:
+
+- `${VARIABLE_NAME}` isn't allowed in `agent.config`. Set a secret as an environment variable of the agent instead.
+- The settings `dms` sets itself, and the ones that have their own key in `migration.yaml`, are refused with a message that says which key to use.
+- An environment variable of the agent overrides the same setting in `agent.config`.
+
+Most migrations don't need `agent.config`.
+
+<!-- TODO(eng): List the agent.config settings a preview user is expected to tune (snapshot parallelism, batch sizes, mp.source.oracle-version, needed only for an Oracle 23ai source, as in dms-demo/hr-studio-mp/migration-hr.yaml), or confirm that agent.config is support-only. -->
+
+### Extracting the SQL Server schema with `sqlpackage`
+
+The agent can't extract the schema of a SQL Server source without Microsoft `sqlpackage`, so every SQL Server migration needs this setting or the [script option](#using-a-script-exported-on-another-host). Install `sqlpackage` on the data plane host, and set its path in `schema.sqlpackage.path`:
+
+```yaml
+agent:
+  config:
+    schema:
+      sqlpackage:
+        path: <path-to-sqlpackage>
+```
+
+If `schema.sqlpackage.path` isn't set, the agent looks for `sqlpackage` on its `PATH`. If it isn't there either, **Assess the source database** fails with an error that says so.
+
+`sqlpackage` runs on x86_64 and arm64 hosts, and it isn't part of the Migration Studio packages. See [Installing the data plane](../install/installing-data-plane#installing-sqlpackage-for-sql-server-sources). On a ppc64le host, [use a script exported on another host](#using-a-script-exported-on-another-host).
+
+#### Using a script exported on another host
+
+Use this option when `sqlpackage` can't run on the data plane host, for example on a ppc64le host. A DBA exports the schema with `sqlpackage` on another machine. The agent reads the exported file instead of running `sqlpackage`.
+
+The agent still connects to the source database to read the rest of what the assessment needs, so the data plane host needs access to the source.
+
+1. On a machine that can reach the source SQL Server, install `sqlpackage`. The machine can run Windows, Linux, or macOS. On Windows, use `sqlpackage.exe` with the same options.
+
+1. Extract the source database into a `.dacpac` file:
+
+   ```shell
+   sqlpackage /Action:Extract /SourceServerName:"<host>,<port>" /SourceDatabaseName:"<database>" /SourceUser:"<user>" /SourcePassword:"<password>" /SourceTrustServerCertificate:true /TargetFile:"<database>.dacpac" /p:IgnorePermissions=False
+   ```
+
+1. Generate the script from the `.dacpac` file:
+
+   ```shell
+   sqlpackage /Action:Script /SourceFile:"<database>.dacpac" /TargetServerName:"<host>,<port>" /TargetDatabaseName:"master" /TargetUser:"<user>" /TargetPassword:"<password>" /TargetTrustServerCertificate:true /OutputPath:"<database>.sql"
+   ```
+
+1. Copy `<database>.sql` to the data plane host. Put it where the agent's service user can read it.
+
+1. In the `agent.config` block of `migration.yaml`, set `schema.sqlpackage.script` to the full path of the file:
+
+   ```yaml
+   agent:
+     config:
+       schema:
+         sqlpackage:
+           script: /home/dms/northwind.sql
+   ```
+
+Keep these points in mind:
+
+- The `Script` command must target the `master` database. A script generated against the source database itself creates nothing.
+- Keep `/p:IgnorePermissions=False` in the `Extract` command, so the script keeps the permissions of the source.
+- The login needs `VIEW DEFINITION`, as for any SQL Server source. See [Schema extraction](../prepare/sql-server-source#extracting-the-schema).
+- `/SourceTrustServerCertificate:true` and `/TargetTrustServerCertificate:true` are for a server with a self-signed certificate. Remove them if the server's certificate is trusted.
+- Set `schema.sqlpackage.script` instead of `schema.sqlpackage.path`. With a script, the agent doesn't run `sqlpackage`.
+
+Every run of **Assess the source database**, including a reassessment, reads the file again. After a schema change on the source, export the script again, replace the file, and assess again.
+
+## Finding files and logs
+
+`dms` keeps each migration's files in the home directory of the user that runs it, under a directory named after the target's `resourceId` and the migration's name:
+
+| Path | What it holds |
+|---|---|
+| `~/.dms/local-<target resourceId>/<migration name>/` | The migration's directory: the saved copy of `migration.yaml`, the binding to the control plane (`cp-binding.json`, mode `0600`, holds the runner token), the agent's generated settings files, the extracted schema, and the assessment, rehearsal, and verification reports |
+| `~/.dms/logs/local-<target resourceId>/agent-<migration name>.log` | The agent's log |
+| `~/.dms/logs/local-<target resourceId>/<stage>-<migration name>.log` | The log of each stage the agent ran (assess, rehearse, verify) |
+
+To follow the agent's log:
+
+```shell
+dms migrate logs hr -f
+```
+
+To see the state of every migration on the host:
+
+```shell
+dms list
+```
+
+For more commands, see the [dms command reference](../reference/dms-cli). For problems connecting an agent, see [Troubleshooting](../reference/troubleshooting).
+
+<!-- TODO(eng): Removing a Studio-managed migration from a data plane host: dms delete is refused for it, and the agent exits on its own once the control plane deletes the migration. Confirm what a user does to clean up the host and the source-side state (replication slot, publication, EDB$TMP_ tables) when a journey is abandoned before cutover. -->

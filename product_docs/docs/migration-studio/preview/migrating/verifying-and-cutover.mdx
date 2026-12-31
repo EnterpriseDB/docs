@@ -1,0 +1,196 @@
+---
+title: Verifying data and cutting over
+navTitle: Verifying and cutting over
+description: Approve the cutover, freeze writes on the source, compare the data, complete the migration, run your control queries, and review what's left on the source and target afterwards.
+---
+
+The last steps of a journey prove the target holds the data and behaves like the source, and end the migration.
+
+In the **Database migration with EDB DMS** template, the source stays live until the cutover. The steps run in this order:
+
+- **Cutover approval**: an Admin and a DBA approve completing the migration.
+- **Freeze writes on the source**: you stop the application writing to the source and record it.
+- **Watch the stream go quiet, compare and complete the migration**: you wait for the last changes to arrive, optionally compare the data, then complete the migration.
+- **Run the control queries on the completed target** (optional).
+
+In the **Database migration with EDB DMS, snapshot only** template, the move already completed the migration. The checks come after it:
+
+- **Compare the data** (optional, recommended).
+- **Run the control queries on the completed target** (optional).
+
+## What the checks compare
+
+| Check | What it does |
+|---|---|
+| Data comparison | For every migrated table, runs the same aggregates on the source and the target and compares them: the row count, the count of non-null values in each column, and the sum of each exact numeric column (integer, `NUMERIC`, `DECIMAL`, and Oracle `NUMBER` columns). It doesn't sum floating-point columns, and it doesn't count values in long text and binary columns such as Oracle `LONG` and SQL Server `text` and `image`. It compares only the columns that have the same name on the source and the target, ignoring case. A table missing on the target fails. It reads every row of each table on both sides, so it can be slow on large tables, and you can run it as often as you like. |
+| Control queries | Runs SQL you write: either a pair of queries that must give the same result on the source and the target, or a query on the target with the value it must return. They cover what the aggregates can't, such as integrity across tables, groups, dates, and the results of views. |
+
+Both checks read source rows, so they need the data access approval. The data comparison isn't a row-by-row comparison: two tables with the same counts and sums but different values in a non-numeric column pass it. The comparison covers dates, times, text, and binary values only through their non-null counts. Sums are rounded to at most 10 decimal places, the same way on both sides. If a table's sums can't be computed, for example because they overflow, only its counts are compared. Use control queries for the data that matters most to you.
+
+Run the data comparison while the source takes no writes. On a source that's still changing, the counts can differ.
+
+## Before you start
+
+- With the snapshot and streaming template, the target schema is finished for every database: the step **Move the data and finish the target schema** is done. See [Finishing the target schema](data-migration#finishing-the-target-schema).
+- Plan a freeze window with the application owners. The downtime runs from the write freeze until the application points at the target.
+- For control queries, write the suite and name it in each database's `migration.yaml`. See [Writing and installing a suite](#writing-and-installing-a-suite).
+
+## Approving the cutover
+
+The **Cutover approval** opens when the step **Move the data and finish the target schema** is done. It needs one Admin and one DBA, two different users. A user who holds both roles fills only one of the two places. The approval says that the target schema is finished and that the users responsible agree to complete the migration.
+
+1.  Open the step **Cutover approval**, or the approval on the **Approvals** page.
+1.  Select **Approve**. The approval shows who has approved it and the role it's still waiting for.
+
+## Freezing writes on the source
+
+Stop the application writing to the source database, then record the freeze in Migration Studio. Migration Studio never stops writes itself.
+
+!!!warning
+Don't make the source read-only or shut it down. The change stream keeps reading the source's change log until it has applied the last changes.
+!!!
+
+1.  Stop the application, or stop its writes to the source database.
+1.  Open the step **Freeze writes on the source**.
+1.  In the database's card, select **Mark as frozen**.
+1.  Confirm that the application no longer writes to the source database, then select **Yes, mark as frozen**.
+
+The card says since when writes are frozen. If the application has to write to the source again before you complete the migration, select **Undo: writes are back on** for that database. The change stream keeps the target in step, and you can freeze again later.
+
+Once you select **Complete the migration** for a database, its freeze can't be undone while the completion is queued or running. If the completion's job was failed by an admin, or its DMS agent was lost, the agent may still be completing, so the freeze stays held until you run the step again and that run ends. Migration Studio then doesn't offer **Undo: writes are back on**.
+
+## Watching the stream go quiet and comparing the data
+
+Open the step **Watch the stream go quiet, compare and complete the migration**. Each database's card has a **Before you complete** checklist, the data movement panel, and the data comparison.
+
+1.  Watch the data movement panel until **rows/s** reads 0 and the rows migrated stop growing. The rate falls to 0 about a minute after the last change. About 30 seconds of quiet with no warning on the panel is a safe rule of thumb.
+1.  Optionally, select **Compare the data**. The card shows the comparison's progress, then its result: **Latest result: passed** or **failed**, when it ran, how long it took, and the tables that differ.
+
+With the source frozen, a passing comparison proves the target holds every change. When a table differs, fix the cause and select **Run again**: Migration Studio doesn't let you complete the migration while the latest comparison since the freeze has failed. The comparison needs writes frozen, and you can't run it after the migration is completed.
+
+The checklist has three lines, each with its state:
+
+| Line | Holds when |
+|---|---|
+| **Cutover approved** | The cutover approval is approved. |
+| **Writes frozen** | Writes are marked as frozen for this database. |
+| **Data compared (optional)** | The comparison passed, or it wasn't run. |
+
+## Completing the migration
+
+1.  In the database's card, select **Complete the migration**. The button is available when every line of the checklist holds.
+1.  Read the confirmation. It says what completing does, whether a comparison passed since the freeze, and what the stream reports right now.
+1.  Select **Yes, complete the migration**.
+
+Completing the migration:
+
+- Validates the foreign keys that finishing the target schema created as not validated
+- Creates the materialized views, and the views and other objects that depend on them
+- Advances the sequences on the target
+- Stops the change stream and the DMS agent's migration engine
+
+Migration Studio doesn't refresh materialized views:
+
+- From an Oracle source, a materialized view is filled when it's created, so its query runs on the target during the completion, inside the freeze window. Plan the window for it. One that's `BUILD DEFERRED` on the source is created empty: refresh it after the completion.
+- From a PostgreSQL source, a materialized view is created empty. After the completion, run `REFRESH MATERIALIZED VIEW` for each one before the application uses it.
+
+The change stream can't be resumed afterwards. Migration Studio doesn't wait for the stream to drain when you complete: the quiet stream and the comparison are your proof. When it's done, the card says when and by whom the migration was completed, and the last figure the stream reported.
+
+## Running the control queries
+
+Control queries run only on the completed target, when the schema is final. The last step of each template runs them, and the step is optional.
+
+### Writing and installing a suite
+
+A suite is a YAML file with a list of checks. Each check is either a `source` and `target` query pair that must return the same result, or a `target` query with the `expected` value:
+
+```yaml
+checks:
+  - id: rowcount.employees
+    object: HR.EMPLOYEES
+    kind: data
+    source: SELECT COUNT(*) FROM hr.employees WHERE hire_date >= DATE '2020-01-01'
+    target: SELECT COUNT(*) FROM hr.employees WHERE hire_date >= DATE '2020-01-01'
+
+  - id: fk.employees-to-departments
+    object: HR.EMPLOYEES
+    kind: integrity
+    note: Every employee's department exists on the target.
+    target: >
+      SELECT COUNT(*) FROM hr.employees e
+       WHERE e.department_id IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM hr.departments d WHERE d.department_id = e.department_id)
+    expected: "0"
+```
+
+Results are compared as text, value by value, so format and order the results explicitly on both sides. Use the target's object names, as Migration Portal converted them. `object` names the source object the check is about, so a passing check raises that object's verdict.
+
+To install the suite, set `migration.verification.controlChecks` in the database's `migration.yaml` to the suite's file, relative to `migration.yaml`:
+
+```yaml
+migration:
+  verification:
+    controlChecks: hr-control-queries.yaml
+```
+
+Set it before you attach the DMS agent. The agent installs the suite when it starts. If the agent is already attached, run the launch command from Migration Studio again: launching again reconnects the migration and restarts the agent, which then installs the suite. A suite is installed once, and a later launch doesn't replace an installed suite. See [Adding control queries](../configure/dms-agent#adding-control-queries).
+
+<!-- TODO(eng): `dms verify import` is refused on a Studio-driven migration ("import" is in rw-service cmd/dms/cp.go mutatingVerbs), yet Studio's "no control queries" message tells users to run it (services/app operations.ts verify_behavior). Fix the message. Also confirm that a relaunch with controlChecks set installs the suite on an attached migration (launch_cp.go saves the launch copy and restarts the agent, agent_cp.go prepareAgent runs SeedControlChecks) and that a relative path still resolves when the agent starts from the saved launch copy. -->
+
+### Running the step
+
+1.  Open the control queries step and select **Run the control queries**. You need the DBA, Tester, or Admin role.
+1.  Read the result for each database: every query with **Result** and **Detail**.
+
+If a query differs, the step fails. The source is untouched and still frozen, so the application can stay on it while you fix the cause on the target. Then select **Run again**. If no suite was installed, the step finishes and says that no control queries were provided.
+
+If the workload has no control queries, select **Mark as done: no control queries**, confirm that the workload has no control queries, and select **Yes, mark as done: no control queries**.
+
+!!!important
+Don't point the application at the target until the control queries step is done.
+!!!
+
+## Comparing the data (snapshot only)
+
+In the snapshot-only template, the step **Compare the data** runs after the move completed the migration. It needs the data access approval and the confirmation that the source takes no writes.
+
+1.  Open the step **Compare the data**.
+1.  In the database's card, select **Compare the data**.
+
+With the source taking no writes, a passing comparison proves the target holds every row. A table that differs means the source took writes during the load, and the result names the tables. If the data of the workload doesn't need to be compared, select **Mark as done: no comparison** and confirm instead.
+
+## Evidence and verdicts
+
+Every run, approval, and decision leaves a record:
+
+- Each check updates the verdicts of the objects it covered. A table whose comparison matches gets **executes clean**, and a table that differs gets **known gap**. An object whose control queries pass gets **behavior checked**. See [Verdicts](assessing-and-converting#verdicts).
+- Each run of a step records an evidence record with its result, the job, and the database. A decided approval is recorded with its approvers, their roles, and the time.
+- Every action of a user, an agent, or a service is an event in the audit trail.
+
+Evidence records and audit events are hash-chained, so a change to an earlier record is detectable. To read them, select **Audit and evidence** in the Workbench. Reading the audit trail, and selecting **Check every event** to verify its chain, needs the `admin`, `ciso`, or `auditor` role. See [Roles](../configure/control-plane#roles).
+
+## Completing the journey
+
+The journey is completed when every step is done, including optional steps that were run or marked as done. Its databases then show as **migrated** in the fleet, and the workload is free for a new journey.
+
+After the control queries step is done, point the application at the target.
+
+## What's left on the source and target
+
+When a migration completes, the DMS agent stops and cleans up what it created for the change stream. Some objects stay, by design or because you created them.
+
+| Where | What happens |
+|---|---|
+| PostgreSQL source | The DMS agent drops the publication and the logical replication slot it created. The server settings you made for logical replication, such as `wal_level`, stay as you set them. |
+| Oracle source | Archive log mode and supplemental logging stay as you set them. The temporary tables the assessment creates in the connecting user's schema (`EDB$TMP_` names) are dropped at the end of each extraction. |
+| SQL Server source | CDC stays enabled as you set it. Disable it when you no longer need it. |
+| Target database | Holds only the migrated objects and rows. The DMS agent keeps none of its own state in it. |
+| Target server | The throwaway `dms_rehearsal_<migration>` database of each rehearsal is dropped after the rehearsal. The DMS agent keeps its state in a separate `edb_dms_state` database on the target server, in tables whose names start with `EDB$TMP_`. It drops a migration's `EDB$TMP_` tables when the migration completes. The `edb_dms_state` database stays, with the record of the migration. |
+| Control plane | The journey, its evidence, and the audit trail stay in Migration Studio. |
+
+<!-- TODO(eng): confirm the cleanup at completion: (1) PostgreSQL: the agent drops the slot and publication (rw-service internal/lifecycle/ops.go Complete, transporter-agent ConfigTask.removeConnector). (2) Oracle: does Debezium's LOG_MINING_FLUSH table stay in the CDC user's schema after completion (reader ignores it, nothing drops it)? (3) SQL Server: does anything the agent created stay (CDC capture instances are the customer's)? (4) edb_dms_state: the EDB$TMP_ drop is best effort (ConfigTask.dropTargetDbStateStores, DbRowStatCheckpointStore.drop), and the row checkpoint table goes through connection(dbName): confirm it is in edb_dms_state too. Is it safe to drop edb_dms_state after the journey completes, and does the DMS agent process exit on the data plane host? -->
+
+## Next steps
+
+- For the end-to-end flow for your source engine, see the [migration guides](../migration-guides).
+- For known conversion failures and runtime differences when you migrate from SQL Server, see [SQL Server known failures](../reference/sql-server-to-postgresql-known-failures).

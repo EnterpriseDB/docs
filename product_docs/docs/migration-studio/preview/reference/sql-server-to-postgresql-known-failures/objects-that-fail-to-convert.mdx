@@ -1,0 +1,157 @@
+---
+title: Objects that fail to convert
+navTitle: Objects that fail to convert
+description: SQL Server constructs that Migration Studio can't convert to PostgreSQL, with workarounds where they exist.
+deepToC: true
+---
+
+Migration Studio can't convert some SQL Server constructs. For most of them, it leaves the object as T-SQL, and the object fails when Migration Portal runs it on its own database. Migration Studio lists each such object under **Needs a fix** on the **Objects** page. The rehearsal and the migration fail until you fix them. See [Fixing objects that don't convert](../../migrating/assessing-and-converting#fixing-objects-that-dont-convert).
+
+Unless a workaround says otherwise, fix the object before the migration, in its target DDL.
+
+!!! Note
+Migration Studio converts for the PostgreSQL version of the target, 16 to 19. Where the result depends on the version, the entry says so. The examples were run with PostgreSQL 19.
+!!!
+
+## `SET TRANSACTION ISOLATION LEVEL` in a procedure
+
+PostgreSQL can set the isolation level only before the first query of a transaction, and calling a procedure is already a query. SQL Server lets a procedure change the isolation level of the session at any point, and the level reverts when the procedure returns.
+
+Migration Studio doesn't convert a procedure that contains the statement. There is no PostgreSQL statement to write instead, and dropping the statement would silently remove the protection the procedure was written for. Even a hand-written PL/pgSQL procedure that runs the statement fails with `SET TRANSACTION ISOLATION LEVEL must be called before any query`.
+
+Workaround:
+
+1. Before the migration, write the procedure in PL/pgSQL in its target DDL, without the statement.
+1. After the migration, make PostgreSQL run the calls at the level the procedure needs. Either open the transaction at that level in your application before it calls the procedure, or set `default_transaction_isolation` for the role or the database.
+
+PostgreSQL has `READ COMMITTED`, `REPEATABLE READ`, and `SERIALIZABLE`. `READ UNCOMMITTED` acts as `READ COMMITTED`, and SQL Server's `SNAPSHOT` is closest to `REPEATABLE READ`. Under `REPEATABLE READ` and `SERIALIZABLE`, PostgreSQL aborts one of two conflicting transactions with SQLSTATE `40001`, and your application must retry it. SQL Server blocks instead under its lock-based isolation levels. Under `SNAPSHOT`, SQL Server also aborts a conflicting update, with error 3960.
+
+## Statements after `ROLLBACK` in the same branch
+
+In PostgreSQL, a `ROLLBACK` inside a procedure starts a new transaction, so later statements of the branch would run in a different transaction state than on SQL Server. Migration Studio doesn't convert the procedure.
+
+## Variable assigned inside `UPDATE`
+
+`UPDATE ... SET @v = col, col = expr` has no PL/pgSQL equivalent that returns the pre-update value per row. Migration Studio doesn't convert the procedure.
+
+## `INSERT ... EXEC` of a procedure
+
+PostgreSQL can't insert the result set of a procedure. Migration Studio doesn't convert the procedure.
+
+Workaround: write the called procedure as a function that returns a table, and use `INSERT ... SELECT * FROM function(...)`.
+
+## `@@VERSION`
+
+`@@VERSION` returns the SQL Server version text, and Migration Studio generates no equivalent. It doesn't convert the procedure or function.
+
+Workaround: use `version()`, which returns the PostgreSQL version text.
+
+## `SET ROWCOUNT`
+
+`SET ROWCOUNT n` limits every later statement of the session. Migration Studio converts it when one `SELECT` follows it: the `SELECT` gets a `LIMIT`. In any other use, for example before an `UPDATE` or before two `SELECT` statements, it doesn't convert the procedure. `SET ROWCOUNT 0` resets the limit, so a `SELECT` after it has no limit. Don't translate it to `LIMIT 0`, which returns no rows.
+
+Workaround: add `LIMIT` to each `SELECT`. For an `UPDATE` or a `DELETE`, choose the rows in a subquery, for example `UPDATE t SET ... WHERE id IN (SELECT id FROM t WHERE ... LIMIT n)`.
+
+## `RAISERROR` with a variable severity
+
+PostgreSQL maps the severity to a fixed level (`EXCEPTION`, `WARNING` or `NOTICE`) when the code is generated, so the severity must be a literal. Migration Studio doesn't convert the procedure.
+
+Workaround: use a literal severity, or an `IF` with one `RAISE` for each level.
+
+## The number in `@@ERROR`
+
+Migration Studio converts `@@ERROR` only in a comparison with 0, such as `IF @@ERROR <> 0`. In the converted code, the value is only 1 or 0, not the SQL Server error number. When the code uses the number itself, for example `SET @err = @@ERROR`, Migration Studio doesn't convert the procedure.
+
+Workaround: handle the error in an `EXCEPTION` block, and use `SQLSTATE` instead of the error number.
+
+## Error functions outside a `CATCH` block
+
+Migration Studio converts `ERROR_NUMBER()`, `ERROR_MESSAGE()`, and the other error functions only inside a `CATCH` block. A procedure or function that calls them elsewhere isn't converted. A common case is an error-logging procedure that a `CATCH` block calls. The procedures that call it are converted, but fail when they reach the call, with `procedure ... does not exist`. See also [`ERROR_NUMBER()` and the other error functions](runtime-differences#error_number-and-the-other-error-functions).
+
+Workaround: rewrite the logging procedure in PL/pgSQL so that it takes the error values as parameters. In the `EXCEPTION` block of each converted caller, pass them in the call, for example `CALL dbo.log_error(SQLSTATE, SQLERRM);`. Declare the parameters, and any column that stores the code, as text. `SQLSTATE` is a five-character code such as `22012` or `42P01`, not the SQL Server error number.
+
+## Indexes with more than 32 columns
+
+PostgreSQL counts `INCLUDE` columns toward its limit of 32 columns per index and fails with `cannot use more than 32 columns in an index`. SQL Server allows 32 key columns plus up to 1,023 included columns.
+
+Workaround: remove `INCLUDE` columns until the index has 32 columns or fewer.
+
+## XML methods whose XQuery isn't XPath 1.0
+
+Migration Studio converts `value()`, `nodes()`, `query()`, `exist()`, and `modify()` when the XQuery is XPath 1.0. It leaves a method as written when the XQuery isn't, for example a FLWOR expression such as `for $i in ...` or the function `data()`.
+
+Workaround: rewrite the method with `xpath()` and `XMLTABLE`.
+
+## Synonyms for objects in another database or server
+
+A synonym for an object in the same database becomes a view. A synonym for an object in another database or on another server isn't converted.
+
+Workaround: use a view, or `postgres_fdw` for an object in another database or on another server.
+
+## Graph tables
+
+Migration Studio leaves node tables (`AS NODE`) and edge tables (`AS EDGE`) as written, so they fail.
+
+Workaround: model the graph as plain tables with foreign keys.
+
+## Natively compiled procedures
+
+Migration Studio doesn't convert a procedure created `WITH NATIVE_COMPILATION`.
+
+Workaround: write the procedure in PL/pgSQL.
+
+## CLR procedures, functions, triggers, and types
+
+Migration Studio doesn't convert an object created with `EXTERNAL NAME`, which uses code in a CLR assembly. A table with a column of a CLR type fails too, because the type doesn't exist. The assembly isn't migrated. See [CLR assemblies and aggregates](objects-not-migrated#clr-assemblies-and-aggregates).
+
+Workaround: rewrite the logic in PL/pgSQL or in another language that PostgreSQL supports.
+
+## Numbered procedures
+
+Migration Studio doesn't convert a numbered procedure such as `proc;2`. It extracts every procedure of the group, `proc;1` and `proc;2` alike, and fails on each.
+
+Workaround: before the migration, in the target DDL, create each procedure of the group under its own name.
+
+## `SET DATEFIRST`, `SET DATEFORMAT`, and `SET LANGUAGE` in a procedure
+
+These settings change week numbers, date parsing, and month names for the rest of the session. Migration Studio doesn't convert a procedure that sets one of them. See also [`DATEFIRST`, `DATEFORMAT`, and `LANGUAGE` settings](runtime-differences#datefirst-dateformat-and-language-settings).
+
+Workaround: remove the statement, and write the date logic for the setting the procedure needs, for example with `to_char()` and explicit formats.
+
+## `OUTPUT` with `INTO` that returns old values
+
+Migration Studio converts `OUTPUT ... INTO` a table or a table variable with `RETURNING`, which can return the values from before an `UPDATE` only on PostgreSQL 18 and later. On PostgreSQL 16 and 17, it doesn't convert the procedure. For `OUTPUT` without `INTO`, see [`OUTPUT` that returns rows to the caller](objects-that-change#output-that-returns-rows-to-the-caller).
+
+Workaround: use PostgreSQL 18 or later as the target, or rewrite the statement. On PostgreSQL 16 and 17, `RETURNING` gives only the new values of an `UPDATE`.
+
+## `MERGE` with `WHEN NOT MATCHED BY SOURCE` or `OUTPUT`
+
+PostgreSQL supports these `MERGE` forms from version 17. On PostgreSQL 16, Migration Studio doesn't convert the procedure.
+
+Workaround: use PostgreSQL 17 or later as the target, or rewrite the `MERGE` as separate `INSERT`, `UPDATE`, and `DELETE` statements.
+
+## Full-text predicates
+
+Migration Studio doesn't convert `FREETEXT`, and doesn't convert the procedure. It leaves `CONTAINS` as written, and PostgreSQL has no such function. A procedure that only returns the result of a query with `CONTAINS` fails to convert. Other objects with `CONTAINS` are created and fail when called. Full-text catalogs and indexes aren't migrated. See [Full-text catalogs, stoplists, and indexes](objects-not-migrated#full-text-catalogs-stoplists-and-indexes).
+
+Workaround: use PostgreSQL full-text search: a `tsvector` column or expression, a GIN index, and `@@` queries.
+
+## The `READPAST` table hint
+
+Migration Studio leaves `WITH (READPAST)` as written, and PostgreSQL fails with a syntax error.
+
+Workaround: use `FOR UPDATE SKIP LOCKED` in a `SELECT` that locks the rows to work on.
+
+## SQL Server system procedures and functions with no PostgreSQL counterpart
+
+Migration Studio leaves them as written, for example `FULLTEXTSERVICEPROPERTY()`.
+
+Workaround: replace each call with the PostgreSQL equivalent or with your own function.
+
+## DDL triggers
+
+A DDL trigger on a database becomes an event trigger when Migration Studio can convert its body. Migration Studio doesn't convert a trigger whose body uses `ROLLBACK`, for example to block a `DROP TABLE`, or reads `EVENTDATA()` other than one element with `value()`. It doesn't convert a DDL trigger on the server (`ON ALL SERVER`).
+
+Creating an event trigger needs a superuser. If the user that connects to the target isn't a superuser, the event trigger isn't created, PostgreSQL logs a warning, and the rest of the schema is created.
+
+Workaround: write an event trigger by hand, as a superuser on the target. To block a statement, raise an exception in the event trigger function.

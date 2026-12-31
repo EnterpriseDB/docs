@@ -1,0 +1,323 @@
+---
+title: Installing the control plane manually
+navTitle: Installing the control plane manually
+description: Set up the control plane databases and services yourself, with the steps that migration-studio-setup takes.
+---
+
+`migration-studio-setup` takes these steps when you [install the control plane](./installing-control-plane#setting-up-and-starting-the-control-plane). Take them yourself when you need control over how the databases and services are set up, for example to fit your own provisioning or configuration management. Install the control plane package first.
+
+If you later run `migration-studio-setup` on a host you set up by hand, it stops at every setting that differs from what it would write, and names it. To let the command manage the host from then on, run `sudo migration-studio-setup --force`. It replaces those settings and resets the database passwords to the ones it generates.
+
+## Setting up the state database
+
+Migration Studio and the DMS APIServer keep their state in one PostgreSQL 18 database named `studio_cp`. Each service connects with its own role. Migration Portal keeps its metadata in a database of its own on the same server, which you create when you [set up Migration Portal](#configuring-and-starting-migration-portal), and so does Migration Copilot, when you [set up Migration Copilot](#setting-up-and-starting-migration-copilot).
+
+### Starting PostgreSQL
+
+Skip this step if you use an external PostgreSQL server.
+
+Initialize and start the server:
+
+```shell
+sudo /usr/pgsql-18/bin/postgresql-18-setup initdb
+sudo systemctl enable --now postgresql-18
+```
+
+### Creating the database and roles
+
+1. Create the role for the DMS APIServer (`cp_admin`) and the database it owns. Replace `<cp-admin-password>` with a password you choose:
+
+   ```shell
+   sudo -u postgres psql <<'SQL'
+   CREATE ROLE cp_admin LOGIN PASSWORD '<cp-admin-password>';
+   CREATE DATABASE studio_cp OWNER cp_admin;
+   SQL
+   ```
+
+1. Create the role for Migration Studio (`migration_studio`). Migration Studio creates its own schemas at startup, so the role needs to create schemas in the database and tables in the `public` schema. Replace `<studio-password>` with a password you choose:
+
+   ```shell
+   sudo -u postgres psql <<'SQL'
+   CREATE ROLE migration_studio LOGIN PASSWORD '<studio-password>';
+   GRANT CONNECT, CREATE ON DATABASE studio_cp TO migration_studio;
+   \c studio_cp
+   GRANT CREATE ON SCHEMA public TO migration_studio;
+   SQL
+   ```
+
+1. Confirm that both roles can connect with a password over TCP. This also confirms that `pg_hba.conf` allows password authentication on the host:
+
+   ```shell
+   PGPASSWORD='<cp-admin-password>' psql -h 127.0.0.1 -U cp_admin -d studio_cp -c 'select 1'
+   PGPASSWORD='<studio-password>' psql -h 127.0.0.1 -U migration_studio -d studio_cp -c 'select 1'
+   ```
+
+With an external server, run the same statements there as a superuser, and allow password connections from the control plane host in its `pg_hba.conf`. Also install `postgresql18-contrib` on that server: the DMS APIServer creates the `pg_trgm` extension in `studio_cp` when it first starts.
+
+In the connection URLs, replace `localhost` and `127.0.0.1` with the external server's host. To encrypt the connections, set the same `sslmode` in each:
+
+- In the DMS APIServer's `DB_URL`, replace `sslmode=disable`, for example with `sslmode=require`.
+- In Migration Studio's `DATABASE_URL`, add `?sslmode=require&uselibpqcompat=true`. Without `uselibpqcompat=true`, Migration Studio treats `require` as `verify-full`.
+- In Migration Portal's `spring.ds-persistent.jdbc-url` and `spring.liquibase.url`, add `?sslmode=require`.
+
+For `verify-ca` or `verify-full`, also add `sslrootcert=<CA certificate file>` to each URL.
+
+## Configuring and starting the DMS APIServer
+
+The DMS APIServer takes Migration Studio's assessment, rehearsal, data movement, and verification work, and hands it to the DMS agents on the data plane hosts.
+
+1. Generate a bootstrap token. Data plane hosts present it when they launch a migration:
+
+   ```shell
+   openssl rand -hex 32
+   ```
+
+   Keep the value. You need it on every data plane host.
+
+1. Edit `/etc/dms/apiserver.env`. The file is owned by root with mode `0600`. Write one `KEY=value` per line, with no spaces around `=` and no shell syntax:
+
+   ```shell
+   sudo vi /etc/dms/apiserver.env
+   ```
+
+   ```ini
+   DB_URL=postgres://cp_admin:<cp-admin-password>@localhost:5432/studio_cp?sslmode=disable
+   CP_BOOTSTRAP_TOKEN=<bootstrap-token>
+   CP_PUBLIC_URL=http://<control-plane-host>:8080
+   ```
+
+   - `DB_URL` is the state database. URL-encode any special characters in the password.
+   - `CP_BOOTSTRAP_TOKEN` is the token you generated.
+   - `CP_PUBLIC_URL` is the address data plane hosts use to reach the DMS APIServer. Migration Studio builds the launch command it shows users from it. Use the host's name or address, not `localhost`.
+
+   The shipped file contains `CHANGE_ME` placeholders, and the DMS APIServer refuses to start until you replace them. For every setting, see [Control plane settings](../reference/control-plane-settings#dms-apiserver-environment-file).
+
+1. Start the service and enable it at boot:
+
+   ```shell
+   sudo systemctl enable --now dms-apiserver
+   ```
+
+1. Confirm that it's running and listening on port `8080`:
+
+   ```shell
+   sudo systemctl status dms-apiserver
+   ss -ltn | grep ':8080'
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/api/v1/ready
+   ```
+
+   The last command prints `200`. At first start, the DMS APIServer creates its tables in `studio_cp`. To follow its log, run `sudo journalctl -u dms-apiserver -f`.
+
+1. Allow data plane hosts to reach port `8080`. With `firewalld`:
+
+   ```shell
+   sudo firewall-cmd --permanent --add-port=8080/tcp
+   sudo firewall-cmd --reload
+   ```
+
+## Configuring and starting Migration Studio
+
+Migration Studio is one service that serves the web application and the API.
+
+1. Edit `/etc/sysconfig/edb/migration-studio/migration-studio.conf`. The file is owned by `root:enterprisedb` with mode `0640`. Write one `KEY=value` per line, with no spaces around `=`. Put double quotes around values that contain spaces or `#`.
+
+   ```shell
+   sudo vi /etc/sysconfig/edb/migration-studio/migration-studio.conf
+   ```
+
+   Set the state database. This setting is required:
+
+   ```ini
+   DATABASE_URL="postgres://migration_studio:<studio-password>@localhost:5432/studio_cp"
+   ```
+
+   Studio listens on `127.0.0.1:7070` by default (`STUDIO_HOST` and `STUDIO_PORT`). To let users reach it from other machines, put a reverse proxy that terminates TLS in front of it, or set `STUDIO_HOST=0.0.0.0` deliberately. For every setting, see [Control plane settings](../reference/control-plane-settings#migration-studio-configuration-file).
+
+1. Start the service and enable it at boot:
+
+   ```shell
+   sudo systemctl enable --now edb-migration-studio
+   ```
+
+   The first start applies Studio's schema migrations, so it can take a while.
+
+1. Confirm that it's healthy:
+
+   ```shell
+   curl -s http://127.0.0.1:7070/v1/health
+   ```
+
+   The answer starts with `{"ok":true,"status":"ok"`. If `DATABASE_URL` isn't set, the service stops at once with `configuration error: DATABASE_URL is not set` in its journal (`sudo journalctl -u edb-migration-studio`) and doesn't retry until you fix the file.
+
+Once it's running, Migration Studio is at `http://127.0.0.1:7070/`.
+
+## Configuring and starting Migration Portal
+
+Migration Portal assesses the source schema and converts it for the target. DMS agents send it the extracted schema, and Migration Studio calls it to read object DDL, reassess an edited object, and request an AI fix. It uses two databases, in separate PostgreSQL clusters:
+
+- A metadata database, `migration_portal`, on the PostgreSQL 18 server of the state databases.
+- An execution database, where it runs the converted DDL to validate it. Its package installs PostgreSQL 19 for it. In a manual setup, you run it as a second cluster on port `5433`.
+
+1. Set up the execution database: initialize PostgreSQL 19 on port `5433`, start it, and create a superuser role for Migration Portal. Replace `<exec-password>` with a password you choose. With SELinux in enforcing mode, first allow PostgreSQL to use port `5433`: `sudo semanage port -a -t postgresql_port_t -p tcp 5433`.
+
+   ```shell
+   sudo /usr/pgsql-19/bin/postgresql-19-setup initdb
+   sudo mkdir -p /etc/systemd/system/postgresql-19.service.d
+   printf '[Service]\nEnvironment=PGPORT=5433\n' | sudo tee /etc/systemd/system/postgresql-19.service.d/port.conf
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now postgresql-19
+   sudo -u postgres psql -p 5433 -c "CREATE ROLE migration_portal_exec LOGIN SUPERUSER PASSWORD '<exec-password>'"
+   ```
+
+   Migration Portal creates a database in it for each assessed project and runs the converted objects there, so it holds your schemas, without data. Don't use the metadata database or a migration target as the execution database.
+
+   <!-- TODO(eng): the execution role is a superuser for the preview (Portal team decision, 26 Nov 2026). Confirm a non-superuser role before GA. -->
+
+1. Create the metadata database on the PostgreSQL 18 server of the state databases. Replace `<portal-password>` with a password you choose:
+
+   ```shell
+   sudo -u postgres psql -c "CREATE ROLE migration_portal LOGIN PASSWORD '<portal-password>'"
+   sudo -u postgres psql -c "CREATE DATABASE migration_portal OWNER migration_portal"
+   ```
+
+   With an external server, run the same statements there as a superuser.
+
+1. Set the credentials in `/etc/sysconfig/edb/migration-portal/migration-portal.conf`. The file is owned by `root:enterprisedb` with mode `0640`:
+
+   ```ini
+   DB_PERSISTENT_USERNAME="migration_portal"
+   DB_PERSISTENT_PASSWORD="<portal-password>"
+   DB_PG19_USERNAME="migration_portal_exec"
+   DB_PG19_PASSWORD="<exec-password>"
+   ```
+
+   The addresses of the databases are in `application-dms.properties`, in the same directory. Its defaults match these steps: the metadata database on `127.0.0.1:5432` and the execution database on `127.0.0.1:5433`. If a database is on another host or port, change its URL there. See [Control plane settings](../reference/control-plane-settings#migration-portal).
+
+1. Start the service and enable it at boot:
+
+   ```shell
+   sudo systemctl enable --now edb-migration-portal
+   ```
+
+   Migration Portal refuses to start until the credentials are set. At startup, it tries every execution database you configured and stops if it can't connect to one. To follow its log, run `sudo journalctl -u edb-migration-portal -f`.
+
+1. Confirm that Migration Portal answers:
+
+   ```shell
+   curl -s http://127.0.0.1:9090/plugins/mp/v1/health
+   curl -s http://127.0.0.1:9090/plugins/mp-ai-fix/v1/health
+   ```
+
+   Both answer `"status":"ok"`. The `mp-ai-fix` answer also reports whether Migration Copilot is ready.
+
+1. Allow data plane hosts to reach port `9090`. Migration Portal listens on all addresses because the DMS agent on each data plane host sends it the source schema. It has no authentication in the preview, so open the port to your data plane hosts only. With `firewalld`, run the first command once for each data plane host:
+
+   ```shell
+   sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="<data-plane-host-address>" port port="9090" protocol="tcp" accept'
+   sudo firewall-cmd --reload
+   ```
+
+## Connecting Migration Portal to an EPAS execution database
+
+For Oracle sources only. Provide the EPAS server and its role as in [Providing an EPAS execution database for Oracle sources](./installing-control-plane#providing-an-epas-execution-database-for-oracle-sources), then:
+
+1. In `/etc/sysconfig/edb/migration-portal/application-dms.properties`, set the URL of that version. For example, for EPAS 18:
+
+   ```ini
+   spring.ds-epas-v18.jdbc-url=jdbc:edb://<epas-host>:<port>/<database>
+   ```
+
+   Leave the versions you don't use exactly as they are, so Migration Portal skips them. Migration Portal stops at startup if it can't connect to a version you filled in.
+
+1. In `migration-portal.conf`, set the role's credentials:
+
+   ```ini
+   DB_EPAS18_USERNAME="<epas-user>"
+   DB_EPAS18_PASSWORD="<epas-password>"
+   ```
+
+1. Restart Migration Portal:
+
+   ```shell
+   sudo systemctl restart edb-migration-portal
+   ```
+
+## Connecting Migration Portal to a PostgreSQL execution database
+
+For SQL Server sources with a PostgreSQL 16, 17, or 18 target only. Provide the PostgreSQL server and its role as in [Providing a PostgreSQL execution database for SQL Server sources](./installing-control-plane#providing-a-postgresql-execution-database-for-sql-server-sources), then:
+
+1. In `/etc/sysconfig/edb/migration-portal/application-dms.properties`, add the URL of that version and the references to its credentials. The shipped file doesn't list these versions. For example, for PostgreSQL 18:
+
+   ```ini
+   spring.ds-pg-v18.jdbc-url=jdbc:postgresql://<pg-host>:<port>/postgres
+   spring.ds-pg-v18.username=${DB_PG18_USERNAME:<username>}
+   spring.ds-pg-v18.password=${DB_PG18_PASSWORD:}
+   ```
+
+1. In `migration-portal.conf`, set the role's credentials:
+
+   ```ini
+   DB_PG18_USERNAME="<exec-user>"
+   DB_PG18_PASSWORD="<exec-password>"
+   ```
+
+1. Restart Migration Portal:
+
+   ```shell
+   sudo systemctl restart edb-migration-portal
+   ```
+
+## Setting up and starting Migration Copilot
+
+1. In `/etc/sysconfig/edb/migration-copilot/migration-copilot.conf`, set the database user and a password you choose:
+
+   ```ini
+   COPILOT_DB_USER="migration_copilot"
+   COPILOT_DB_PASSWORD="<copilot-password>"
+   ```
+
+   With an external state server, also set `COPILOT_DB_HOST` and `COPILOT_DB_PORT`. In the same file, set the chat model. See [Configuring the LLM](../configure/llm).
+
+1. Create the user, the `migration_copilot` database with the `vector` and `pgcrypto` extensions, and the knowledge base:
+
+   ```shell
+   sudo /usr/edb/migration-copilot/bin/edb-migration-copilot-setup
+   ```
+
+   With an external state server, give the server's superuser, with its password in `PGPASSWORD`:
+
+   ```shell
+   sudo PGPASSWORD='<password>' /usr/edb/migration-copilot/bin/edb-migration-copilot-setup --admin-host <db-host> --admin-user postgres
+   ```
+
+1. Start Migration Copilot and its embeddings server, and enable them at boot:
+
+   ```shell
+   sudo systemctl enable --now edb-migration-copilot-embeddings edb-migration-copilot
+   ```
+
+1. Confirm that Migration Copilot is ready:
+
+   ```shell
+   curl -s http://127.0.0.1:8075/ready
+   ```
+
+   The answer is `{"status":"ready"}`.
+
+## Connecting Migration Studio to the DMS APIServer and Migration Portal
+
+Migration Studio runs the work of each step through two control plane services. The DMS APIServer, on port `8080`, assesses the source, rehearses the schema, moves the data, and verifies the result. Migration Portal, on port `9090`, shows an object's DDL, reassesses an edited object, and makes an AI fix.
+
+1. In `/etc/sysconfig/edb/migration-studio/migration-studio.conf`, list the five endpoints of these services in `STUDIO_PLUGIN_ENDPOINTS`. The services run on the same host, so use `127.0.0.1`:
+
+   ```ini
+   STUDIO_PLUGIN_ENDPOINTS="http://127.0.0.1:8080/plugins/dms-assess,http://127.0.0.1:8080/plugins/dms-verify,http://127.0.0.1:8080/plugins/dms-data,http://127.0.0.1:9090/plugins/mp,http://127.0.0.1:9090/plugins/mp-ai-fix"
+   ```
+
+1. Restart Migration Studio:
+
+   ```shell
+   sudo systemctl restart edb-migration-studio
+   ```
+
+Studio connects to a listed endpoint the first time a step needs it. To connect them now and confirm that each one is healthy, post each endpoint to Studio's API, as in [Verifying the installation](./verifying#verifying-migration-studios-connections).

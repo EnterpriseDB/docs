@@ -1,0 +1,196 @@
+---
+title: Configuring the control plane
+navTitle: Control plane
+description: Connect Migration Studio to the DMS APIServer and Migration Portal, set the address data plane hosts use, and control who can reach Migration Studio.
+---
+
+Migration Studio hands the work of each journey step to two services on the control plane host: the DMS APIServer, which runs the steps that touch your databases through the DMS agents, and Migration Portal, which assesses and converts the schema and requests AI fixes.
+
+`migration-studio-setup` connects Migration Studio to both services during installation, and a default installation works without further configuration. To customize it, change the control plane's settings, choose how Migration Studio treats services that send data outside your network, manage who can use Migration Studio, or choose how it's exposed on your network.
+
+## Changing settings
+
+The installation already sets the control plane's settings. To change one in `setup.conf`, edit the file and run the setup command again. The command updates the services' configuration and restarts only the services that changed:
+
+```shell
+sudo vi /etc/sysconfig/edb/migration-studio-control-plane/setup.conf
+sudo migration-studio-setup
+```
+
+`setup.conf` holds:
+
+- `CP_PUBLIC_URL`: the address that data plane hosts use to reach the DMS APIServer.
+- `STUDIO_HOST`: the address that Migration Studio listens on.
+- `DATA_PLANE_SOURCES`: the data plane hosts that the firewall lets in.
+- The state databases and the EPAS execution databases.
+
+For each setting, see [Setting up and starting the control plane](../install/installing-control-plane#setting-up-and-starting-the-control-plane).
+
+Don't change these settings, or the connections between the services, the database URLs and passwords, and the bootstrap token, in the services' own files. The setup command stops if it finds a change made by hand.
+
+Other settings are in Migration Studio's file, `/etc/sysconfig/edb/migration-studio/migration-studio.conf`. After you change one, restart Migration Studio with `sudo systemctl restart edb-migration-studio`:
+
+| Setting | Purpose |
+|---|---|
+| `STUDIO_SOVEREIGN`, `STUDIO_ALLOW_INTERNET_PLUGINS` | Whether Migration Studio accepts a service that declares it sends data outside your network. See [Controlling services that send data outside your network](#controlling-services-that-send-data-outside-your-network). |
+| `STUDIO_DEFAULT_ACTOR` | The person a request acts as when it names nobody. See [Managing who uses Migration Studio](#managing-who-uses-migration-studio). |
+
+For AI fix settings in Migration Portal's and Migration Studio's files, see [Configuring the LLM](llm). For every setting of each service, see [Control plane settings](../reference/control-plane-settings).
+
+## Reviewing the connections to the DMS APIServer and Migration Portal
+
+Migration Studio reaches both services only through the endpoints listed in `STUDIO_PLUGIN_ENDPOINTS` in `/etc/sysconfig/edb/migration-studio/migration-studio.conf`. `migration-studio-setup` writes these five endpoints and connects them during installation. All five run on the control plane host:
+
+| Endpoint | Service | What Migration Studio uses it for |
+|---|---|---|
+| `http://127.0.0.1:8080/plugins/dms-assess` | DMS APIServer | Assessing the source database |
+| `http://127.0.0.1:8080/plugins/dms-verify` | DMS APIServer | Rehearsing the schema, comparing the data, and running the control queries |
+| `http://127.0.0.1:8080/plugins/dms-data` | DMS APIServer | Moving the data, preparing the cutover, and switching over |
+| `http://127.0.0.1:9090/plugins/mp` | Migration Portal | Showing an object's DDL and reassessing an edited object |
+| `http://127.0.0.1:9090/plugins/mp-ai-fix` | Migration Portal | AI fix. To turn it off, see [Turning off AI fix](llm#turning-off-ai-fix). |
+
+The shipped journey templates need all three DMS APIServer endpoints. Migration Studio runs on the same host as both services, so it reaches them at `127.0.0.1`. Leave the list as it is.
+
+<!-- TODO(eng): The shipped migration-studio.conf comment and the control plane packaging getting-started.md (step 6.4) list only dms-assess and dms-verify in STUDIO_PLUGIN_ENDPOINTS. The templates' Migrate steps need dms-data (start_data_move, move_data_offline, prepare_cutover, switch), and the demos (each rw-service dms-demo docker-compose.yaml) list all three. Update the packaging examples to list all three plus the two Portal plugins. Also confirm Portal's listen address in the package (dms profile: server.port=9090, server.address=127.0.0.1). -->
+
+Migration Studio connects to a listed endpoint the first time a step needs it. If the connection fails, Migration Studio tries the endpoint again after a minute. It polls the health of every connection every 30 seconds (`STUDIO_HEALTH_INTERVAL_MS`).
+
+<!-- TODO(eng): migration-studio.conf (migration-studio-packaging main) still documents STUDIO_MP_URL, and the packaging TEP lists it as the Studio-to-Portal link. Studio controller/main no longer reads STUDIO_MP_URL: object actions moved to the edb.mp and edb.mp.ai.fix plugins in #10 (MS-53). Remove STUDIO_MP_URL from the packaged config file. -->
+
+### Confirming the connections
+
+List the connections and their health:
+
+```shell
+curl -sS http://127.0.0.1:7070/v1/plugins -H 'X-Studio-Actor: local-admin'
+```
+
+Each item of the list shows an `endpoint` and its `status`. Every endpoint you use is `healthy`. A `degraded` endpoint can't take work, and the steps that need it wait until its service answers again. To connect the endpoints at once and confirm them, see [Verifying the installation](../install/verifying#verifying-migration-studios-connections).
+
+## Setting `CP_PUBLIC_URL`
+
+`CP_PUBLIC_URL` is the address that data plane hosts use to reach the DMS APIServer. Migration Studio puts it in the `--server` option of the command that starts a DMS agent.
+
+By default, it's `http://<this host's name>:8080`, so you usually don't change it. Change it when data plane hosts reach the control plane host by a different name, address, or port, for example through a DNS alias, or when they can't resolve this host's name. Use `http://127.0.0.1:8080` only when every data plane runs on the control plane host. Migration Studio puts this one address in the launch command of every database, so a data plane on another host would connect to itself.
+
+To change it, set `CP_PUBLIC_URL` in `setup.conf` and run `sudo migration-studio-setup` again. The command updates `/etc/dms/apiserver.env` and restarts the DMS APIServer.
+
+Data plane hosts also present the bootstrap token when they connect. To read it, see [Getting the bootstrap token](../install/installing-control-plane#getting-the-bootstrap-token). Give it to the people who run the DMS agents. See [Configuring the DMS agent](dms-agent).
+
+## Controlling services that send data outside your network
+
+Sovereign mode controls whether Migration Studio uses services that send data outside your network. While it's on, Migration Studio refuses any service that declares it sends data outside your network. It's on by default (`STUDIO_SOVEREIGN=true`).
+
+You change nothing unless you use a third-party LLM. AI fix is the only feature that can send data outside your network, because Migration Copilot sends the failing DDL to the hosted LLM. The DMS APIServer and the rest of Migration Portal declare local network access only, and so does AI fix with a self-hosted LLM.
+
+To use a third-party LLM, allow AI fix to send data outside your network: set Migration Portal to declare internet access for AI fix, and add AI fix's ID, `edb.mp.ai.fix`, to `STUDIO_ALLOW_INTERNET_PLUGINS`. See [Allowing AI fix to send data outside your network](llm#allowing-ai-fix-to-send-data-outside-your-network).
+
+To accept every service regardless of what it declares, set `STUDIO_SOVEREIGN=false` in `migration-studio.conf`.
+
+!!! note
+Sovereign mode acts on what each service declares about itself. It doesn't block network traffic. To control which hosts the control plane can reach, use your firewall.
+!!!
+
+## Managing who uses Migration Studio
+
+The preview has no sign-in. Instead, Migration Studio records every action under a person, and that person's roles decide what the action is allowed to do. You choose the person you act as.
+
+After installation, Migration Studio has one person, `local-admin`, shown as **Local admin (laptop mode)**, with the `admin` role. When you first open Migration Studio, and in any request that doesn't name a person, you act as `local-admin`. Use it to create the first migration space, which makes it a space admin of that space, and to add the people who work in Migration Studio. Add a person with the `dba` role first: the DDL sign-off and the data access approval need a DBA, and the cutover approval needs an Admin and a DBA, two different people.
+
+To make another person the default, set `STUDIO_DEFAULT_ACTOR` in `migration-studio.conf` to that person's ID, then restart Migration Studio. The person must exist already. **Act as** then offers that person instead of `local-admin`. The command-line tool doesn't use this setting.
+
+### Roles
+
+Each step of a journey and each approval is routed to roles. A user needs one of the step's roles to run it.
+
+| Role | What the shipped templates route to it |
+|---|---|
+| `admin` | Every step, the cutover approval, asking for and approving the budget for AI fixes, connecting the DMS APIServer and Migration Portal endpoints, adding people and roles, reading the audit trail |
+| `dba` | Every step, the DDL sign-off, the data access approval, the cutover approval, fixing an object's DDL by hand, asking for the budget for AI fixes, asking for an AI fix and accepting or rejecting it |
+| `developer` | Reviewing the assessment and the converted DDL |
+| `tester` | Comparing the data in the snapshot-only template, and running the control queries |
+
+Only a DBA gives the DDL sign-off and the data access approval, fixes an object's DDL, and asks for an AI fix. An Admin can't, so `local-admin` alone can't take a journey through.
+
+Migration Studio also has the roles `ciso`, `auditor`, and `operator`. The shipped templates route no steps to them. A person with the `ciso` or `auditor` role can read the audit trail. For the approvals of each journey, see [Verifying and cutover](../migrating/verifying-and-cutover).
+
+### Adding people
+
+You can add a person in Migration Studio, with the command-line tool on the control plane host, or with the API. Each way needs a person with the `admin` role, such as `local-admin`. To add the person to a migration space, in Migration Studio or with the `--space` option of the command-line tool, that person must also be a space admin of the space.
+
+To add a person in Migration Studio:
+
+1.  If there's no migration space yet, create one: in the space picker in the top bar, select **New migration space**. See [Fleet and journeys](../migrating/fleet-and-journeys).
+1.  Act as a person with the `admin` role who is a space admin of the migration space.
+1.  Select **Settings > People and teams > New person**.
+1.  Enter the person's name, and optionally their e-mail and organization. Migration Studio makes the person's ID from the e-mail address before the `@`, or else from the name, for example `jane.smith`.
+1.  Choose their **Studio role**: **DBA** (the default), **Admin**, **Developer**, **Tester**, or **No Studio role**.
+1.  Choose their **Role in this space**: **Space contributor** (the default) or **Space admin**.
+1.  Select **Add the person**.
+
+Migration Studio creates the person, gives them the role, and adds them to the space. They're then listed under **Act as**. **New person** is unavailable to a person without the `admin` role or who isn't a space admin, and its tip says why.
+
+Migration Studio can't give a role to a person who exists already, and no tool takes a role away. To give an existing person another role, use the command-line tool or the API. The **Role** column of **People and teams** changes a person's role in the migration space, not their Studio role.
+
+To add a person with the command-line tool, run `edb-migration-studio-cli` on the control plane host. The example adds Jane Smith, with the ID `jane.smith` and the `dba` role, to the migration space `Finance`:
+
+```shell
+edb-migration-studio-cli people add jane.smith --name "Jane Smith" --email jane.smith@example.com --role dba --space "Finance"
+```
+
+The command acts as `local-admin`. To act as another person with the `admin` role, add `--actor <person ID>`. Add `--space-role admin` to make the person a space admin instead of a space contributor. For a person who exists already, the command only adds the role and the space. To list the people and their roles, run `edb-migration-studio-cli people list`. The command can also give the `ciso`, `auditor`, and `operator` roles, which Migration Studio doesn't offer.
+
+To add a person with roles through the API, run this command on the control plane host, acting as `local-admin` or another person with the `admin` role. The example adds Jane Smith, with the ID `jane.smith` and the `dba` role:
+
+```shell
+curl -sS -X POST http://127.0.0.1:7070/v1/actors \
+     -H 'X-Studio-Actor: local-admin' -H 'Content-Type: application/json' \
+     -d '{"actor_id":"jane.smith","kind":"user","display_name":"Jane Smith","roles":["dba"]}'
+```
+
+In the command:
+
+- `actor_id` is the person's ID, `jane.smith` in the example. Use it in the `X-Studio-Actor` header to act as the person through the API.
+- `display_name` is the name that Migration Studio shows, `Jane Smith` in the example.
+- `kind` is `user` for a person.
+- `roles` lists the person's roles.
+
+The API doesn't add the person to a migration space. Add them under **Settings > People and teams > Add a person or team**.
+
+To give an existing person another role, post the role to the person's ID. The `X-Studio-Actor` header names the person who makes the request, not the person who gets the role. The example gives Jane Smith the `tester` role, in addition to `dba`:
+
+```shell
+curl -sS -X POST http://127.0.0.1:7070/v1/actors/jane.smith/roles \
+     -H 'X-Studio-Actor: local-admin' -H 'Content-Type: application/json' \
+     -d '{"role":"tester"}'
+```
+
+People who work on a journey are also members of its migration space and journey. See [Fleet and journeys](../migrating/fleet-and-journeys).
+
+### Switching between people
+
+You act as one person at a time. To switch to another person:
+
+- In Migration Studio, select a person under **Act as** in the profile menu. The menu lists people, not roles. You get the roles of the person you select, so to work as a `dba`, act as a person who has the `dba` role. The menu always offers the default person (**Local admin (laptop mode)** after installation), so you can switch back to it. Migration Studio remembers your choice in this browser.
+- In the API, name the person in the `X-Studio-Actor` header.
+
+!!! note
+Because there's no sign-in, anyone who can reach Migration Studio can act as any person. Run the preview on a trusted, controlled network. See [Limitations](../planning/limitations#what-isnt-in-the-preview).
+!!!
+
+## Exposing Migration Studio
+
+Migration Studio listens on `127.0.0.1:7070` by default, so only the control plane host can reach it. To let your team open it from their workstations, choose one:
+
+- **Put a TLS-terminating reverse proxy in front of it.** Keep `STUDIO_HOST=127.0.0.1`, and forward every path, including `/v1/`, to `http://127.0.0.1:7070`.
+- **Listen on the network.** Set `STUDIO_HOST=0.0.0.0`, or the host's address, in `setup.conf`, and run `sudo migration-studio-setup` again. Migration Studio then serves plain HTTP.
+
+Data plane hosts need the DMS APIServer's port `8080` and Migration Portal's port `9090` to run their agents. To open them in `firewalld` to your data plane hosts only, list the hosts in `DATA_PLANE_SOURCES` in `setup.conf`. Run the preview on a trusted, controlled network. See [Limitations](../planning/limitations#what-isnt-in-the-preview).
+
+<!-- TODO(eng): OPEN-4. The Studio-to-DMS-APIServer plugin link has no authentication, and data plane hosts connect to the DMS APIServer over plain HTTP with the bootstrap token. Confirm whether TLS for port 8080 (rw-config.json) is supported in the preview. -->
+
+## Next steps
+
+- [Configure the LLM](llm) if you use AI fix.
+- [Configure the DMS agent](dms-agent) on each data plane host.
+- [Verify the installation](../install/verifying).

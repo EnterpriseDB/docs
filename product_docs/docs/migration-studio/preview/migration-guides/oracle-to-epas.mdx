@@ -1,0 +1,217 @@
+---
+title: Migrating from Oracle to EPAS
+navTitle: Oracle to EPAS
+description: End-to-end guide for migrating an Oracle database to EDB Postgres Advanced Server with Migration Studio, Migration Portal, and the DMS agent.
+deepToC: true
+---
+
+Migrate an Oracle database to EDB Postgres Advanced Server (EPAS). Migration Portal converts the Oracle schema for EPAS, and EPAS's Oracle-compatible mode keeps most PL/SQL code as it is: packages, procedures, functions, triggers, `DUAL`, `NVL`, and `%TYPE` carry over. The DMS agent copies the data with a consistent snapshot and, if you choose streaming, keeps the target up to date with Oracle LogMiner until you cut over.
+
+You run the migration as a journey in Migration Studio. The DMS agent on a data plane host does the work: it extracts the schema with SQL\*Plus, reads the data over a database connection, and writes the target directly.
+
+## 1. Before you begin
+
+Make sure you have:
+
+- A control plane host with the `migration-studio-control-plane` package, set up with `migration-studio-setup`, and a Migration Portal execution database on EPAS of your target's major version, which you provide. Migration Portal validates the converted DDL by running it there. See [Providing an EPAS execution database for Oracle sources](../install/installing-control-plane#providing-an-epas-execution-database-for-oracle-sources).
+
+- A data plane host with the `migration-studio-data-plane` package. See [Installing the data plane](../install/installing-data-plane).
+
+- SQL\*Plus and Oracle Instant Client on the data plane host, with the path of `sqlplus` set in `schema.sqlplus.path` under `agent.config`. The DMS agent uses SQL\*Plus to extract the source schema. See [Installing the data plane](../install/installing-data-plane#installing-oracle-instant-client-and-sqlplus-for-oracle-sources).
+
+- Network access from the data plane host to the source, the target, and the control plane. See [Network and ports](../install/prerequisites#network-and-ports).
+
+- A source and target pair that the preview supports. See [Supported versions](../planning/supported-versions).
+
+- Optional: an LLM configured for Migration Copilot, if you want an AI fix for objects that don't convert. See [Configuring an LLM](../configure/llm).
+
+## 2. Preparing the source
+
+For the full list of settings and grants, see [Preparing an Oracle source](../prepare/oracle-source).
+
+The DMS agent connects as one Oracle user. For a pluggable database, make it a common user (for example `C##DMS_USER`) that can switch to the PDB.
+
+How you prepare the source depends on the journey template you plan to use:
+
+- **Snapshot and streaming.** The database runs in `ARCHIVELOG` mode with supplemental logging at the database level and `ALL` columns supplemental logging on each migrated table. The user has the LogMiner privileges, `SELECT` and `FLASHBACK` on each migrated table, and a quota on its default tablespace, where the DMS agent creates its `LOG_MINING_FLUSH` table.
+
+- **Snapshot only.** No `ARCHIVELOG` mode, supplemental logging, or LogMiner privileges are needed. The user needs `CREATE SESSION`, `SET CONTAINER`, `SELECT` on `V_$DATABASE` and `V_$ARCHIVE_DEST_STATUS`, and `SELECT` and `FLASHBACK` on each migrated table.
+
+In both cases, the user also needs `SELECT_CATALOG_ROLE` and `CREATE TABLE`. The schema extraction reads the `DBA_*` views and creates global temporary tables whose names start with `EDB$TMP_` in the user's own schema.
+
+!!!important
+Grant `SELECT` on each migrated table by name. The DMS agent finds the tables to migrate through the grants the user has, and `SELECT ANY TABLE` doesn't show up there.
+!!!
+
+## 3. Preparing the target
+
+For the full procedure, see [Preparing the target database](../prepare/target-database).
+
+Create the target database on EPAS and the migration role: a login role with `CREATEDB` that owns the target database and can set `session_replication_role`. It doesn't need to be a superuser. The DMS agent creates the schema in the target database, and keeps its own state in a separate `edb_dms_state` database on the target server.
+
+Keep EPAS in its default Oracle-compatible mode: the converted PL/SQL relies on it. See [EPAS for an Oracle source](../prepare/target-database#epas-for-an-oracle-source).
+
+## 4. Configuring the DMS agent for this path
+
+For how to supply credentials, size the agent's memory, and every other setting, see [Configuring the DMS agent](../configure/dms-agent) and [migration.yaml reference](../reference/migration-yaml).
+
+On the data plane host, write a `migration.yaml` file for the migration. For an Oracle source and an EPAS target:
+
+```yaml
+source:
+  type: oracle
+  host: oracle.example.com
+  port: 1521
+  catalog: ORCLCDB/ORCLPDB1      # <CDB name>/<PDB service name>, or the service name of a non-CDB database
+  username: c##dms_user
+  password: ${SOURCE_PASSWORD}
+  sslmode: WEAK
+  resourceId: oracle-hr
+target:
+  type: postgres                 # EPAS is a postgres target
+  host: epas.example.com
+  port: 5444
+  catalog: hr                    # the target database, which must exist
+  username: dms_target
+  password: ${TARGET_PASSWORD}
+  sslmode: WEAK                  # WEAK (prefer), STRICT (verify-full), or leave out (require)
+  resourceId: epas-hr
+migration:
+  name: hr
+  include:
+    - HR.*                       # every table of the HR schema
+  exclude:
+    - HR.TMP_*                   # except these
+  schemaTransformationHandlers:
+    - kind: mp
+      mpEndpoint: http://<control-plane-host>:9090
+agent:
+  jvmOptions: "-Xms4g -Xmx8g"
+  config:
+    transformation:
+      enable:
+        nullchar:
+          replacement: "true"    # remove NUL characters, which PostgreSQL can't store in text
+```
+
+The settings that are specific to this path:
+
+| Setting | What to set |
+|---|---|
+| `source.type` | `oracle` |
+| `source.catalog` | For a pluggable database, the container database's name and the PDB's service name, separated by a slash. For a non-CDB database, its service name. |
+| `target.type` | `postgres` |
+| `migration.include`, `migration.exclude` | The tables to migrate, as `SCHEMA.TABLE`, with `*` and `?` in the table name: `HR.*` is every table of the `HR` schema. Names match ignoring case. List the tables to leave out in `exclude`. Each table is loaded into the table Migration Portal creates for it: a plain upper-case Oracle name becomes lower case on EPAS (`HR.EMPLOYEES` becomes `hr.employees`), and a quoted name with lower-case letters or other characters keeps its spelling. |
+| `migration.schemaTransformationHandlers` | `kind: mp` with the URL of Migration Portal on the control plane (port 9090). Set it explicitly: without it, the DMS agent doesn't use Migration Portal, and Migration Studio's schema steps depend on it. Naming Migration Portal here is enough for both assessment and conversion. |
+| `migration.snapshotOnly` | `true` if you use the **Database migration with EDB DMS, snapshot only** template. Leave it out for snapshot and streaming. You can't change it after you launch the migration. |
+| `agent.config.transformation.enable.nullchar.replacement` | `"true"` to remove NUL characters (`CHR(0)`) from character data. PostgreSQL can't store them, so a row that has one fails to load otherwise. |
+
+Keep passwords out of the file: `${SOURCE_PASSWORD}` and `${TARGET_PASSWORD}` are read from the environment.
+
+<!-- TODO(eng): the `agent.config` keys are the agent's own property names, which packaging/README.md calls "not a stable interface". Confirm that the preview documents transformation.enable.nullchar.replacement this way, or add a migration.yaml field for it. mp.source.oracle-version (tell Portal another release) is needed only for a 23ai source, which Portal has no row for; 19c and 21c are reported as they are. -->
+
+## 5. Creating the journey in Migration Studio
+
+For the full procedure, see [Setting up a fleet and a journey](../migrating/fleet-and-journeys) and [Connecting the migration to its journey](../configure/dms-agent#connecting-the-migration-to-its-journey).
+
+1. Under **Fleet**, import the Oracle database and add it to a workload.
+
+1. Under **Journeys**, create a journey for the workload from one of the templates:
+
+    - **Database migration with EDB DMS** for snapshot and streaming, with a cutover.
+    - **Database migration with EDB DMS, snapshot only** for a source that takes no writes during the move.
+
+1. Open the journey in the **Workbench** and run the step **Assess the source database**. Until a DMS agent is attached to the database, the database's card shows **Blocked** with a `dms migrate launch` command.
+
+1. Select **Copy**, and run the command on the data plane host, in the directory that holds `migration.yaml`, with the control plane's bootstrap token in place of `<bootstrap token>`. See [Getting the bootstrap token](../install/installing-control-plane#getting-the-bootstrap-token). Then select **Retry** on the card.
+
+After the launch, Migration Studio drives the migration, and the `dms` commands that change a migration, such as `start`, `stop`, `complete`, and `delete`, refuse it on the data plane host.
+
+## 6. Assessing and converting the schema
+
+For the full procedure, see [Assessing and converting the schema](../migrating/assessing-and-converting).
+
+In the Assess and Rehearse phases on this path:
+
+- **Assess the source database** extracts the schema with SQL\*Plus and uploads it to Migration Portal, which creates a project, converts every object for EPAS, and runs it on its execution database. Migration Studio lists each object with its compatibility and Migration Portal's errors.
+- Procedures, functions, packages, and triggers are created on the target as Migration Portal converted them when you finish the target schema. Review them in **Review the assessment and the converted DDL** before the DDL sign-off.
+- **Rehearse the schema on the target** applies Migration Portal's DDL to a throwaway database on the target server (`dms_rehearsal_<migration name>`), which it creates and drops. It fails on any object Migration Portal couldn't convert, and the data move can't start until every object converts.
+
+To fix an object that doesn't convert, edit its target DDL on the Workbench **Objects** page and select **Reassess**, or ask for an AI fix. Then run **Rehearse the schema on the target** again. See [Fixing an object's DDL by hand](../migrating/assessing-and-converting#fixing-an-objects-ddl-by-hand) and [Asking for an AI fix](../migrating/assessing-and-converting#asking-for-an-ai-fix).
+
+For example, EPAS has no `PIVOT` clause, so Migration Portal can't convert a view that uses it. Before the rehearsal, rewrite it in the target DDL with conditional aggregation:
+
+```sql
+CREATE OR REPLACE VIEW hr.emp_job_pivot (department_id, it_prog_total, sa_rep_total) AS
+  SELECT department_id,
+         SUM(CASE WHEN job_id = 'IT_PROG' THEN salary END),
+         SUM(CASE WHEN job_id = 'SA_REP'  THEN salary END)
+    FROM hr.employees
+   GROUP BY department_id;
+```
+
+!!!note
+Converted PL/SQL bodies keep the unqualified object references of the Oracle source. Confirm that each one resolves to the right object on the target, through the `search_path` of the role that runs it, before the DDL sign-off.
+!!!
+
+<!-- TODO(eng): the note above comes from Hybrid Manager's limitation "Unqualified object references in migrated PL/SQL bodies". Confirm that it applies to the DMS export path too. -->
+
+<!-- TODO(eng): in the HR demo, the assessment lists Migration Portal's schema-level item (`USER HR`, `$GLOBAL_OBJECTS`) as needing attention, and the journey still completes (dms-demo/hr-studio-mp/RUNBOOK.md, hr-studio-mp-multi-db/FINDINGS.md). Confirm whether users need to act on it, and document it if so. -->
+
+## 7. Moving the data
+
+For the full procedure, see [Performing a data migration](../migrating/data-migration).
+
+### Snapshot and streaming
+
+After the **Data access approval**, run **Move the data and finish the target schema**. The DMS agent copies each table with a consistent snapshot, then streams changes that LogMiner reads from the redo and archived logs. When the snapshot is complete and the stream is healthy, select **Finish the target schema**, well before the cutover window. See [Finishing the target schema](../migrating/data-migration#finishing-the-target-schema).
+
+On this path, keep these points in mind while the stream runs:
+
+- Keep the archived logs on the source until the DMS agent has read them. If the agent stops for longer than your archived logs are kept, the stream can't resume.
+- Size the online redo logs so that LogMiner reads each one before it's overwritten. An error such as `ORA-01368` while streaming means a log was overwritten first.
+- An `ORA-01950` error means the user has no quota on the tablespace where the DMS agent creates its `LOG_MINING_FLUSH` table.
+- The stream moves data changes only. Schema changes on the source during the migration aren't applied to the target.
+
+### Snapshot only
+
+After the **Data access approval**, select **Confirm no writes** in **Confirm the source takes no writes** once nothing writes to the source, then run **Move the data**. The DMS agent loads every table, finishes the target schema, and completes the migration by itself.
+
+## 8. Verifying and cutting over
+
+For the full procedure, see [Verifying and cutting over](../migrating/verifying-and-cutover).
+
+### Snapshot and streaming
+
+1. Get the **Cutover approval**.
+1. Stop the application writing to the source, then select **Mark as frozen** in **Freeze writes on the source**. Don't make the source read-only: the stream needs to read the last changes.
+1. In **Watch the stream go quiet, compare and complete the migration**, wait until the stream applies no more changes, optionally select **Compare the data**, then select **Complete the migration**. Completing validates the foreign keys, creates the materialized views, advances the sequences, and stops the DMS agent's stream. You can't resume the stream afterward. A materialized view is filled when it's created, so plan the freeze window for its query. One that's `BUILD DEFERRED` on the source is created empty: refresh it after the completion.
+1. Run your control queries in **Run the control queries on the completed target**, then point the application at the target.
+
+### Snapshot only
+
+Run **Compare the data** after the move, then the control queries.
+
+### Writing control queries
+
+When you write control queries for this path, format and order the results explicitly on both sides. Oracle sorts text by bytes and EPAS by the database's collation, and the two print dates differently unless you format them.
+
+## 9. After the migration
+
+On the source:
+
+- Drop the `LOG_MINING_FLUSH` table the DMS agent created in the migration user's schema. The schema extraction drops its own temporary tables (names that start with `EDB$TMP_`) when it ends. If an extraction was interrupted, drop any that are left.
+- If you added supplemental logging only for the migration, remove it from each migrated table (`ALTER TABLE ... DROP SUPPLEMENTAL LOG DATA (ALL) COLUMNS`) and, if nothing else needs it, from the database.
+- If you turned on `ARCHIVELOG` mode only for the migration, decide whether to keep it. Your backups can rely on it too.
+- Drop the migration user when you no longer need it.
+
+!!!warning
+Other tools, such as replication products, can rely on supplemental logging and `ARCHIVELOG` mode. Confirm with the database's owners before you remove them.
+!!!
+
+On the target:
+
+- Gather statistics on the migrated tables (`ANALYZE`) so the planner has them before the application's load arrives.
+- When no other migration uses it, drop the `edb_dms_state` database on the target server.
+
+  <!-- TODO(eng): confirm that dropping edb_dms_state is safe after the journey is completed, and whether `dms` or Studio offers a cleanup for it. -->

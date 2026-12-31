@@ -1,0 +1,72 @@
+---
+title: Upgrading Migration Studio
+navTitle: Upgrading
+description: Upgrade the control plane and data plane packages, and restart the services that run the new release.
+---
+
+## Preparing to upgrade
+
+You can upgrade the control plane and the data plane hosts separately. They don't need to run the same release.
+
+<!-- TODO(eng): No exact-version requirement between the control plane and the data plane (decision 8 Dec 2026: compatible unless a release says otherwise). The DMS APIServer accepts agents ">= 2.0.0, < 4.0.0" (internal/lib/versionchecker). Call out any release that breaks compatibility in its release notes. -->
+
+Upgrade when no migration is running a step. A data migration that streams changes keeps its agent running between steps. You can upgrade a data plane host while a migration streams changes: after the upgrade, you restart its agent, and the agent resumes the stream from the last change it applied. While the agent is stopped, the source keeps the changes it hasn't sent yet, for example in the replication slot of a PostgreSQL source, so keep the restart short.
+
+Don't upgrade a data plane host while a migration loads its initial snapshot. Restarting the agent then starts the snapshot again. Wait until the migration streams changes.
+
+<!-- TODO(eng): the snapshot restart follows Debezium's behavior for an interrupted initial snapshot (no completed-snapshot offset, so it snapshots again). Confirm in combined mode, and whether the target tables need truncating first. -->
+
+## Upgrading the control plane
+
+1. Upgrade the control plane package:
+
+   ```shell
+   sudo dnf upgrade migration-studio-control-plane
+   ```
+
+   Each release of the control plane package requires one exact version of the DMS APIServer (`transporter-rw-service`), Migration Studio (`edb-migration-studio`), Migration Portal (`edb-migration-portal`), and Migration Copilot (`edb-migration-copilot`), so `dnf` upgrades them with it.
+
+1. Restart the DMS APIServer:
+
+   ```shell
+   sudo systemctl restart dms-apiserver
+   ```
+
+   Migration Studio, Migration Portal, and Migration Copilot restart on their own when their package is upgraded, if they were running. The DMS APIServer doesn't, so it keeps running the old version until you restart it.
+
+1. [Verify the installation](verifying).
+
+The upgrade keeps your configuration. The packages never overwrite `setup.conf`, `/etc/dms/apiserver.env`, `/etc/dms/rw-config.json`, `/etc/sysconfig/edb/migration-studio/migration-studio.conf`, or Migration Portal's configuration files. `secrets.env`, which holds the generated passwords and the bootstrap token, isn't part of any package, so an upgrade never changes it. If a new release ships a changed default file, `dnf` saves it next to yours with the `.rpmnew` suffix. Compare the two and copy any new settings you need.
+
+When the services restart after the upgrade, Migration Studio, the DMS APIServer, and Migration Portal update the tables of their databases in place. You don't run anything. Your journeys, approvals, evidence, assessments, and converted DDL are kept, and a journey continues from the step it reached. Migration Studio pages that are open in a browser reload automatically when they detect the new release.
+
+## Upgrading a data plane host
+
+1. Upgrade the data plane package:
+
+   ```shell
+   sudo dnf upgrade migration-studio-data-plane
+   ```
+
+   Each release of the data plane package requires one exact version of `dms` (`transporter-rw-service`) and the DMS agent (`cdcagent`), so `dnf` upgrades them with it.
+
+1. Confirm the versions:
+
+   ```shell
+   dms version
+   rpm -q cdcagent
+   ```
+
+1. Restart the agent of each migration on the host so it runs the new version:
+
+   - An agent that runs as a systemd unit, as the command that Migration Studio shows installs it, is named `dms-agent-local-<target resourceId>-<migration name>.service`. Restart it:
+
+     ```shell
+     systemctl list-units 'dms-agent-*'
+     sudo systemctl restart dms-agent-local-<target resourceId>-<migration name>.service
+     ```
+
+     For a user other than root, the unit is a user unit: run `systemctl --user` as that user instead.
+   - An agent launched with `--no-systemd` runs as a detached process. Stop the agent process, then run `dms agent --all` as the user that launched it, in the same environment as the launch. It starts an agent for every migration on the host that has none running.
+
+   <!-- TODO(eng): Confirm how a user stops a detached (--no-systemd) agent before an upgrade. dms agent is a hidden command (cmd/dms/cp.go); dms agent --all only starts agents for migrations that have none. -->

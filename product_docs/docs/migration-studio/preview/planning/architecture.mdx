@@ -1,0 +1,62 @@
+---
+title: Migration Studio architecture
+navTitle: Architecture
+description: Understand the control plane and data plane hosts, the components that run on them, and what each one does.
+deepToC: true
+---
+
+Migration Studio runs on two kinds of Linux host that you control. One control plane host runs Migration Studio and the services it uses. One or more data plane hosts run the DMS agent, and each one needs network access to the control plane host and to both the source and the target databases it migrates. Nothing runs in Kubernetes or in a cloud service.
+
+![Migration Studio architecture: users reach Migration Studio on the control plane host, which also runs the DMS APIServer, Migration Portal, Migration Copilot, and a PostgreSQL 18 instance for their state. Migration Portal also uses a PostgreSQL 19 execution database. The DMS agent on each data plane host opens outbound connections to the DMS APIServer, Migration Portal, the source database, and the target server.](../images/migration-studio-architecture.svg)
+
+## Control plane and data plane
+
+|                  | Control plane host                                                                                                    | Data plane host                                                                                        |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| What runs on it  | Migration Studio, the DMS APIServer, Migration Portal, Migration Copilot, the PostgreSQL 18 state instance, and Migration Portal's PostgreSQL 19 execution database | The `dms` command-line tool and the DMS agent                                                          |
+| How many         | One                                                                                                                   | One or more, each with network access to the control plane host and to the source and target databases it migrates                 |
+| Package          | `migration-studio-control-plane`                                                                                      | `migration-studio-data-plane`                                                                          |
+| Network          | Accepts connections from users and from data plane hosts                                                              | Opens outbound connections only: to the control plane, the source, and the target. The DMS agent reads and writes your data over the connections to the source and the target. Nothing connects in |
+
+The control plane never connects to your source or target databases. Only the DMS agent reads and writes your data, and it does so from the data plane host where you start it. Your data goes from the source to the target through that host and never passes through the control plane host. Your database credentials stay on that host. The control plane receives only the source schema, which the DMS agent sends to Migration Portal, and the progress and results that the DMS agent reports.
+
+For the ports to open between the hosts, see [Network and ports](../install/prerequisites#network-and-ports).
+
+## Components
+
+### Control plane host
+
+**Migration Studio:** The application you work in, which you open in a browser. It's served by the `edb-migration-studio` service. With it you:
+
+- Import your source databases into a fleet and group them into workloads.
+- Plan a migration as a journey, built from a template, with the people who take part and their roles.
+- Run the steps of each journey in the Workbench: assess the source, review and fix the converted schema, rehearse it on the target, move the data, verify it, and cut over.
+- Approve the steps that need a decision, and keep the evidence of each step.
+- Follow the schedule and the progress of all your journeys.
+
+Migration Studio has no migration engine of its own. It hands the work of each step to the DMS APIServer and Migration Portal, and records the results.
+
+**DMS APIServer:** An internal service that you don't use directly. It runs the work Migration Studio asks for. It passes each piece of work to the DMS agent of the right database, collects the agent's progress and results, and returns them to Migration Studio. It never connects to your databases.
+
+**Migration Portal:** An internal engine for schema assessment and conversion. You see its results in Migration Studio. It receives the source schema from the DMS agent, assesses it, and converts each object for the target. Migration Studio uses it to show an object's converted DDL, to reassess an object you edited, and to ask Migration Copilot for an AI fix. Migration Portal validates converted DDL in an execution database: a PostgreSQL 19 cluster on the control plane host, which its package installs, and, for Oracle sources, an EPAS database of the target's major version that you provide. It never connects to your source or target databases.
+
+**Migration Copilot:** An internal AI service that proposes a fix for DDL that fails conversion. You ask for an AI fix in Migration Studio and review the proposed fix there. It comes with the control plane, and it runs once you configure its LLM. Migration Portal calls it when you ask for an AI fix. It uses a large language model (LLM) that you choose and configure, either a third-party service or one you host. See [Configuring the LLM](../configure/llm).
+
+**State database:** One PostgreSQL 18 instance holds the state of the control plane services, each in its own database with its own role: Migration Studio and the DMS APIServer in `studio_cp`, Migration Portal in its metadata database, and Migration Copilot in `migration_copilot`. By default, the control plane package installs it on the control plane host. You can use an external PostgreSQL 18 server that you provide instead. It doesn't hold your data. It holds the intent and progress of each migration, but not the DMS agent's change-capture positions, which stay on the target server.
+
+### Data plane hosts
+
+**DMS agent:** The migration engine, run by the `dms` command-line tool. One agent runs for each pair of a source database and its target database, and it reads the source and writes the target directly. It extracts the source schema for assessment, applies the converted schema, copies the data with a consistent snapshot, and then streams changes with change data capture (CDC). It keeps its own state, such as its change-capture position, in a separate database, `edb_dms_state`, on the target server. Your target database receives only the migrated objects and rows.
+
+You start the agent once for each source and target pair with `dms migrate launch`. From then on it asks the DMS APIServer for work, runs it, and reports progress and results back. See [Configuring the DMS agent](../configure/dms-agent).
+
+The data plane host also needs the client tools for its source engine: `pg_dump` for PostgreSQL and EPAS sources, and `sqlplus` and Oracle Instant Client for Oracle sources. For SQL Server sources, it needs Microsoft `sqlpackage`, which the DMS agent uses to extract the schema, or, on a ppc64le host, a script you export with `sqlpackage` on another machine. See [Client tools for the source database](../install/prerequisites#client-tools-for-the-source-database).
+
+### Outside the hosts
+
+**Source database:** The PostgreSQL, EPAS, Oracle, or SQL Server database you migrate. Prepare it so the DMS agent can extract its schema, read the data, and, for a streaming migration, capture changes (CDC) before you move data. See [Preparing databases](../prepare).
+
+**Target server:** The PostgreSQL or EPAS server you migrate to. See [Preparing the target database](../prepare/target-database). It holds your target database, the DMS agent's `edb_dms_state` database, and, while a schema rehearsal runs, a temporary database that the DMS agent creates and drops.
+
+**LLM endpoint:** The model that Migration Copilot calls for AI fixes. You choose it and configure it. It's optional. See [Configuring the LLM](../configure/llm).
+

@@ -450,6 +450,10 @@ const Page = () => {
               Data Migration Service
             </BannerWideLink>
 
+            <BannerWideLink to="/migration-studio/latest/">
+              Migration Studio (preview)
+            </BannerWideLink>
+
             <BannerDivider
               iconName={iconNames.CONNECT}
               headingText="Connection Poolers"

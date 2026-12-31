@@ -1,0 +1,130 @@
+---
+title: Objects that arrive changed
+navTitle: Objects that arrive changed
+description: SQL Server objects that reach the target in a different form, with workarounds.
+deepToC: true
+---
+
+Migration Studio creates these SQL Server objects on the target, but in a different form than on SQL Server.
+
+## `OUTPUT` that returns rows to the caller
+
+Migration Studio drops an `OUTPUT` clause without `INTO` from `INSERT`, `UPDATE`, and `DELETE`, on every PostgreSQL version. The statement runs, but returns no rows to the caller. For `OUTPUT ... INTO`, see [`OUTPUT` with `INTO` that returns old values](objects-that-fail-to-convert#output-with-into-that-returns-old-values).
+
+Workaround: before the migration, in the target DDL, use `RETURNING` and return the rows to the caller, for example from a function that returns a table.
+
+## System-versioned temporal tables
+
+The table becomes an ordinary table, and warning TW0067 says it was created without its history. The period columns become plain columns with defaults (`now() AT TIME ZONE 'UTC'` and `'9999-12-31 23:59:59.999999'`), and nothing records history on the target. The history table becomes a separate, unrelated table. For how the data of the history table moves, see [Limitations](../../planning/limitations#sql-server-sources).
+
+Workaround: if you need the history on the target, maintain it with triggers after the migration.
+
+## Partition functions and partition schemes
+
+A table created on a partition scheme becomes a table with `PARTITION BY RANGE` on the partition column, with one partition for each range of the partition function. An index on a partition scheme becomes an index on the partitioned table. Migration Studio creates the table without partitions, with warning TW0049, when its primary key or a unique constraint leaves out the partition column. SQL Server allows that, but PostgreSQL doesn't. The table keeps the same rows, but isn't partitioned. Migration Studio doesn't create the partition functions and schemes themselves.
+
+Some cases fail and are listed under **Needs a fix**:
+
+- A unique index created with its own `CREATE UNIQUE INDEX` that leaves out the partition column. The table is partitioned, and the index fails with `unique constraint on partitioned table must include all partitioning columns`.
+- A computed column as the partition column. The table fails with `cannot use generated column in partition key`.
+- A procedure that runs `ALTER PARTITION FUNCTION`, `ALTER PARTITION SCHEME`, or `ALTER TABLE ... SWITCH PARTITION`. Migration Studio doesn't convert the procedure.
+
+Workaround: before the migration, in the target DDL. For the unique index, add the partition column to the index key, not to `INCLUDE`, or create the table without partitions. With the partition column in the key, the index allows the same value in rows with different partition values. If a foreign key relies on the uniqueness of the original columns, change it to use the full key, or keep the table without partitions. For a computed partition column, create the table without partitions. In the procedure, rewrite partition maintenance with `CREATE TABLE ... PARTITION OF`, `ALTER TABLE ... ATTACH PARTITION`, and `ALTER TABLE ... DETACH PARTITION`, or remove it. To partition a table that was created without partitions, create a partitioned table on the target after the migration and move the data into it. PostgreSQL can't partition an existing table in place.
+
+## XML schema collections
+
+Migration Studio doesn't create the collection, with warning TW0082, and typed `xml` columns become untyped. PostgreSQL confirms that a value is well-formed XML, not that it matches a schema.
+
+Workaround: after the migration, validate the XML in the application or with a check constraint.
+
+## Indexed views
+
+PostgreSQL can't index a view. Migration Studio leaves the index out, and warning TW0093 names it. The view stays a view that computes its rows each time it's read.
+
+Workaround: after the migration, on the target. If the view needs stored results, use a materialized view and refresh it with `REFRESH MATERIALIZED VIEW`.
+
+## Columnstore indexes
+
+A nonclustered columnstore index becomes an ordinary B-tree index on the same columns (warning TW0090). It speeds up lookups on the leading columns, not column scans. Migration Studio leaves a clustered columnstore index out (warning TW0091), and the table stays an ordinary table. SQL Server CDC can't capture a table with a clustered columnstore index.
+
+Workaround: after the migration, on the target. Create the indexes that your queries need.
+
+## Wide `INCLUDE` columns
+
+PostgreSQL refuses an index entry larger than about 2,700 bytes. To keep index entries under that limit, Migration Studio leaves out of the index an `INCLUDE` column that is a large object such as `varchar(max)`, `nvarchar(max)`, `varbinary(max)`, or `xml`, or a character or binary column with a declared length over 500. When the `INCLUDE` columns together can be too wide, it also leaves out some of them. Warning TW0100 names the columns it leaves out. Key columns are kept.
+
+Queries return the same results. They can no longer read the columns that were left out from the index alone, so they also read the table.
+
+Workaround: after the migration, on the target. If a query is slower because it relied on these columns being in the index, review its plan and the index.
+
+## Memory-optimized tables
+
+A memory-optimized table with only a nonclustered primary key becomes an ordinary table. Migration Studio drops `MEMORY_OPTIMIZED` and `DURABILITY` without a warning. A table with a hash index or a hash primary key, or with an index written inside `CREATE TABLE`, fails to convert and is listed under **Needs a fix**. The DMS agent reads the schema with `sqlpackage`, which writes every index of a memory-optimized table inside `CREATE TABLE`, so a memory-optimized table with an index other than its primary key fails. SQL Server CDC can't capture memory-optimized tables. For natively compiled procedures, see [Natively compiled procedures](objects-that-fail-to-convert#natively-compiled-procedures).
+
+Workaround: before the migration, in the target DDL. Make a hash primary key an ordinary primary key, remove `WITH (BUCKET_COUNT = n)` and any other `HASH`, `MEMORY_OPTIMIZED`, or `DURABILITY` option, and move each index out of `CREATE TABLE` into its own `CREATE INDEX` statement. For `SCHEMA_ONLY` tables, consider `UNLOGGED` tables on the target. Create them after the migration.
+
+## Ledger tables and change tracking
+
+Migration Studio doesn't convert a ledger table. It can't read the `GENERATED ALWAYS AS TRANSACTION_ID` columns and the `WITH (LEDGER = ON (...))` clause that `sqlpackage` writes, so the table fails with `syntax error at "TRANSACTION_ID"` and is listed under **Needs a fix**. A table with change tracking converts, but `sqlpackage` writes a separate `ALTER TABLE ... ENABLE CHANGE_TRACKING` statement, which fails with `syntax error at "CHANGE_TRACKING"`.
+
+Workaround: before the migration, in the target DDL. Remove the ledger options, the `ledger_*` columns, the history table, and the ledger views, and remove the `ENABLE CHANGE_TRACKING` statements. After the migration, implement auditing on the target if you need it.
+
+## Row-level security
+
+A security policy becomes row-level security on the table, with restrictive policies for its filter and block predicates that call the converted predicate function. PostgreSQL doesn't apply the policies to the table owner and to a superuser. A predicate that compares `USER_NAME()` compares `current_user`, so it needs roles with the same names on the target. For a policy with `STATE = OFF`, see [Security policies that are off](objects-not-migrated#security-policies-that-are-off).
+
+Workaround: after the migration, on the target. Connect the application with a role that isn't a superuser, doesn't have the `BYPASSRLS` attribute, and doesn't own the tables. `ALTER TABLE ... FORCE ROW LEVEL SECURITY` applies the policies to the table owner too, but it doesn't apply them to superusers or to roles with `BYPASSRLS`, which read every row.
+
+## Foreign keys and check constraints that the source doesn't check
+
+SQL Server keeps rows that break a foreign key or a `CHECK` constraint created `WITH NOCHECK` or disabled later. PostgreSQL has no disabled constraints. On the target, such a foreign key or `CHECK` constraint stays `NOT VALID` and isn't validated later. The DMS agent logs a warning for each such foreign key. A `CHECK` constraint that the source holds as trusted is created already validated when you finish the target schema. On a partitioned table, on a PostgreSQL target older than 18, such a foreign key is left out, with a warning. After the cutover, the target enforces every constraint on every row written to it, including rows that a disabled constraint lets through on the source. See [Limitations](../../planning/limitations#sql-server-sources).
+
+Workaround: before the cutover, change the application if it relies on a disabled constraint. To validate a constraint on the target, fix the rows that break it, then run `ALTER TABLE ... VALIDATE CONSTRAINT`.
+
+## Disabled indexes and triggers
+
+A trigger that is disabled on the source stays disabled on the target. For a disabled index, Migration Studio leaves the `ALTER INDEX ... DISABLE` statement as written, with no warning, and the statement fails on the target.
+
+Workaround: before the migration, in the target DDL, remove the `ALTER INDEX ... DISABLE` statements. After the migration, on the target, drop the indexes that you don't need.
+
+## Column collations
+
+Migration Studio keeps the comparison rules of each text column where PostgreSQL has a match:
+
+- A case-insensitive collation, such as `SQL_Latin1_General_CP1_CI_AS`, becomes `edb_sys.mp_ci_as`. A case- and accent-insensitive collation (`_CI_AI`) becomes `edb_sys.mp_ci_ai`. A language-specific collation, such as `French_CI_AS`, becomes the same generic collation.
+- A binary collation (`_BIN` or `_BIN2`) becomes `"C"`.
+- A case-sensitive collation (`_CS`) becomes the default collation of the target database.
+
+A text column without a `COLLATE` clause takes the collation of the source database. The `edb_sys` collations are nondeterministic, which makes joins, `GROUP BY`, and sorts on those columns slower. For the effect on comparisons and sorting, see [Case-insensitive string comparisons](runtime-differences#case-insensitive-string-comparisons).
+
+## Computed columns
+
+A computed column becomes a generated column. A computed column that calls a user function, or converts text to a date with a style, becomes a plain column that a trigger keeps up to date. CDC doesn't record computed values, so the target computes them.
+
+## `geography` and `geometry` columns
+
+They become PostGIS columns, and Migration Studio converts most spatial methods to PostGIS functions, for example `STDistance()` to `ST_Distance()`. It leaves the methods that it can't convert as written, for example `STBuffer()`, so the object fails to convert or fails when called.
+
+The converted DDL runs `CREATE EXTENSION IF NOT EXISTS postgis`. PostGIS must be installed on the target server, and the user that connects to the target needs the privilege to create the extension, unless it already exists in the database.
+
+Workaround: before the rehearsal, install PostGIS on the target server. PostGIS is an untrusted extension, so a user who isn't a superuser can't create it. If the migration role isn't a superuser, then before the rehearsal, as a superuser, run `CREATE EXTENSION postgis` in the target database and in `template1`. The schema rehearsal runs in a new database that the DMS agent creates from `template1`. Before the migration, also rewrite the methods that aren't converted with PostGIS `ST_` functions in the target DDL.
+
+## Dynamic SQL
+
+The statement runs, but Migration Studio doesn't translate the T-SQL inside the string. In `sp_executesql`, it converts only the parameters. See also [Empty string as a date inside dynamic SQL](runtime-differences#empty-string-as-a-date-inside-dynamic-sql).
+
+Workaround: before the migration, rewrite the SQL text in the string for PostgreSQL in the target DDL.
+
+## Names longer than 63 bytes
+
+PostgreSQL cuts identifiers to 63 bytes.
+
+Workaround: before the migration, confirm that the cut names stay unique.
+
+## `sql_variant` and `hierarchyid` columns
+
+A `sql_variant` column becomes `jsonb`, and each value is stored as `{"t": <PostgreSQL type>, "v": <value>}`. A comparison with a plain value needs `->> 'v'` or a `jsonb` value. A `hierarchyid` column becomes `bytea`, and holds the binary encoding of the value, not path text such as `/1/2/`. Migration Studio converts the `hierarchyid` methods in your code, such as `GetAncestor()` and `ToString()`. See [Limitations](../../planning/limitations#sql-server-sources).
+
+Workaround: after the migration, change application SQL that reads these columns directly.
+
+<!-- TODO(eng): Partition maintenance statements. Salman's per-extractor file (DOCS-4674, 16 Dec 2026, 04:05) says the functions and schemes are not created and that statements that maintain them, such as MERGE RANGE or SWITCH PARTITION, are left out with warning TW0048. This page says a procedure that runs ALTER PARTITION FUNCTION, ALTER PARTITION SCHEME or ALTER TABLE ... SWITCH PARTITION isn't converted. Confirm whether both are true (DDL statements are left out, procedure bodies fail), and whether TW0048 should be named here. -->
